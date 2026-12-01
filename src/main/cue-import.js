@@ -7,6 +7,8 @@ const {createMediaFileReader, isWithin, normalized} = require('./media-file-safe
 
 const CUE_LIMITS = Object.freeze({maxBytes: 1024 * 1024, maxTracks: 99, maxReferences: 32, maxLineLength: 8192});
 const REFERENCE_EXTENSIONS = new Set(['.wav', '.wave', '.flac', '.ape', '.wv', '.aif', '.aiff', '.mp3', '.m4a', '.aac', '.ogg', '.opus', '.tta', '.tak', '.dff', '.dsf']);
+const CUE_COMMANDS = new Set(['REM', 'CATALOG', 'FILE', 'FLAGS', 'INDEX', 'ISRC', 'PERFORMER', 'POSTGAP', 'PREGAP', 'SONGWRITER', 'TITLE', 'TRACK']);
+const NS_PER_SECOND = 1000000000n;
 function invalid(message) {return Object.assign(new Error(message), {code: 'ERR_CUE_IMPORT'});}
 function decodeCue(bytes) {
   let encoding = 'utf-8', offset = 0;
@@ -24,16 +26,29 @@ function decodeCue(bytes) {
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u0085\u2028\u2029]/u.test(text)) throw invalid('CUE text contains control characters.');
   return {text, encoding};
 }
+
+function indexFrames(value) {
+  const match = /^(\d{2,5}):([0-5]\d):([0-7]\d)$/u.exec(value);
+  if (!match || Number(match[3]) >= 75) throw invalid('CUE INDEX requires valid CD minutes, seconds and frames.');
+  return Number(match[1]) * 4500 + Number(match[2]) * 75 + Number(match[3]);
+}
+
+function frameTime(frames) {
+  return Number(BigInt(frames) * NS_PER_SECOND / 75n);
+}
+
 function parseCue(text) {
-  const references = [], tracks = new Set();
-  let currentReference = false, lastTrack = 0;
-  const commands = new Set(['REM', 'CATALOG', 'FILE', 'FLAGS', 'INDEX', 'ISRC', 'PERFORMER', 'POSTGAP', 'PREGAP', 'SONGWRITER', 'TITLE', 'TRACK']);
+  if (Buffer.byteLength(text) > CUE_LIMITS.maxBytes * 2) throw invalid('CUE text exceeds the allowed length.');
+  const references = [], tracks = [], album = {};
+  const lastFrameByReference = new Map();
+  let currentReference, currentTrack, lastTrack = 0, hasTracks = false;
   for (const line of text.split(/\r\n|\r|\n/u)) {
     if (line.length > CUE_LIMITS.maxLineLength) throw invalid('CUE line exceeds the allowed length.');
     if (!line.trim()) continue;
-    const command = /^\s*([A-Za-z]+)(?:\s|$)/u.exec(line)?.[1].toUpperCase();
-    if (!commands.has(command)) throw invalid('CUE contains an unsupported directive or external file reference.');
-    if (/^\s*FILE\b/iu.test(line)) {
+    const [, commandText, value] = /^\s*([A-Za-z]+)(?:\s+(.*?))?\s*$/u.exec(line) || [];
+    const command = commandText?.toUpperCase();
+    if (!CUE_COMMANDS.has(command)) throw invalid('CUE contains an unsupported directive or external file reference.');
+    if (command === 'FILE') {
       const match = /^\s*FILE\s+(?:"([^"\r\n]+)"|([^\s"]+))\s+(?:WAVE|MP3|AIFF|FLAC)\s*$/iu.exec(line);
       if (!match) throw invalid('CUE FILE syntax or media type is unsupported.');
       const reference = match[1] || match[2];
@@ -41,44 +56,91 @@ function parseCue(text) {
       if (!REFERENCE_EXTENSIONS.has(path.extname(reference).toLowerCase())) throw invalid('CUE FILE must refer to a supported audio file.');
       if (!references.includes(reference)) references.push(reference);
       if (references.length > CUE_LIMITS.maxReferences) throw invalid('CUE has too many FILE references.');
-      currentReference = true;
-    } else if (/^\s*TRACK\b/iu.test(line)) {
+      currentReference = reference;
+      currentTrack = null;
+    } else if (command === 'TRACK') {
       const match = /^\s*TRACK\s+(\d{1,2})\s+AUDIO\s*$/iu.exec(line), number = match && Number(match[1]);
-      if (!currentReference || !number || number <= lastTrack || tracks.has(number)) throw invalid('CUE requires ordered unique AUDIO tracks after FILE.');
-      tracks.add(number); lastTrack = number;
-      if (tracks.size > CUE_LIMITS.maxTracks) throw invalid('CUE has too many tracks.');
+      if (!currentReference || !number || number <= lastTrack) throw invalid('CUE requires ordered unique AUDIO tracks after FILE.');
+      currentTrack = {number, reference: currentReference, metadata: {}, lastIndex: -1};
+      tracks.push(currentTrack);
+      lastTrack = number;
+      hasTracks = true;
+      if (tracks.length > CUE_LIMITS.maxTracks) throw invalid('CUE has too many tracks.');
+    } else if (command === 'INDEX') {
+      const match = /^(\d{2})\s+(\d+:\d{2}:\d{2})$/u.exec(value || '');
+      if (!currentTrack || !match || Number(match[1]) <= currentTrack.lastIndex) throw invalid('CUE INDEX entries must be ordered and belong to an AUDIO TRACK.');
+      const index = Number(match[1]), frames = indexFrames(match[2]);
+      if (frames < (lastFrameByReference.get(currentReference) ?? 0)) throw invalid('CUE INDEX times must be ordered within each FILE.');
+      currentTrack.lastIndex = index;
+      lastFrameByReference.set(currentReference, frames);
+      if (index === 1) currentTrack.startFrame = frames;
+    } else if (command === 'TITLE' || command === 'PERFORMER' || command === 'REM') {
+      const target = currentTrack?.metadata || (!hasTracks ? album : null);
+      if (!target) continue;
+      const rem = command === 'REM' && /^(DATE|GENRE|DISCNUMBER)\s+(.+)$/iu.exec(value || '');
+      if (command === 'REM' && !rem) continue;
+      const key = rem ? rem[1].toUpperCase() : command;
+      target[key] = (rem ? rem[2] : value || '').replace(/^"(.*)"$/u, '$1').trim();
     }
   }
-  if (!references.length || !tracks.size) throw invalid('CUE has no supported FILE/AUDIO TRACK entries.');
-  return {references, trackCount: tracks.size};
+  if (!references.length || !tracks.length) throw invalid('CUE has no supported FILE/AUDIO TRACK entries.');
+  if (tracks.some(track => track.startFrame === undefined)) throw invalid('Every CUE AUDIO TRACK requires INDEX 01.');
+  return {references, trackCount: tracks.length, album, tracks};
+}
+
+function cueTracks(parsed, resolveReference) {
+  const nextStarts = new Map(), tracks = [];
+  for (let index = parsed.tracks.length - 1; index >= 0; index--) {
+    const {number, reference, startFrame, metadata} = parsed.tracks[index];
+    const file = resolveReference(reference), key = normalized(file);
+    const stopFrame = nextStarts.get(key);
+    if (stopFrame !== undefined && stopFrame <= startFrame) throw invalid('CUE INDEX 01 must increase between tracks in the same audio file.');
+    nextStarts.set(key, startFrame);
+    tracks.push({number, path: file, startNs: frameTime(startFrame), stopNs: stopFrame === undefined ? -1 : frameTime(stopFrame), metadata});
+  }
+  return tracks.reverse();
+}
+
+function localMediaPath(value) {
+  if (typeof value !== 'string' || !path.isAbsolute(value) || /[\u0000-\u001f\u007f<>|?*]/u.test(value) ||
+      value.split(/[\\/]/u).includes('..')) return false;
+  if (process.platform !== 'win32') return true;
+  if (!/^[A-Za-z]:[\\/]/u.test(value) || value.slice(2).includes(':')) return false;
+  return !value.slice(3).split(/[\\/]/u).some(segment => /[. ]$/u.test(segment) || /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/iu.test(segment));
 }
 
 function createCueReader({fileSystem} = {}) {
   const reader = createMediaFileReader({fileSystem});
   return async function inspectCue(cuePath, {authorizationRoot} = {}) {
+    if (!localMediaPath(cuePath) || (authorizationRoot && !localMediaPath(authorizationRoot))) throw invalid('CUE requires local absolute paths.');
     const absolute = path.resolve(cuePath), directory = path.dirname(absolute), root = path.resolve(authorizationRoot || directory);
     if (!isWithin(root, absolute)) throw invalid('CUE is outside the explicitly authorized folder.');
     const content = await reader.read(absolute, {maxBytes: CUE_LIMITS.maxBytes});
     const {text, encoding} = decodeCue(content.bytes), parsed = parseCue(text);
-    const references = [], witnesses = [];
+    const resolvedReferences = new Map(), witnesses = new Map();
     for (const name of parsed.references) {
       // Reject drive-relative, device/ADS and foreign absolute syntax as well as
       // dot-dot. Absolute paths are admitted only inside the selected subtree.
       const windowsAbsolute = path.win32.isAbsolute(name);
       if ((/^[A-Za-z]:/u.test(name) && !windowsAbsolute) || /:/u.test(name.replace(/^[A-Za-z]:/u, '')) || (windowsAbsolute && !path.isAbsolute(name))) throw invalid('CUE FILE contains an unsupported absolute or device path.');
       const resolved = path.resolve(directory, name.replace(/[\\/]/gu, path.sep));
-      if (!isWithin(root, resolved) || (!authorizationRoot && normalized(path.dirname(resolved)) !== normalized(directory))) throw invalid('CUE FILE is outside the authorized directory.');
-      const witness = await reader.inspect(resolved);
-      if (!references.some(item => normalized(item) === normalized(resolved))) {references.push(resolved); witnesses.push(witness);}
+      if (!localMediaPath(resolved) || !isWithin(root, resolved) || (!authorizationRoot && normalized(path.dirname(resolved)) !== normalized(directory))) throw invalid('CUE FILE is outside the authorized directory.');
+      const key = normalized(resolved), witness = await reader.inspect(resolved);
+      if (witnesses.has(key) && witnesses.get(key).identity !== witness.identity) throw invalid('CUE FILE resolves to conflicting audio files.');
+      if (!witnesses.has(key)) witnesses.set(key, witness);
+      resolvedReferences.set(name, witnesses.get(key).path);
     }
+    const references = [...witnesses.values()].map(item => item.path);
+    const tracks = cueTracks(parsed, name => resolvedReferences.get(name));
     const contentHash = crypto.createHash('sha256').update(content.bytes).digest('hex');
     const request = {path: absolute, references, trackCount: parsed.trackCount, authorizationRoot: root, encoding, contentHash};
-    const safetyHash = crypto.createHash('sha256').update(JSON.stringify(witnesses.map(item => [normalized(item.path), item.identity]))).digest('hex');
+    const safetyHash = crypto.createHash('sha256').update(JSON.stringify([...witnesses].map(([name, item]) => [name, item.identity]))).digest('hex');
     const contentIdentity = content.identity;
-    return {request, safetyHash, async recheck() {
+    return {request, safetyHash, tracks, album: parsed.album,
+      referenceIdentity: file => witnesses.get(normalized(file))?.identity, async recheck() {
       const current = await reader.read(absolute, {maxBytes: CUE_LIMITS.maxBytes});
       if (current.identity !== contentIdentity || crypto.createHash('sha256').update(current.bytes).digest('hex') !== contentHash) throw invalid('CUE changed during backend discovery.');
-      for (const witness of witnesses) if ((await reader.inspect(witness.path)).identity !== witness.identity) throw invalid('CUE reference changed during backend discovery.');
+      for (const witness of witnesses.values()) if ((await reader.inspect(witness.path)).identity !== witness.identity) throw invalid('CUE reference changed during backend discovery.');
     }};
   };
 }
@@ -95,4 +157,4 @@ function validateCueItems(result, request) {
   });
 }
 
-module.exports = {createCueReader, validateCueItems, decodeCue, parseCue, CUE_LIMITS};
+module.exports = {createCueReader, validateCueItems, decodeCue, parseCue, cueTracks, localMediaPath, CUE_LIMITS};

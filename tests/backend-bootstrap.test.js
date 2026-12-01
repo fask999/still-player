@@ -305,10 +305,15 @@ test('setup IPC rejects renderer executable/URL/target/args and retains read-onl
   assert.equal(calls, 0); await h['backend:setupBegin']({}); assert.equal(calls, 1);
   readOnly = true; await assert.rejects(async () => h['backend:setupComplete']({}), /只读/); assert.deepEqual(await h['backend:setupStatus']({}), {ready: false});
 });
-test('public first use keeps the existing two-source setup barrier with an actionable message instead of claiming no local resource', async () => {
+test('the 1.1.3 local first use leaves the retired setup port unopened', async () => {
   let plays = 0;
-  const h = createHandlers({library: {list: () => ({tracks: []})}, backendSetup: {status: () => ({ready: false})},
-    apple: {getStatus: () => ({available: true, capabilities: {playback: true}}), play: async () => {plays++;}, getState: async () => ({state: 'stopped'})}});
-  for (const source of ['local', 'apple']) await assert.rejects(h['player:play']({source, id: 'synthetic'}), /首次设置.*具体共享设备/);
+  const h = createHandlers({library: {list: () => ({tracks: []}), getTrack: () => null},
+    localEngine: {getState: async () => ({available: false, state: 'unavailable'}), play: async () => {plays++;}}});
+  assert.deepEqual(await h['backend:setupStatus'](), {public: false, required: false, ready: false, state: 'not-applicable'});
+  await assert.rejects(h['backend:setupBegin'](), /不提供公开安装向导/);
+  const legacy = createHandlers({backendSetup: {status: () => ({ready: false})}});
+  await assert.rejects(legacy['player:play']({source: 'local', id: 'synthetic'}), /首次设置.*具体共享设备/);
+  await assert.rejects(h['player:play']({source: 'apple', id: 'synthetic'}), /Invalid playback source/);
+  await assert.rejects(h['player:play']({source: 'local', id: 'synthetic'}));
   assert.equal(plays, 0);
 });

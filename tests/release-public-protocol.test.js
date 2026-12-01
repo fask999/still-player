@@ -6,8 +6,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
+const {createHash} = require('node:crypto');
 const {promotionFromJson, candidateContext, artifactName, assetNames} = require('../scripts/release-public');
-const {verifyTagEvent, verifyPromotion, makeClient, publishVerified} = require('../scripts/release-public-api');
+const {verifyTagEvent, verifyPromotion, makeClient, publishVerified, streamVerified} = require('../scripts/release-public-api');
 const {sha256} = require('../scripts/package-public');
 const {loadRecipe} = require('../scripts/prepare-release-tools');
 const policy = loadRecipe(), commit = 'a'.repeat(40), digest = 'b'.repeat(64);
@@ -81,6 +82,28 @@ test('artifact response rejects the wrong status and unsafe redirect without exp
     await assert.rejects(client.downloadArtifact('owner/repo', 20), /^Error: Unapproved artifact\/asset download host$/);
     assert.equal(calls, 1);
   }
+});
+test('only the 1.1.3 contract adds the locked corresponding source asset', () => {
+  for (const version of ['1.1.0', '1.1.1', '1.1.2']) assert.equal(assetNames(version).length, 5);
+  const names = assetNames('1.1.3');
+  assert.equal(names.length, 6);
+  assert.equal(names[5], 'STILL-GStreamer-1.28.9-Windows-x64-Source.tar');
+});
+test('HTTP verifier streams candidate-scale bytes and rejects excess, truncated and encoded responses', async () => {
+  const chunk = new Uint8Array(1024 ** 2).fill(90), count = 96;
+  const bytes = chunk.length * count, digest = createHash('sha256');
+  for (let i = 0; i < count; i++) digest.update(chunk);
+  const expected = {bytes, sha256: digest.digest('hex')};
+  let sent = 0;
+  const response = new Response(new ReadableStream({pull(controller) {
+    if (sent === count) controller.close();
+    else {sent++; controller.enqueue(chunk);}
+  }}), {headers: {'content-length': String(bytes)}});
+  assert.deepEqual(await streamVerified(response, expected), expected);
+  await assert.rejects(streamVerified(new Response('too big'), {bytes: 2, sha256: expected.sha256}), /exceeds exact size/);
+  await assert.rejects(streamVerified(new Response('short'), expected), /asset bytes differ/);
+  await assert.rejects(streamVerified(new Response('wrong', {headers: {'content-length': '9'}}), expected), /length header/);
+  await assert.rejects(streamVerified(new Response('wrong', {headers: {'content-encoding': 'gzip'}}), expected), /asset encoding/);
 });
 const releaseBase = `/repos/${policy.repository}`, releaseTag = 'v1.1.0';
 const repositoryIdentity = {id: policy.repositoryId, full_name: policy.repository, fork: false, permissions: {push: true}};

@@ -2,14 +2,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {spawnSync} = require('node:child_process');
-const {ROOT, HASH, assertPublicPath, assertNoLinks, regularBytes, walkFiles, sha256, verifyPublicPackage, validateOutput} = require('./package-public');
+const {ROOT, GST_VERSION, HASH, assertPublicPath, assertNoLinks, regularBytes, walkFiles, sha256, verifyPublicPackage, validateOutput} = require('./package-public');
 const NSIS_MANIFEST = 'installer/nsis-toolchain.json';
 const INSTALLER_SOURCE = 'installer/still.nsi';
 const LOG_HELPER_SOURCE = 'installer/preserve-runtime-log.nsh';
 const DIRECTORY_HELPER_SOURCE = 'installer/install-directory.nsh';
 const NONUI_HELPER_SOURCE = 'installer/nonui-install.nsh';
 const nsisString = value => value.replaceAll('$', () => '$$').replaceAll('"', '$\\"').replaceAll('\r', '').replaceAll('\n', '');
-function generatePayloadIncludes(packageDirectory, files) {
+function generatePayloadIncludes(packageDirectory, files, {legacyBackend = true} = {}) {
   const names = [...files].sort();
   if (!names.length || new Set(names.map(name => name.toLowerCase())).size !== names.length) throw new Error('Invalid installer file list');
   names.forEach(assertPublicPath);
@@ -49,7 +49,7 @@ function generatePayloadIncludes(packageDirectory, files) {
   const publicExecutables = names.filter(name => /\.exe$/i.test(name) && path.posix.basename(name).toLowerCase() !== 'uninstall.exe');
   const executableMacro = ['; -*- coding: utf-8 -*-', '!macro STILL_PUBLIC_EXECUTABLES ACTION',
     ...publicExecutables.map(name => '!insertmacro ${ACTION} "$INSTDIR\\' + asWindows(name) + '"'),
-    '!insertmacro ${ACTION} "$LOCALAPPDATA\\STILL\\backend\\foobar2000\\foobar2000.exe"', '!macroend'];
+    ...(legacyBackend ? ['!insertmacro ${ACTION} "$LOCALAPPDATA\\STILL\\backend\\foobar2000\\foobar2000.exe"'] : []), '!macroend'];
   return {payload: `${payload.join('\r\n')}\r\n`, preflight: `${preflight.join('\r\n')}\r\n`, uninstall: `${uninstall.join('\r\n')}\r\n`,
     removeDirectories: `${removeDirectories.join('\r\n')}\r\n`, executableMacro: `${executableMacro.join('\r\n')}\r\n`, publicExecutables, files: names, directories: deepestFirst};
 }
@@ -68,14 +68,14 @@ function loadToolchain(sourceRoot, compilerPath) {
   }
   return {compiler, toolRoot, manifest, manifestSha256: sha256(bytes)};
 }
-function buildInstaller({sourceRoot = ROOT, packageDirectory, outputDirectory, compilerPath = path.join(sourceRoot, 'tools/nsis-3.13/nsis-3.13/makensis.exe'), runCompiler = spawnSync} = {}) {
+function buildInstaller({sourceRoot = ROOT, packageDirectory, outputDirectory, outputRoot, compilerPath = path.join(sourceRoot, 'tools/nsis-3.13/nsis-3.13/makensis.exe'), runCompiler = spawnSync} = {}) {
   if (!packageDirectory || !outputDirectory) throw new Error('Installer requires a verified package and fresh output directory');
-  const info = verifyPublicPackage(packageDirectory, {sourceRoot}), output = validateOutput(sourceRoot, outputDirectory);
+  const info = verifyPublicPackage(packageDirectory, {sourceRoot}), output = validateOutput(sourceRoot, outputDirectory, outputRoot);
   const toolchain = loadToolchain(sourceRoot, compilerPath), installerBytes = regularBytes(sourceRoot, INSTALLER_SOURCE), logHelperBytes = regularBytes(sourceRoot, LOG_HELPER_SOURCE), directoryHelperBytes = regularBytes(sourceRoot, DIRECTORY_HELPER_SOURCE);
   const nonUiHelperBytes = regularBytes(sourceRoot, NONUI_HELPER_SOURCE);
   const installBuildId = sha256(Buffer.from([info.sourceSnapshotSha256, sha256(installerBytes), sha256(logHelperBytes), sha256(directoryHelperBytes), sha256(nonUiHelperBytes), toolchain.manifestSha256].join('\n')));
   const packageFiles = [...Object.keys(info.files), 'BUILD-INFO.json', 'BUILD-INFO.sha256'];
-  const includes = generatePayloadIncludes(path.resolve(packageDirectory), packageFiles), filename = `STILL-${info.version}-Setup-x64.exe`;
+  const includes = generatePayloadIncludes(path.resolve(packageDirectory), packageFiles, {legacyBackend: info.version !== GST_VERSION}), filename = `STILL-${info.version}-Setup-x64.exe`;
   fs.mkdirSync(path.dirname(output), {recursive: true}); assertNoLinks(path.dirname(output)); fs.mkdirSync(output);
   fs.writeFileSync(path.join(output, 'INSTALLER-INCOMPLETE'), 'Installer build incomplete; do not distribute.\n', {flag: 'wx'});
   fs.writeFileSync(path.join(output, 'payload.nsh'), includes.payload, {flag: 'wx'});
@@ -84,8 +84,9 @@ function buildInstaller({sourceRoot = ROOT, packageDirectory, outputDirectory, c
   fs.writeFileSync(path.join(output, 'remove-directories.nsh'), includes.removeDirectories, {flag: 'wx'});
   fs.writeFileSync(path.join(output, 'executables.nsh'), includes.executableMacro, {flag: 'wx'});
   const plan = `; -*- coding: utf-8 -*-\r\n!define STILL_VERSION "${info.version}"\r\n!define STILL_INSTALL_BUILD_ID "${installBuildId}"\r\n!define STILL_OUTPUT "${nsisString(path.join(output, filename))}"\r\n!define STILL_PAYLOAD_INCLUDE "${nsisString(path.join(output, 'payload.nsh'))}"\r\n!define STILL_PREFLIGHT_INCLUDE "${nsisString(path.join(output, 'preflight.nsh'))}"\r\n!define STILL_UNINSTALL_INCLUDE "${nsisString(path.join(output, 'uninstall.nsh'))}"\r\n!define STILL_REMOVE_DIRECTORIES_INCLUDE "${nsisString(path.join(output, 'remove-directories.nsh'))}"\r\n!define STILL_EXECUTABLES_INCLUDE "${nsisString(path.join(output, 'executables.nsh'))}"\r\n!define STILL_LOG_HELPER_INCLUDE "${nsisString(path.join(sourceRoot, LOG_HELPER_SOURCE))}"\r\n!define STILL_DIRECTORY_HELPER_INCLUDE "${nsisString(path.join(sourceRoot, DIRECTORY_HELPER_SOURCE))}"\r\n!include "${nsisString(path.join(sourceRoot, INSTALLER_SOURCE))}"\r\n`;
+  const runtimeDefinition = info.version === GST_VERSION ? '!define STILL_BUNDLED_GSTREAMER\r\n' : '';
   const nonUiDefinition = '!define STILL_NONUI_HELPER_INCLUDE "' + nsisString(path.join(sourceRoot, NONUI_HELPER_SOURCE)) + '"\r\n';
-  fs.writeFileSync(path.join(output, 'compile.nsi'), nonUiDefinition + plan, {flag: 'wx'});
+  fs.writeFileSync(path.join(output, 'compile.nsi'), runtimeDefinition + nonUiDefinition + plan, {flag: 'wx'});
   // No ambient nsisconf.nsh, shell evaluation, compiler installation, automatic
   // app launch, or foobar installer invocation is permitted here.
   const result = runCompiler(toolchain.compiler, ['/NOCONFIG', '/INPUTCHARSET', 'UTF8', '/V3', path.join(output, 'compile.nsi')], {cwd: output, encoding: 'utf8', windowsHide: true, env: {...process.env, NSISDIR: toolchain.toolRoot}, maxBuffer: 16 * 1024 * 1024});
@@ -105,15 +106,22 @@ function buildInstaller({sourceRoot = ROOT, packageDirectory, outputDirectory, c
     packageBuildInfoSha256: packageHash, sourceSnapshotSha256: info.sourceSnapshotSha256, installBuildId, installerSourceSha256: sha256(installerBytes), logPreservationSourceSha256: sha256(logHelperBytes), directoryHelperSourceSha256: sha256(directoryHelperBytes), compiler: {version: toolchain.manifest.version, manifestSha256: toolchain.manifestSha256, archiveSha256: toolchain.manifest.archiveSha256},
     fileList: includes.files, publicExecutableResources: includes.publicExecutables, generatedInputHashes: Object.fromEntries(['compile.nsi', 'payload.nsh', 'preflight.nsh', 'uninstall.nsh', 'remove-directories.nsh', 'executables.nsh'].map(file => [file, sha256(regularBytes(output, file))])),
     installScope: 'current-user', defaultInstallDirectory: '%LOCALAPPDATA%\\Programs\\STILL', installDirectory: 'User-selected dedicated absolute local directory; receipt and per-user registration bound', generatedInstalledFiles: ['Uninstall.exe', 'INSTALL-RECEIPT.ini'], preservedDataDirectory: '%LOCALAPPDATA%\\STILL', upgrade: 'Uninstall the registered previous application version first; retain data',
-    validation: {compiled: true, payloadHashesVerified: true, interactiveInstallation: 'unrun', interactiveUninstallation: 'unrun', firstRunBackend: 'unrun', realPlayback: 'unrun', signature: 'unsigned'}};
+    validation: {compiled: true, payloadHashesVerified: true, interactiveInstallation: 'unrun', interactiveUninstallation: 'unrun', firstRunBackend: info.version === GST_VERSION ? 'bundled-gstreamer' : 'unrun', realPlayback: 'unrun', signature: 'unsigned'}};
   fs.writeFileSync(path.join(output, 'INSTALLER-INFO.json'), `${JSON.stringify(record, null, 2)}\n`, {flag: 'wx'});
   fs.writeFileSync(path.join(output, 'SHA256SUMS.txt'), `${artifactHash}  ${filename}\n${sha256(regularBytes(output, 'INSTALLER-INFO.json'))}  INSTALLER-INFO.json\n`, {flag: 'wx'});
   fs.unlinkSync(path.join(output, 'INSTALLER-INCOMPLETE'));
   return {outputDirectory: output, artifactPath: path.join(output, filename), record};
 }
 function main(args = process.argv.slice(2)) {
-  if (args.length !== 4 || args[0] !== '--package' || args[2] !== '--output') throw new Error('Usage: node scripts/build-installer.js --package dist/Still-public-<package> --output dist/Still-public-<installer>');
-  const result = buildInstaller({packageDirectory: path.resolve(ROOT, args[1]), outputDirectory: path.resolve(ROOT, args[3])});
+  const options = new Map([['--package', 'packageDirectory'], ['--output', 'outputDirectory'], ['--output-root', 'outputRoot'], ['--compiler', 'compilerPath']]);
+  const values = {};
+  for (let i = 0; i < args.length; i += 2) {
+    const name = options.get(args[i]), value = args[i + 1];
+    if (!name || values[name] || !value || value.startsWith('--')) throw new Error('Invalid installer build argument: ' + args[i]);
+    values[name] = path.resolve(ROOT, value);
+  }
+  if (!values.packageDirectory || !values.outputDirectory) throw new Error('Use --package and --output with a fresh Still-public-* directory');
+  const result = buildInstaller(values);
   process.stdout.write(`Unsigned installer built: ${result.artifactPath}\nSHA256: ${result.record.installer.sha256}\n`);
 }
 if (require.main === module) {try {main();} catch (error) {process.stderr.write(`${error.message}\n`); process.exitCode = 1;}}

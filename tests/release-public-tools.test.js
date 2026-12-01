@@ -7,7 +7,7 @@ const path = require('node:path');
 const os = require('node:os');
 const zlib = require('node:zlib');
 const {sha256} = require('../scripts/package-public');
-const {safeZipEntries, writeEntries} = require('../scripts/release-public-integrity');
+const {safeZipEntries, writeEntries, extractZip, CANDIDATE_ZIP_LIMIT} = require('../scripts/release-public-integrity');
 const {fetchTool, loadRecipe} = require('../scripts/prepare-release-tools');
 function zip(items) {
   const body = [], table = []; let offset = 0;
@@ -46,5 +46,25 @@ test('reviewed recipe fixes Node and all official actions to exact versions/comm
   const recipe = loadRecipe(); assert.equal(recipe.node.version, '24.22.1');
   for (const action of Object.values(recipe.actions)) assert.match(action, /^actions\/[a-z-]+@[a-f0-9]{40}$/);
   assert.equal(recipe.node.sha256, 'd2046d28c2c3dcd211ac5145c0bf30e2047ef9dfb306693c8c6e2eccd8b95fa5');
+});
+test('disk ZIP validates bounds and collision before create-only extraction', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'still-release-tools-'));
+  t.after(() => {
+    assert.equal(path.dirname(root).toLowerCase(), path.resolve(os.tmpdir()).toLowerCase());
+    assert.ok(path.basename(root).startsWith('still-release-tools-'));
+    fs.rmSync(root, {recursive: true, force: true});
+  });
+  const archive = path.join(root, 'fixture.zip'), output = path.join(root, 'verified');
+  fs.writeFileSync(archive, zip([{name: 'dir/item.txt', data: 'fixture'}, {name: 'root.txt', data: 'ok'}]));
+  await extractZip(archive, output);
+  assert.equal(fs.readFileSync(path.join(output, 'dir/item.txt'), 'utf8'), 'fixture');
+  await assert.rejects(extractZip(archive, output), /already exists/);
+  const denied = path.join(root, 'denied');
+  fs.writeFileSync(archive, zip([{name: 'Dir/one'}, {name: 'dir/two'}]));
+  await assert.rejects(extractZip(archive, denied), /collision/);
+  assert.equal(fs.existsSync(denied), false);
+  fs.truncateSync(archive, CANDIDATE_ZIP_LIMIT + 1);
+  await assert.rejects(extractZip(archive, denied), /compressed candidate ZIP size/);
+  assert.equal(fs.existsSync(denied), false);
 });
 module.exports = {zip};

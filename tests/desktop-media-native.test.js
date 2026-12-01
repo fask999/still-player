@@ -74,7 +74,7 @@ test('snapshot validation clones truthful source, capabilities and timeline', ()
   const input = snapshot(), output = validateSnapshot(input); input.metadata.title = 'changed'; input.capabilities.pause = false;
   assert.equal(output.metadata.title, 'Track · 静室'); assert.equal(output.capabilities.pause, true);
   const apple = snapshot({source: 'apple', state: 'paused', capabilities: {play: true, pause: false, stop: false, next: false, previous: false, seek: false}});
-  assert.deepEqual(validateSnapshot(apple).capabilities, apple.capabilities);
+  assert.throws(() => validateSnapshot(apple), /Invalid desktop media snapshot/);
   const unavailable = snapshot({source: null, state: 'unavailable', position: 0, duration: 0, capabilities: Object.fromEntries(Object.keys(input.capabilities).map(action => [action, false]))});
   assert.equal(validateSnapshot(unavailable).source, null);
 });
@@ -222,8 +222,8 @@ test('only current-session supported commands from already-sent snapshots reach 
   assert.deepEqual(f.commands, [{action: 'pause', sessionId: 'local-generation-1', sequence: 1}]);
   command(f, {sessionId: 'other-source'}); command(f, {sequence: 2}); command(f, {action: 'seek', position: 121}); assert.equal(f.commands.length, 1);
   await f.client.update(snapshot({sequence: 2, position: 11})); command(f); assert.equal(f.commands.length, 2, 'older progress sequence in the same session remains an intent');
-  await f.client.update(snapshot({sessionId: 'apple-generation-2', sequence: 3, source: 'apple', state: 'paused', capabilities: {play: true, pause: false, stop: false, next: false, previous: false, seek: false}}));
-  command(f); command(f, {sessionId: 'apple-generation-2', sequence: 3}); assert.equal(f.commands.length, 2, 'old source and unsupported Apple pause cannot gain capability');
+  await f.client.update(snapshot({sessionId: 'local-generation-2', sequence: 3, source: 'local', state: 'paused', capabilities: {play: true, pause: false, stop: false, next: false, previous: false, seek: false}}));
+  command(f); command(f, {sessionId: 'local-generation-2', sequence: 3}); assert.equal(f.commands.length, 2, 'old generation and unsupported local pause cannot gain capability');
 });
 
 test('current capabilities revoke previously enabled commands before the helper ack arrives', async t => {

@@ -1,5 +1,8 @@
 # STILL 公开安装版
 
+> **STILL 1.1.3（Windows x64）** 从 [本版发布页](https://github.com/fask999/still-player/releases/tag/v1.1.3) 获取 `STILL-1.1.3-Setup-x64.exe`，按 `SHA256SUMS.txt` 核对下载。安装后从开始菜单打开 STILL。第三方许可与本版对应源见 [第三方公告](../THIRD_PARTY_NOTICES.md)。
+> 下文的安装、首次启动与构建示例适用于 1.1.2 及更早公开版。
+
 本安装包面向 Windows 10 或更新版本的 x64 系统，为当前 Windows 用户安装 STILL。程序默认安装到 `%LOCALAPPDATA%\Programs\STILL`，可在安装器中选择其他专用本地目录。库、偏好、Apple 登录状态和专属播放内核始终位于独立的 `%LOCALAPPDATA%\STILL`，不随程序目录改变。导入音乐不会移动或复制原音频。
 
 本发布中的原生辅助程序统一要求系统具备 **.NET Framework 4.8 或更新版本**，运行已打包的 STILL 无需安装 Node.js、开发 SDK 或既有 foobar2000。Apple Music 功能另需系统提供 **Microsoft Edge WebView2 Runtime**；随包的 WebView2 SDK DLL 提供宿主接口，并不包含浏览器运行时。参见 Microsoft 的[支持环境说明](https://learn.microsoft.com/en-us/microsoft-edge/webview2/#supported-programming-environments-and-devices)和[Runtime 分发说明](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution)。

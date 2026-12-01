@@ -9,7 +9,7 @@ const {createBoundedSerialFetch} = require('./bounded-serial-fetch');
 const LIMITS = Object.freeze({maxConcurrent: 2, maxQueued: 32, maxEntries: 512, maxNotificationBatch: 256,
   maxResponseBytes: 1024 * 1024, maxIndexBytes: 2 * 1024 * 1024, timeoutMs: 8000,
   negativeCooldownMs: 24 * 60 * 60 * 1000, failureCooldownMs: 60 * 60 * 1000});
-const SAFE_SCHEME = /^still-apple-art:\/\/art\/[a-f0-9]{64}$/;
+const SAFE_SCHEME = /^still-online-art:\/\/art\/[a-f0-9]{64}$/;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 function normalizeMusicBrainzContact(value) {
   if (typeof value !== 'string' || value.length > 200 || /[\u0000-\u0020\u007f-\u009f()<>"\\]/u.test(value.trim()) ||

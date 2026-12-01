@@ -1,5 +1,8 @@
 # STILL 用户指南
 
+> **STILL 1.1.3（Windows x64）** 请参阅 [本版发布说明](https://github.com/fask999/still-player/releases/tag/v1.1.3) 和 [GStreamer 本地播放指南](gstreamer-playback.md)，了解安装、播放、WASAPI 和 Hi-Fi 功能。
+> 下文适用于 1.1.2 及更早公开版的 foobar2000／Apple Music 路线。
+
 STILL 是独立项目，将本地音乐库、歌词和 Apple Music 官方网页会话放在同一个桌面界面中；它并非 foobar2000 官方产品，也未获得其作者背书。本指南介绍 Windows 安装、日常使用、音频输出和常见问题。
 
 ## 安装与首次打开

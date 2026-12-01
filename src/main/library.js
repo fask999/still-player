@@ -4,10 +4,13 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { performance } = require('node:perf_hooks');
+const { isDeepStrictEqual } = require('node:util');
 const { createLibraryStorage } = require('./library-storage');
 const { imageExtension, stripCoverPictures } = require('./library-metadata');
 const { createLocalCoverService, coverUrls, COVER_URL } = require('./local-covers');
 const { createCueReader, validateCueItems } = require('./cue-import');
+const { createGStreamerCueResolver, matchCueTrack, cueMetadata: nativeCueMetadata, validateCueAuthorization,
+  describeEmbeddedFlac, embeddedFlacTrackNumber } = require('./gstreamer-cue');
 
 const AUDIO_EXTENSIONS = new Set([
   '.flac', '.mp3', '.m4a', '.m4b', '.mp4', '.aac', '.wav', '.wave', '.aif',
@@ -20,9 +23,12 @@ const EXISTING_CONTEXT_CONTAINERS = new Set(['.cue', '.iso', '.zip', '.7z', '.ra
   '.m3u', '.m3u8', '.pls', '.xspf', '.asx', '.fpl', '.wpl']);
 const TEXT_FIELDS = ['title', 'artist', 'album', 'albumArtist', 'genre', 'codec'];
 const NUMBER_FIELDS = ['duration', 'trackNumber', 'discNumber', 'year', 'sampleRate', 'bitsPerSample', 'channels'];
-const CUE_PLAYBACK_FIELDS = ['path', 'subsong', 'source', 'sourceScope', 'valid', 'supported', '_fileValid', '_foobarSupported',
-  '_cueVerified', '_cuePath', '_cueAuthorizationRoot', '_cueContentHash', '_cueSafetyHash', '_cueTrackCount', '_cueValidationError'];
-const CUE_SNAPSHOT_FIELDS = ['_cueVerified', '_cuePath', '_cueAuthorizationRoot', '_cueContentHash', '_cueSafetyHash', '_cueTrackCount', '_cueMetadata'];
+const CUE_TAG_FIELDS = ['title', 'artist', 'album', 'albumArtist', 'duration', 'trackNumber', 'discNumber', 'year', 'genre'];
+const CUE_RECORD_FIELDS = ['_cueVerified', '_cuePath', '_cueAuthorizationRoot', '_cueContentHash', '_cueSafetyHash',
+  '_cueTrackCount', '_cueTrackNumber', '_cueOrder', '_cueValidationError', '_embeddedCueWitness'];
+const CUE_PLAYBACK_FIELDS = ['path', 'subsong', 'source', 'sourceScope', 'valid', 'supported', '_fileValid', '_foobarSupported', ...CUE_RECORD_FIELDS];
+const CUE_SNAPSHOT_FIELDS = ['_cueVerified', '_cuePath', '_cueAuthorizationRoot', '_cueContentHash', '_cueSafetyHash',
+  '_cueTrackCount', '_cueTrackNumber', '_cueMetadata', '_embeddedCueWitness'];
 let metadataModule;
 
 function absolutePlaybackPath(value) {
@@ -74,7 +80,8 @@ function cuePlaybackLocations(locations) {
 
 function sameCuePlaybackAssociation(before, after) {
   return Boolean(before && after && CUE_PLAYBACK_FIELDS.every(key => Object.hasOwn(before, key) === Object.hasOwn(after, key) && Object.is(before[key], after[key])) &&
-    Object.hasOwn(before, '_cueMetadata') === Object.hasOwn(after, '_cueMetadata'));
+    Object.hasOwn(before, '_cueMetadata') === Object.hasOwn(after, '_cueMetadata') && before._cueMetadata?.trackNumber === after._cueMetadata?.trackNumber &&
+    before._foobarMetadata?.trackNumber === after._foobarMetadata?.trackNumber);
 }
 
 function cueAssociated(record) {
@@ -121,6 +128,10 @@ function trackId(filePath, subsong = 0) {
   return `track_${crypto.createHash('sha256').update(`${canonicalPath(filePath)}\0${normalizeSubsong(subsong)}`).digest('hex').slice(0, 32)}`;
 }
 
+function embeddedFlacExclusion(file, number) {
+  return `embedded_cue_${trackId(file, number)}`;
+}
+
 function emptyTrack(filePath, subsong = 0) {
   const resolved = path.resolve(filePath);
   return {
@@ -147,7 +158,7 @@ function cleanMetadata(value = {}) {
 function publicTrack(record) {
   const result = { ...record };
   for (const key of Object.keys(result)) if (key.startsWith('_')) delete result[key];
-  if (typeof record._cuePath === 'string' && record._cuePath) result.cueTrack = true;
+  if ((typeof record._cuePath === 'string' && record._cuePath) || record._embeddedCueWitness) result.cueTrack = true;
   return result;
 }
 
@@ -174,12 +185,13 @@ function orderedIds(ids, records) {
   return ids.filter(id => typeof id === 'string' && records.has(id));
 }
 
-function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false, shell, supportsSubsongs = true, fileSystem = fs, metadataParser, backupLimit = 5, coverTransform, cueInspector, verifyExistingContextScope } = {}) {
+function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false, shell, supportsSubsongs = true, fileSystem = fs, metadataParser, backupLimit = 5, coverTransform, cueInspector, verifyExistingContextScope, gstreamerCue = false } = {}) {
   if (!dataDir) throw new TypeError('A library dataDir is required.');
   const storage = createLibraryStorage({ dataDir, fileSystem, backupLimit });
   const { coversDir } = storage;
   const localCovers = createLocalCoverService({storage, fileSystem, coverTransform});
   const inspectCue = createCueReader({fileSystem});
+  const nativeCue = gstreamerCue && createGStreamerCueResolver({fileSystem, inspectCue, audioExtensions: EXISTING_CONTEXT_AUDIO_EXTENSIONS});
   const cueOperations = new Map();
   let records = new Map();
   let playlists = [];
@@ -207,11 +219,15 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
   let coverReferences = new Map();
 
   function list() {
-    publishedSnapshot ||= { tracks: [...publishedRecords.values()].map(publicTrack), playlists: publishedPlaylists.map(publicPlaylist), folders: [...publishedFolders], revision, status: getStatus() };
-    return { ...structuredClone(publishedSnapshot), eventCursors: { library: { streamId: eventStream, sequence: eventSequence } } };
+    publishedSnapshot ||= { tracks: [...publishedRecords.values()].map(publicTrack), playlists: publishedPlaylists.map(publicPlaylist), folders: [...publishedFolders] };
+    return { ...structuredClone(publishedSnapshot), ...getSnapshotState() };
   }
 
   function getStatus() { return structuredClone(status); }
+
+  function getSnapshotState() {
+    return { revision, status: getStatus(), eventCursors: { library: { streamId: eventStream, sequence: eventSequence } } };
+  }
 
   function readOnly(error, backupPath = '') {
     status = { status: 'read-only', readOnly: true, recovered: false, backupPath, message: `The music library is read-only: ${error.message}`, error: { code: error.code || 'ERR_LIBRARY_STORAGE', message: error.message } };
@@ -323,15 +339,19 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
       const base = emptyTrack(item.path, item.subsong);
       aliases.set(item.id, base.id);
       const restored = { ...base, ...cleanMetadata(item), valid: item.valid === true, _fileValid: item.valid === true };
-      for (const key of ['error', 'metadataError', 'metadataSource', 'source', 'sourceScope', '_sourceSize', '_sourceMtime', '_foobarMetadata', '_foobarSupported', '_fileValid', '_cueMetadata', '_cueVerified', '_cuePath', '_cueAuthorizationRoot', '_cueContentHash', '_cueSafetyHash', '_cueTrackCount', '_cueOrder', '_cueValidationError']) if (item[key] !== undefined) restored[key] = item[key];
+      for (const key of ['error', 'metadataError', 'metadataSource', 'source', 'sourceScope', '_sourceSize', '_sourceMtime',
+        '_foobarMetadata', '_foobarSupported', '_fileValid', '_cueMetadata', ...CUE_RECORD_FIELDS]) if (item[key] !== undefined) restored[key] = item[key];
       if (typeof item._sourceIdentity === 'string' && /^-?\d{1,20}(?::-?\d{1,20}){4}$/u.test(item._sourceIdentity)) restored._sourceIdentity = item._sourceIdentity;
       for (const key of ['coverUrl', 'coverThumbnailUrl', 'coverLargeUrl', '_embeddedCoverUrl']) if (typeof item[key] === 'string' && COVER_URL.test(item[key])) restored[key] = item[key];
+      if (item._embeddedCoverUrl === '') restored._embeddedCoverUrl = '';
       if (['embedded', 'sidecar'].includes(item.coverSource)) restored.coverSource = item.coverSource;
       if (item._coverVariants && typeof item._coverVariants === 'object') {
         restored._coverVariants = {};
         for (const size of ['thumbnail', 'large']) {
           const value = item._coverVariants[size];
-          if (typeof value?.key === 'string' && /^[a-f0-9]{64}:\d+:\d+:\d+$/.test(value.key) && typeof value.url === 'string' && COVER_URL.test(value.url)) restored._coverVariants[size] = {key: value.key, url: value.url};
+          if (typeof value?.url !== 'string' || !COVER_URL.test(value.url)) continue;
+          if (value.key === undefined) restored._coverVariants[size] = {url: value.url};
+          else if (typeof value.key === 'string' && /^[a-f0-9]{64}:\d+:\d+:\d+$/.test(value.key)) restored._coverVariants[size] = {key: value.key, url: value.url};
         }
       }
       applySupport(restored);
@@ -520,13 +540,66 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
     return [...groups.values()].map(group => structuredClone(group.prepared.request));
   }
 
+  async function resolveGStreamerLocation(input) {
+    if (!nativeCue) throw cuePlaybackFailure('native-cue-disabled');
+    const [location] = cuePlaybackLocations([input]);
+    if (closed || !initialization) throw cuePlaybackFailure(closed ? 'closed' : 'not-initialized');
+    try {await initialization;} catch (cause) {throw cuePlaybackFailure('not-initialized', cause);}
+    if (closed || !initializationAvailable) throw cuePlaybackFailure(closed ? 'closed' : 'not-initialized');
+    const id = trackId(location.path, location.subsong);
+    const record = publishedRecords.get(id), token = cuePlaybackRecordTokens.get(id);
+    if (!record || !token || record.subsong !== location.subsong || canonicalPath(record.path) !== canonicalPath(location.path)) {
+      throw cuePlaybackFailure('unknown-location');
+    }
+    const result = await nativeCue.resolve(location, {record, folders: publishedFolders});
+    if (closed) throw cuePlaybackFailure('closed');
+    if (cuePlaybackRecordTokens.get(id) !== token) throw cuePlaybackFailure('record-changed');
+    if (record?._cueAuthorizationRoot && !publishedFolders.includes(record._cueAuthorizationRoot)) {
+      throw cuePlaybackFailure('authorization-mismatch');
+    }
+    return result;
+  }
+
+  async function resolveGStreamerCueBatch(input) {
+    if (!nativeCue || closed || !initialization) return [];
+    const locations = cuePlaybackLocations(input);
+    const cuePath = locations[0]?.path;
+    if (!cuePath || path.extname(cuePath).toLowerCase() !== '.cue' || locations.length > 98) return [];
+    await initialization;
+    if (closed || !initializationAvailable) return [];
+
+    const candidates = [];
+    for (const location of locations) {
+      const id = trackId(location.path, location.subsong);
+      const record = publishedRecords.get(id), token = cuePlaybackRecordTokens.get(id);
+      if (location.path !== cuePath || record?.path !== cuePath || record.subsong !== location.subsong ||
+          record._cuePath !== cuePath || !token || record._cueVerified !== true || record._embeddedCueWitness ||
+          record._fileValid !== true || record.supported !== true || record._cueValidationError) break;
+      candidates.push({id, record, token});
+    }
+    if (!candidates.length) return [];
+    const segments = await nativeCue.resolveExternalBatch(cuePath, candidates.map(({record}) => record), publishedFolders);
+    if (closed) return [];
+    const stale = candidates.findIndex(({id, token, record}) => cuePlaybackRecordTokens.get(id) !== token ||
+      (record._cueAuthorizationRoot && !publishedFolders.includes(record._cueAuthorizationRoot)));
+    return stale < 0 ? segments : segments.slice(0, stale);
+  }
+
   function applySupport(record) {
     const extension = path.extname(record.path).toLowerCase();
     const container = extension === '.iso' || extension === '.cue';
-    record.supported = !record._cueValidationError && record.subsong !== null && record._foobarSupported !== false && ((!container && record.subsong === 0) || (supportsSubsongs && (record.source === 'foobar2000' || record._cueVerified === true)));
+    const ordinary = !container && record.subsong === 0 && (!nativeCue || !cueAssociated(record));
+    const availableSubsong = supportsSubsongs && (nativeCue ? extension !== '.iso' &&
+      (record._cueVerified === true || (extension === '.flac' && record._embeddedCueWitness && record.subsong > 0) ||
+        (record.source === 'foobar2000' && (record.subsong > 0 || Boolean(record._cuePath))) ||
+        (extension !== '.cue' && record.source === 'cue' && Boolean(record._cuePath))) :
+      record.source === 'foobar2000' || record._cueVerified === true);
+    const supportedIdentity = record._foobarSupported !== false || Boolean(nativeCue && record._cueVerified === true);
+    record.supported = !record._cueValidationError && record.subsong !== null && supportedIdentity && (ordinary || availableSubsong);
     record.playbackUnsupportedReason = record.supported ? '' : record._foobarSupported === false || record.subsong === null
       ? 'foobar2000 did not expose a valid exact subsong identifier for this entry.'
-      : record._cueValidationError || 'Import this container or subsong from an existing foobar2000 playlist so its exact track selection can be verified.';
+      : record._cueValidationError || (nativeCue ? 'This track has no exact CUE selection supported by GStreamer.' :
+        'Import this container or subsong from an existing foobar2000 playlist so its exact track selection can be verified.');
     record.valid = record._fileValid === true;
     return record;
   }
@@ -574,7 +647,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
     return task;
   }
 
-  function mutate(operation) {
+  function mutate(operation, {skipUnchanged = false} = {}) {
     if (closed) return Promise.reject(new Error('The music library has been closed.'));
     const task = pending.then(async () => {
       await ensureInitialized();
@@ -586,6 +659,9 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
       let saving = false, importSelection;
       try {
         importSelection = await operation();
+        if (skipUnchanged && !changes.recordUndo.size && playlists === changes.playlists && folders === changes.folders && !changes.setUndo.length) {
+          return returnDeltas ? makeDelta(changes, revision) : list();
+        }
         saving = true;
         await persist();
       } catch (error) {
@@ -595,7 +671,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
         playlists = changes.playlists;
         folders = changes.folders;
         for (const item of changes.setUndo.reverse()) { if (item.present) item.set.add(item.id); else item.set.delete(item.id); }
-        if (saving) { readOnly(error, status.backupPath); publishedSnapshot = undefined; notifyStatus(); }
+        if (saving) { readOnly(error, status.backupPath); notifyStatus(); }
         throw error;
       } finally {
         transaction = undefined;
@@ -619,58 +695,78 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
     return localCovers.save(picture.data);
   }
 
-  async function readTrack(filePath, subsong = 0, foobarMetadata, force = false, cueMetadata) {
+  function parseTrackFile(file, identity, authenticated) {
+    const cacheKey = identity && `${authenticated ? 'cue' : 'file'}\0${file}\0${identity}`;
+    let parsing = cacheKey && parseCache.get(cacheKey);
+    if (parsing) return parsing;
+    parsing = (async () => {
+      const options = { duration: true, skipCovers: false };
+      let metadata, selectCover;
+      if (authenticated && !metadataParser) ({metadata, selectCover} = await nativeCue.readAudioMetadata(file, options));
+      else {
+        if (!metadataParser) metadataModule ||= import('music-metadata').catch(error => {metadataModule = undefined; throw error;});
+        const parser = metadataParser || await metadataModule;
+        const parseFile = typeof parser === 'function' ? parser : parser.parseFile;
+        selectCover = parser.selectCover;
+        metadata = await parseFile(file, options);
+      }
+      const cover = typeof selectCover === 'function' ? selectCover(metadata.common?.picture) : metadata.common?.picture?.[0];
+      try {
+        if (identity && audioFileIdentity(await fileSystem.stat(file, {bigint: true})) !== identity) throw new Error('The audio file changed while its metadata was being read.');
+        metadata.coverUrl = await saveCover(cover);
+      } finally {stripCoverPictures(metadata);}
+      return metadata;
+    })();
+    // A bounded cache shares container reads without retaining an entire large library's cover bytes.
+    if (cacheKey) parseCache.set(cacheKey, parsing);
+    if (parseCache.size > 16) parseCache.delete(parseCache.keys().next().value);
+    return parsing;
+  }
+
+  async function readTrack(filePath, subsong = 0, foobarMetadata, force = false, cueMetadata, backingFile) {
     const base = emptyTrack(filePath, subsong);
     const previous = records.get(base.id);
-    const sourceMetadata = foobarMetadata ? cleanMetadata(foobarMetadata) : previous?._foobarMetadata || (cueMetadata ? cleanMetadata(cueMetadata) : previous?._cueMetadata);
+    const savedFoobarMetadata = previous?._foobarMetadata || (nativeCue && previous?.source === 'foobar2000' ? cleanMetadata(previous) : undefined);
+    const sourceMetadata = foobarMetadata ? cleanMetadata(foobarMetadata) : savedFoobarMetadata || (cueMetadata ? cleanMetadata(cueMetadata) : previous?._cueMetadata);
     const sourceSupported = foobarMetadata ? foobarMetadata.supported !== false && normalizeSubsong(foobarMetadata.subsong) !== null : previous?._foobarSupported;
-    const foobarSource = Boolean(foobarMetadata || previous?._foobarMetadata);
+    const foobarSource = Boolean(foobarMetadata || savedFoobarMetadata);
     const sourceFields = sourceMetadata ? foobarSource
       ? {source: 'foobar2000', sourceScope: 'existing-playlists', metadataSource: 'foobar2000', _foobarMetadata: sourceMetadata, _foobarSupported: sourceSupported, ...(foobarMetadata ? {_cueValidationError: ''} : {})}
       : {source: 'cue', sourceScope: 'explicit-import', metadataSource: 'cue', _cueMetadata: sourceMetadata} : {};
     const cueFields = {};
-    for (const key of ['_cueVerified', '_cuePath', '_cueAuthorizationRoot', '_cueContentHash', '_cueSafetyHash', '_cueTrackCount', '_cueOrder', '_cueValidationError']) if (previous?.[key] !== undefined) cueFields[key] = previous[key];
+    for (const key of CUE_RECORD_FIELDS) if (previous?.[key] !== undefined) cueFields[key] = previous[key];
+    const metadataPath = backingFile || base.path;
     let stat;
-    try { stat = await fileSystem.stat(base.path, {bigint: true}); if (!stat.isFile()) throw new Error('This path is not a regular file.'); }
+    try { stat = await fileSystem.stat(metadataPath, {bigint: true}); if (!stat.isFile()) throw new Error('This path is not a regular file.'); }
     catch (error) {
       return applySupport({ ...(previous || base), ...(sourceMetadata || {}), ...sourceFields, _fileValid: false, valid: false, error: `File unavailable: ${error.message}` });
     }
     transaction.refreshReads?.set(base.id, base.path);
     const identity = audioFileIdentity(stat);
     if (!force && identity && previous?._fileValid && previous._sourceIdentity === identity) {
-      const reused = applySupport({
-        ...previous,
-        ...(foobarMetadata || cueMetadata ? sourceMetadata : {}),
-        ...(foobarMetadata || cueMetadata ? sourceFields : {}),
-      });
+      const reused = {...previous};
+      if (foobarMetadata || cueMetadata) {
+        Object.assign(reused, sourceFields);
+        if (foobarMetadata && previous.source === 'foobar2000') {
+          // Only source tags that actually changed may replace resolved tags.
+          reused.metadataSource = previous.metadataSource;
+          for (const [key, value] of Object.entries(sourceMetadata)) {
+            if (Object.is(value, previous._foobarMetadata?.[key])) continue;
+            reused[key] = value;
+            reused.metadataSource = sourceFields.metadataSource;
+          }
+        } else {
+          if (backingFile && !foobarSource) for (const key of CUE_TAG_FIELDS) reused[key] = base[key];
+          Object.assign(reused, sourceMetadata);
+        }
+      }
       const embedded = previous._embeddedCoverUrl || (previous.coverSource !== 'sidecar' ? previous.coverUrl : '');
-      return localCovers.decorate(reused, embedded);
+      return localCovers.decorate(applySupport(reused), embedded);
     }
     let record = { ...base, ...cueFields, ...(sourceMetadata || {}), ...sourceFields };
     let embeddedUrl = '';
     try {
-      if (!metadataParser) metadataModule ||= import('music-metadata').catch(error => { metadataModule = undefined; throw error; });
-      const parser = metadataParser || await metadataModule;
-      const parseFile = typeof parser === 'function' ? parser : parser.parseFile;
-      const selectCover = parser.selectCover;
-      const cacheKey = identity && `${base.path}\0${identity}`;
-      let parsing = parseCache.get(cacheKey);
-      if (!parsing) {
-        parsing = (async () => {
-          const metadata = await parseFile(base.path, { duration: true, skipCovers: false });
-          const cover = typeof selectCover === 'function' ? selectCover(metadata.common?.picture) : metadata.common?.picture?.[0];
-          try {
-            if (identity && audioFileIdentity(await fileSystem.stat(base.path, {bigint: true})) !== identity) throw new Error('The audio file changed while its metadata was being read.');
-            metadata.coverUrl = await saveCover(cover);
-          }
-          finally { stripCoverPictures(metadata); }
-          return metadata;
-        })();
-        // A bounded cache shares container reads without retaining an entire large library's cover bytes.
-        if (cacheKey) parseCache.set(cacheKey, parsing);
-        if (parseCache.size > 16) parseCache.delete(parseCache.keys().next().value);
-      }
-      const metadata = await parsing;
+      const metadata = await parseTrackFile(metadataPath, identity, Boolean(backingFile));
       const { common = {}, format = {} } = metadata;
       const extracted = cleanMetadata({
         title: common.title, artist: common.artist || common.artists, album: common.album,
@@ -680,7 +776,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
       });
       // File/container metadata is not an individual subsong's title or duration.
       if (base.subsong > 0 || cueMetadata || previous?._cueVerified || ['.cue', '.iso'].includes(path.extname(base.path).toLowerCase())) {
-        for (const key of ['title', 'artist', 'album', 'albumArtist', 'duration', 'trackNumber', 'discNumber', 'year', 'genre']) delete extracted[key];
+        for (const key of CUE_TAG_FIELDS) delete extracted[key];
       }
       record = { ...record, ...extracted, metadataSource: sourceMetadata && (base.subsong > 0 || cueMetadata) ? foobarSource ? 'foobar2000' : 'cue' : 'file', _fileValid: true, valid: true, error: '', metadataError: '' };
       if (identity) record._sourceIdentity = identity;
@@ -693,7 +789,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
       // Cache parsing failures for an unchanged regular file too, while a
       // sample raced by a replacement must be retried on the next refresh.
       if (identity) {
-        const current = await fileSystem.stat(base.path, {bigint: true}).catch(() => null);
+        const current = await fileSystem.stat(metadataPath, {bigint: true}).catch(() => null);
         if (current?.isFile() && audioFileIdentity(current) === identity) record._sourceIdentity = identity;
       }
     }
@@ -725,19 +821,59 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
     return found;
   }
 
+  async function discoverNativeCue(prepared, existing) {
+    const byTrack = new Map(), items = [];
+    const identities = new Set(existing.map(record => record.id));
+    for (const record of existing) {
+      const track = matchCueTrack(prepared, record);
+      if (!track) continue;
+      if (!byTrack.has(track.number)) byTrack.set(track.number, []);
+      byTrack.get(track.number).push(record);
+    }
+    for (const [order, track] of prepared.tracks.entries()) {
+      const matched = byTrack.get(track.number) || [];
+      const primary = matched.find(record => record.path === prepared.request.path) || matched[0];
+      const fallback = {path: prepared.request.path, subsong: track.number};
+      if (!primary && identities.has(trackId(fallback.path, fallback.subsong))) throw new Error('An older CUE identity conflicts with this track number.');
+      const entries = (primary ? [primary, ...matched.filter(item => item !== primary)] : [fallback]).map(record => {
+        const saved = record._cueVerified && record._cueContentHash === prepared.request.contentHash ? cleanMetadata(record) : {};
+        if (record._cueSafetyHash !== prepared.safetyHash) delete saved.duration;
+        return {record, saved};
+      });
+      let sourceDuration;
+      // The last track in each file needs its source duration only when a
+      // matching saved sheet and backing snapshot do not already provide one.
+      if (track.stopNs === -1 && entries.some(({saved}) => saved.duration === undefined)) {
+        try {
+          const stat = await fileSystem.stat(track.path, {bigint: true});
+          sourceDuration = (await parseTrackFile(track.path, audioFileIdentity(stat), true)).format?.duration;
+        } catch { /* Playback will determine the final source duration. */ }
+      }
+      const metadata = nativeCueMetadata(prepared, track, sourceDuration);
+      for (const {record, saved} of entries) {
+        items.push({...metadata, ...saved, path: record.path, subsong: record.subsong, supported: true,
+          backingFile: track.path, cueOrder: order, cueTrackNumber: track.number, cueAlias: Boolean(primary && record !== primary)});
+      }
+    }
+    return items;
+  }
+
   async function indexCue(cuePath, {explicit = true, authorizationRoot} = {}) {
     const resolved = path.resolve(cuePath), key = canonicalPath(resolved);
     if (cueOperations.has(key)) return cueOperations.get(key);
     const operation = (async () => {
-      const existing = [...records.values()].filter(record => record._cuePath && canonicalPath(record._cuePath) === key || canonicalPath(record.path) === key);
+      const existing = [...records.values()].filter(record => (typeof record._cuePath === 'string' && record._cuePath && canonicalPath(record._cuePath) === key) || canonicalPath(record.path) === key);
       const verified = existing.filter(record => record._cueVerified === true);
-      const rememberedRoot = verified.find(record => record._cueAuthorizationRoot)?._cueAuthorizationRoot;
+      const rememberedRoot = (nativeCue ? existing : verified).find(record => record._cueAuthorizationRoot)?._cueAuthorizationRoot;
       const authorized = authorizationRoot || rememberedRoot || undefined;
       let prepared, items, failure;
       try {
         prepared = await inspectCue(resolved, {authorizationRoot: authorized});
         const unchanged = verified.length > 0 && (!explicit || verified.length === prepared.request.trackCount) && verified.every(record => record._cueTrackCount === prepared.request.trackCount && record._cueContentHash === prepared.request.contentHash && record._cueSafetyHash === prepared.safetyHash);
-        if (unchanged) {
+        if (nativeCue) {
+          validateCueAuthorization(prepared, authorized);
+          items = await discoverNativeCue(prepared, existing);
+        } else if (unchanged) {
           // Index order can differ from CUE order when a track already existed.
           // Pre-existing libraries without an ordinal keep their saved order.
           items = verified.sort((left, right) => (left._cueOrder ?? Number.MAX_SAFE_INTEGER) - (right._cueOrder ?? Number.MAX_SAFE_INTEGER))
@@ -750,14 +886,16 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
         await prepared.recheck();
       } catch (error) { failure = error; }
       if (failure) {
-        const reason = `CUE requires verified discovery or an existing foobar2000 playlist: ${failure.message}`;
+        const reason = nativeCue ? `CUE could not be verified for playback: ${failure.message}` :
+          `CUE requires verified discovery or an existing foobar2000 playlist: ${failure.message}`;
         const ids = [];
         if (existing.length) {
           for (const record of existing) {
             let valid = false, error = '';
             try {const stat = await fileSystem.lstat(record.path); valid = stat.isFile() && !stat.isSymbolicLink(); if (!valid) error = 'File unavailable: this path is not a regular file.';}
             catch (failure) {error = `File unavailable: ${failure.message}`;}
-            setRecord(applySupport({...record, _fileValid: valid, error, ...(record.source === 'foobar2000' ? {} : {_cueVerified: false, _cueValidationError: reason})}));
+            const cueState = nativeCue ? {_cueValidationError: reason} : record.source === 'foobar2000' ? {} : {_cueVerified: false, _cueValidationError: reason};
+            setRecord(applySupport({...record, _fileValid: valid, error, ...cueState}));
             ids.push(record.id);
           }
         } else if (explicit || !excludedTrackIds.has(trackId(resolved))) {
@@ -771,27 +909,122 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
         }
         return {ids, verified: false};
       }
-      const accepted = new Set();
+      const accepted = new Set(), matched = new Set();
       for (const [order, item] of items.entries()) {
         const id = trackId(item.path, item.subsong);
-        accepted.add(id);
+        matched.add(id);
+        if (!nativeCue || !item.cueAlias) accepted.add(id);
         if (explicit) setMembership(excludedTrackIds, id, false);
         else if (excludedTrackIds.has(id)) continue;
-        const record = await readTrack(item.path, item.subsong, undefined, false, item);
+        const record = await readTrack(item.path, item.subsong, undefined, false, item, nativeCue ? item.backingFile : undefined);
         setRecord(applySupport({...record, _cueVerified: true, _cuePath: resolved, _cueAuthorizationRoot: authorized || '',
           _cueContentHash: prepared.request.contentHash, _cueSafetyHash: prepared.safetyHash, _cueTrackCount: prepared.request.trackCount,
-          _cueOrder: order, _cueValidationError: ''}));
+          ...(nativeCue ? {_cueTrackNumber: item.cueTrackNumber} : {}),
+          _cueOrder: nativeCue ? item.cueOrder : order, _cueValidationError: ''}));
       }
       await prepared.recheck();
       for (const record of existing) {
-        if (accepted.has(record.id) || record.source === 'foobar2000') continue;
+        if (matched.has(record.id) || (!nativeCue && record.source === 'foobar2000')) continue;
         if (!record._cueVerified && record.path === resolved && record.subsong === 0 && !record._cueContentHash) deleteRecord(record.id);
-        else setRecord(applySupport({...record, _cueVerified: false, _cueValidationError: 'The backend no longer verifies this exact CUE track.'}));
+        else setRecord(applySupport({...record, _cueVerified: nativeCue ? record._cueVerified : false,
+          _cueValidationError: nativeCue ? 'The current CUE sheet no longer verifies this exact track.' : 'The backend no longer verifies this exact CUE track.'}));
       }
       return {ids: accepted, verified: true};
     })();
     cueOperations.set(key, operation);
     return operation;
+  }
+
+  function savedFlacCueRecords(file) {
+    if (!transaction.flacCueRecords) {
+      const groups = new Map();
+      for (const record of records.values()) {
+        if (path.extname(record.path).toLowerCase() !== '.flac' || !record.subsong || record._cuePath || record._cueVerified ||
+            (!record._embeddedCueWitness && record.source !== 'foobar2000')) continue;
+        if (!groups.has(record.path)) groups.set(record.path, []);
+        groups.get(record.path).push(record);
+      }
+      transaction.flacCueRecords = groups;
+    }
+    return transaction.flacCueRecords.get(file) || [];
+  }
+
+  async function invalidateEmbeddedFlac(existing, reason) {
+    let known = false;
+    for (const record of existing) {
+      if (!record._embeddedCueWitness) continue;
+      known = true;
+      const updated = await readTrack(record.path, record.subsong, undefined, false, undefined, record.path);
+      setRecord(applySupport({...updated, _cueValidationError: reason}));
+    }
+    return known ? new Set() : undefined;
+  }
+
+  async function discoverEmbeddedFlac(file, explicit) {
+    const existing = savedFlacCueRecords(file);
+    let sheet;
+    try {sheet = await nativeCue.inspectEmbeddedFlac(file);}
+    catch (error) {
+      return invalidateEmbeddedFlac(existing, `Embedded FLAC cuesheet could not be verified: ${error.reason || error.message}`);
+    }
+    if (!sheet?.tracks.length) {
+      const previous = await invalidateEmbeddedFlac(existing, 'The file no longer contains a playable FLAC cuesheet.');
+      return explicit && !sheet ? undefined : previous;
+    }
+
+    let fileMetadata = {};
+    try { fileMetadata = await parseTrackFile(file, sheet.witness, true); } catch { /* Timing is verified independently of names and artwork. */ }
+    const descriptions = describeEmbeddedFlac(sheet.tracks, fileMetadata);
+    const textNumbers = existing.some(record => !record._embeddedCueWitness) ? await sheet.legacyTextTrackNumbers() : new Set();
+    const saved = new Map();
+    for (const record of existing) {
+      if (!record._embeddedCueWitness && (record._foobarSupported === false || textNumbers.has(record.subsong))) continue;
+      const number = embeddedFlacTrackNumber(record);
+      if (!saved.has(number)) saved.set(number, []);
+      saved.get(number).push(record);
+    }
+
+    const staged = [], accepted = new Set(), reserved = new Set(), matched = new Set(), exclusions = [];
+    for (const [order, track] of sheet.tracks.entries()) {
+      const aliases = saved.get(track.number) || [];
+      let subsong = track.number;
+      // A saved opaque subsong can occupy another track's natural ID. Allocate
+      // a separate ID and persist its track number so later scans keep it.
+      if (!aliases.length) {
+        while (records.has(trackId(file, subsong)) || reserved.has(subsong)) subsong += 256;
+        reserved.add(subsong);
+      }
+      const entries = aliases.length ? aliases : [emptyTrack(file, subsong)];
+      const trackExclusion = embeddedFlacExclusion(file, track.number);
+      if (explicit) exclusions.push(trackExclusion);
+      const candidates = [];
+      for (const entry of entries) {
+        matched.add(entry.id);
+        if (explicit) exclusions.push(entry.id);
+        else if (excludedTrackIds.has(trackExclusion) || excludedTrackIds.has(entry.id)) continue;
+        const metadata = descriptions[order];
+        const record = await readTrack(file, entry.subsong, undefined, false, metadata, file);
+        const updated = applySupport({...record, trackNumber: track.number, duration: track.duration,
+          _embeddedCueWitness: sheet.witness, _cueTrackNumber: track.number, _cueValidationError: ''});
+        staged.push(updated);
+        candidates.push(updated);
+      }
+      const primary = candidates.find(record => record.subsong === track.number) || candidates[0];
+      if (primary) accepted.add(primary.id);
+    }
+    await sheet.recheck();
+    for (const id of exclusions) setMembership(excludedTrackIds, id, false);
+    for (const record of staged) setRecord(record);
+    await invalidateEmbeddedFlac(existing.filter(record => !matched.has(record.id)), 'The current FLAC cuesheet no longer verifies this track number.');
+    return accepted;
+  }
+
+  function indexEmbeddedFlac(file, explicit) {
+    if (!nativeCue || !supportsSubsongs || path.extname(file).toLowerCase() !== '.flac') return;
+    transaction.flacCueOperations ||= new Map();
+    const scans = transaction.flacCueOperations;
+    if (!scans.has(file)) scans.set(file, discoverEmbeddedFlac(file, explicit));
+    return scans.get(file);
   }
 
   async function indexPaths(filePaths, explicit = true, authorizationRoot, selection) {
@@ -801,6 +1034,14 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
         if (selection) for (const id of ids) {
           selection.indexed.add(id);
           if (verified && !selection.candidates.has(id)) selection.candidates.set(id, resolved);
+        }
+        continue;
+      }
+      const embedded = await indexEmbeddedFlac(resolved, explicit);
+      if (embedded) {
+        if (selection) for (const id of embedded) {
+          selection.indexed.add(id);
+          if (!selection.candidates.has(id)) selection.candidates.set(id, resolved);
         }
         continue;
       }
@@ -1104,7 +1345,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
       if (closed && !initialization) return Promise.reject(new Error('The music library has been closed.'));
       return initialize(options);
     },
-    reset, list, getStatus, getCuePlaybackRequests,
+    reset, list, getStatus, getSnapshotState, getCuePlaybackRequests, resolveGStreamerLocation, resolveGStreamerCueBatch,
     planCoverCollection(options) { return coverMaintenance(() => planCoverCollection(options)); },
     collectCovers: startCoverCollection,
     getTrack(id) { const record = publishedRecords.get(id); return record ? publicTrack(record) : null; },
@@ -1127,14 +1368,15 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
         async function importItems(items) {
           const ids = [];
           for (const item of Array.isArray(items) ? items : []) {
-            if (!item || typeof item.path !== 'string' || !path.isAbsolute(item.path) || excludedTrackIds.has(trackId(item.path, item.subsong))) continue;
+            if (!item || typeof item.path !== 'string' || !path.isAbsolute(item.path)) continue;
             const id = trackId(item.path, item.subsong);
+            if (excludedTrackIds.has(id)) continue;
             let record = indexed.get(id);
             if (!record) {
               record = await readTrack(item.path, item.subsong, item);
               record.source = 'foobar2000';
               indexed.set(id, record);
-              setRecord(record);
+              if (!isDeepStrictEqual(record, records.get(id))) setRecord(record);
             }
             ids.push(record.id);
           }
@@ -1153,21 +1395,33 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
             setMembership(importedPlaylistIds, id, true);
           }
         }
-      });
+      }, {skipUnchanged: true});
     },
     refresh() {
       return mutate(async () => {
         transaction.refreshReads = new Map();
-        const cueRecords = [...records.values()].filter(record => record._cuePath);
+        const previous = [...records.values()], cueRecords = previous.filter(record => record._cuePath);
         for (const record of cueRecords) await indexCue(record._cuePath, {explicit: false, authorizationRoot: record._cueAuthorizationRoot || undefined});
-        for (const record of records.values()) if (!record._cuePath) setRecord(await readTrack(record.path, record.subsong));
+        for (const record of previous) {
+          if (record._cuePath) continue;
+          await indexEmbeddedFlac(record.path, false);
+          if (!records.get(record.id)?._embeddedCueWitness) setRecord(await readTrack(record.path, record.subsong));
+        }
         for (const folder of folders) await indexPaths(await discover(folder, { strict: false }), false, folder);
       });
     },
     remove(ids) {
       return mutate(() => {
         const removals = new Set(uniqueIds(ids, records));
-        for (const id of removals) { setMembership(excludedTrackIds, id, true); deleteRecord(id); }
+        for (const id of removals) {
+          const record = records.get(id);
+          if (record._embeddedCueWitness && !savedFlacCueRecords(record.path).some(alias =>
+            alias._embeddedCueWitness && alias._cueTrackNumber === record._cueTrackNumber && !removals.has(alias.id))) {
+            setMembership(excludedTrackIds, embeddedFlacExclusion(record.path, record._cueTrackNumber), true);
+          }
+          setMembership(excludedTrackIds, id, true);
+          deleteRecord(id);
+        }
         for (const candidate of playlists) {
           if (candidate.trackIds.some(id => removals.has(id))) { const playlist = requirePlaylist(candidate.id); playlist.trackIds = playlist.trackIds.filter(id => !removals.has(id)); playlist.updatedAt = new Date().toISOString(); }
         }

@@ -11,6 +11,13 @@ const HASH = /^[a-f0-9]{64}$/;
 const PRIVATE_SEGMENTS = /^(?:backend|data|auth|authentication|cookies|profiles?|user data|webview2-profile|evidence|review-evidence|\.git|tools?|toolchains?|vendor|cache)$/i;
 const PRIVATE_FILES = /^(?:\.env(?:\..*)?|\.npmrc|\.git-credentials|.*\.(?:pem|key|pfx|p12|p8|token|log|bak|tmp))$/i;
 const MANIFESTS = ['installer/public-files.json', 'installer/dependency-files.json', 'installer/electron-files.json'];
+const GST_VERSION = '1.1.3';
+const GST_RUNTIME = 'resources/gstreamer/win32-x64';
+const GST_HELPER_RELATIVE = 'native/gstreamer/bin/win32-x64/still-gstreamer.exe';
+const GST_HELPER = 'resources/app/' + GST_HELPER_RELATIVE;
+const GST_LOCKS = ['installer/gstreamer-runtime.json', 'installer/gstreamer-source.json'];
+const GST_ARCHIVE = Object.freeze({name: 'STILL-GStreamer-1.28.9-Windows-x64-Source.tar', bytes: 97450496,
+  sha256: '6696523e968472a3c7a2ca7faf73e37e733c9a4978d2dd804659ce9d2e20ff7b'});
 const MARKER_PATH = 'public-release.json';
 const PUBLIC_MARKER = Object.freeze({schemaVersion: 1, distribution: 'public', userDataDirectory: 'STILL', backendBootstrapManifest: 'manifests/public-backend.json'});
 const PUBLIC_POLICY = Object.freeze({schemaVersion: 1, policyId: 'still-public-in-process-v1', outputs: []});
@@ -60,6 +67,23 @@ function regularBytes(root, relative) {
     if (![after, named].every(stat => stat.isFile() && stat.nlink === 1n && ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].every(key => stat[key] === before[key])) || BigInt(bytes.length) !== before.size) throw new Error(`Public input changed while reading: ${relative}`);
     return bytes;
   } finally {fs.closeSync(descriptor);}
+}
+function fileRecordAt(root, relative, maxBytes = 2 * 1024 ** 3 - 1) {
+  safeRelative(relative);
+  const filename = assertNoLinks(path.join(root, relative)), fd = fs.openSync(filename, 'r');
+  try {
+    const before = fs.fstatSync(fd, {bigint: true});
+    if (!before.isFile() || before.nlink !== 1n || before.size > BigInt(maxBytes)) throw new Error('Invalid or oversized file: ' + relative);
+    const hash = createHash('sha256'), chunk = Buffer.allocUnsafe(1024 * 1024);
+    let total = 0, count;
+    while ((count = fs.readSync(fd, chunk, 0, chunk.length, null)) !== 0) {
+      total += count;
+      if (total > maxBytes || BigInt(total) > before.size) throw new Error('File grew during hashing: ' + relative);
+      hash.update(chunk.subarray(0, count));
+    }
+    if (BigInt(total) !== before.size || ![fs.fstatSync(fd, {bigint: true}), fs.lstatSync(assertNoLinks(filename), {bigint: true})].every(stat => stat.isFile() && stat.nlink === 1n && ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].every(key => stat[key] === before[key]))) throw new Error('File changed during hashing: ' + relative);
+    return {bytes: total, sha256: hash.digest('hex')};
+  } finally {fs.closeSync(fd);}
 }
 function walkFiles(directory, prefix = '') {
   assertNoLinks(directory);
@@ -143,9 +167,51 @@ function publicRuntimeFiles() {
     cueReadLeaseManifest: {relativePath: CUE_READ_LEASE_ASSET.relativePath, sha256: CUE_READ_LEASE_ASSET.reviewedSha256}}}, null, 2)}\n`);
   return {[PRIVATE_RUNTIME_SOURCE_PATHS[0]]: policy, [PRIVATE_RUNTIME_SOURCE_PATHS[1]]: registry};
 }
-function loadInputs(sourceRoot = ROOT, {dependencyRoot = sourceRoot, electronRoot = path.join(sourceRoot, 'node_modules/electron/dist'), bootstrapRoot = path.join(sourceRoot, 'tools/public-bootstrap-auto-20261108'), pinOfficial = true} = {}) {
-  sourceRoot = assertNoLinks(sourceRoot); dependencyRoot = assertNoLinks(dependencyRoot); electronRoot = assertNoLinks(electronRoot); bootstrapRoot = assertNoLinks(bootstrapRoot);
-  const manifestBytes = MANIFESTS.map(relative => regularBytes(sourceRoot, relative));
+function gstInputs(sourceRoot) {
+  const [runtime, source] = GST_LOCKS.map(file => JSON.parse(regularBytes(sourceRoot, file)));
+  const notices = source.derivedNotices.map(item => ({path: 'share/' + item.path.replace(/^([^/]+)\//, 'licenses/$1/'), size: item.size, sha256: item.sha256}));
+  const release = {name: GST_ARCHIVE.name, size: GST_ARCHIVE.bytes, sha256: GST_ARCHIVE.sha256, url: source.releaseUrl + '/' + GST_ARCHIVE.name};
+  const index = Buffer.from(JSON.stringify({...source, release}, null, 2) + '\n');
+  const files = [...runtime.files, ...notices, {path: runtime.sourceIndexPath, size: index.length, sha256: sha256(index)}, runtime.patchedPlugin];
+  if (source.archiveName !== GST_ARCHIVE.name || source.releaseUrl !== 'https://github.com/fask999/still-player/releases/download/v1.1.3' ||
+      runtime.gstreamerVersion !== '1.28.9' || runtime.sourceIndexPath !== 'share/sources/gstreamer-source.json' || files.length !== 131) throw new Error('Unreviewed GStreamer release input');
+  validateFileList({schemaVersion: 1, files: files.map(({path}) => ({path}))});
+  if (files.slice(0, -1).reduce((total, item) => total + item.size, 188416) !== 39078730) throw new Error('GStreamer runtime closure byte count changed');
+  return {files, source};
+}
+function verifyBuiltPE(root, file) {
+  const bytes = regularBytes(root, file);
+  const header = bytes.length > 64 && bytes.readUInt32LE(60);
+  if (!header || header > bytes.length - 264 || bytes.readUInt16LE(0) !== 0x5a4d || bytes.readUInt32LE(header) !== 0x4550 ||
+      bytes.readUInt16LE(header + 4) !== 0x8664 || bytes.readUInt16LE(header + 24) !== 0x20b ||
+      /(?:[a-z]:[\\\/](?:users|projects|workspace|a|tools|foobar2000)[\\\/]|\.super-agent|\.codex|RSDS)/i.test(bytes.toString('latin1')) ||
+      /(?:[a-z]:[\\\/](?:users|projects|workspace|a|tools|foobar2000)[\\\/]|\.super-agent|\.codex)/i.test(bytes.toString('utf16le'))) throw new Error('Unexpected rebuilt AMD64 PE payload: ' + file);
+  return {bytes: bytes.length, sha256: sha256(bytes)};
+}
+function checkGstReceipt(receipt, source, helper, plugin) {
+  exactKeys(receipt, ['schemaVersion', 'batchSha256', 'modifiedSources', 'patchedPlugin', 'helper'], 'WASAPI2 rebuild receipt');
+  if (helper.bytes !== 189952 || plugin.bytes !== 188416 || receipt.schemaVersion !== 1 || receipt.batchSha256 !== source.wasapiCompilation.batch.sha256 ||
+      JSON.stringify(receipt.modifiedSources) !== JSON.stringify(source.generatedWasapi2.filter(file => file.modificationNotice)) ||
+      ![[receipt.helper, helper], [receipt.patchedPlugin, plugin]].every(([expected, actual]) => expected.size === actual.bytes && expected.sha256 === actual.sha256)) throw new Error('GStreamer rebuild receipt does not match candidate binaries');
+}
+function checkNativeProof(proof) {
+  exactKeys(proof, ['buildOnly', 'contracts'], 'native validation');
+  exactKeys(proof.buildOnly, ['helperSha256', 'pluginSha256'], 'BuildOnly record');
+  if (!Object.values(proof.buildOnly).every(value => HASH.test(value))) throw new Error('Invalid BuildOnly binary hash');
+  exactKeys(proof.contracts, ['exitCodes', 'pipe', 'typed'], 'native test records');
+  exactKeys(proof.contracts.exitCodes, ['bytes', 'sha256'], 'native command exit record');
+  for (const [name, count] of [['pipe', 8], ['typed', 65]]) {
+    const result = proof.contracts[name];
+    exactKeys(result, ['bytes', 'sha256', 'passed', 'failed', 'skipped'], 'native test output record');
+    if (result.passed !== count || result.failed !== 0 || result.skipped !== 0) throw new Error('Incomplete native contract evidence');
+  }
+  if (!Object.values(proof.contracts).every(result => Number.isSafeInteger(result.bytes) && result.bytes > 0 && HASH.test(result.sha256))) throw new Error('Invalid native contract output hash');
+}
+function loadInputs(sourceRoot = ROOT, {dependencyRoot = sourceRoot, electronRoot = path.join(sourceRoot, 'node_modules/electron/dist'), bootstrapRoot = path.join(sourceRoot, 'tools/public-bootstrap-auto-20261108'), pinOfficial = true, gstreamerRoot, nativeBuild} = {}) {
+  sourceRoot = assertNoLinks(sourceRoot); dependencyRoot = assertNoLinks(dependencyRoot); electronRoot = assertNoLinks(electronRoot);
+  const gstreamer = JSON.parse(regularBytes(sourceRoot, 'package.json')).version === GST_VERSION;
+  const manifests = gstreamer ? [...MANIFESTS, ...GST_LOCKS] : MANIFESTS;
+  const manifestBytes = manifests.map(relative => regularBytes(sourceRoot, relative));
   const [app, dependencies, electron] = manifestBytes.map(bytes => JSON.parse(bytes));
   const appFiles = validateFileList(app), dependencyFiles = validateFileList(dependencies, {hashed: true, label: 'dependency list'}), electronFiles = validateFileList(electron, {hashed: true, label: 'Electron list'});
   if (electron.version !== '45.1.0' || electron.architecture !== 'x64' || electron.archive !== 'electron-v45.1.0-win32-x64.zip' || !HASH.test(electron.archiveSha256)) throw new Error('Unreviewed Electron distribution');
@@ -182,15 +248,11 @@ function loadInputs(sourceRoot = ROOT, {dependencyRoot = sourceRoot, electronRoo
     inputs.push({base, source, destination, bytes: bytes.length, sha256: hash});
   }
   for (const item of appFiles) {
-    if (!/^(?:src\/|native\/(?:apple-host\/bin|backend-job|foobar-spectrum\/package|desktop-media\/bin|cue-read-lease\/bin)\/|scripts\/foobar-coreaudio-probe\.(?:exe|cs)$|manifests\/|docs\/public-[a-z-]+\.md$|installer\/NSIS-COPYING\.txt$)/.test(item.path)) throw new Error(`Unapproved application input: ${item.path}`);
+    if (!(gstreamer && ['docs/gstreamer-playback.md', 'docs/gstreamer-redistribution.md', 'THIRD_PARTY_NOTICES.md'].includes(item.path)) && !/^(?:src\/|native\/(?:apple-host\/bin|backend-job|foobar-spectrum\/package|desktop-media\/bin|cue-read-lease\/bin)\/|scripts\/foobar-coreaudio-probe\.(?:exe|cs)$|manifests\/|docs\/public-[a-z-]+\.md$|installer\/NSIS-COPYING\.txt$)/.test(item.path)) throw new Error(`Unapproved application input: ${item.path}`);
     if (PRIVATE_RUNTIME_SOURCE_PATHS.includes(item.path)) continue;
     add(sourceRoot, item.path, `resources/app/${item.path}`);
   }
-  if (!appFiles.some(item => item.path === PUBLIC_MARKER.backendBootstrapManifest)) throw new Error('Public bootstrap manifest must be explicitly allowlisted');
-  const bootstrap = JSON.parse(regularBytes(sourceRoot, PUBLIC_MARKER.backendBootstrapManifest));
-  const bootstrapFiles = validateBootstrapManifest(bootstrap, {pinOfficial});
-  if (fs.existsSync(path.join(bootstrapRoot, 'BOOTSTRAP-INCOMPLETE'))) throw new Error('Public bootstrap resource stage is incomplete');
-  if (pinOfficial) {
+  if (pinOfficial || gstreamer) {
     const desktop = verifyDesktopMediaRuntimeAssets(sourceRoot);
     assertExactFiles(appFiles.filter(item => item.path.startsWith('native/desktop-media/')).map(item => item.path), DESKTOP_MEDIA_FILES.map(name => `native/desktop-media/bin/${name}`), 'desktop media runtime allowlist');
     for (const file of desktop.files) {
@@ -203,15 +265,36 @@ function loadInputs(sourceRoot = ROOT, {dependencyRoot = sourceRoot, electronRoo
       const copiedInput = inputs.find(item => item.destination === `resources/app/${file.relativePath}`);
       if (!copiedInput || copiedInput.sha256 !== file.sha256) throw new Error('CUE lease runtime differs from its top-level approved pin');
     }
-    const receipt = JSON.parse(regularBytes(bootstrapRoot, 'BOOTSTRAP-RESOURCES.json')), signature = receipt.officialInstaller?.signature;
-    if (receipt.sourceManifestSha256 !== sha256(regularBytes(sourceRoot, 'installer/bootstrap-sources.json')) || signature?.status !== 'Valid' ||
-        signature.subject !== OFFICIAL_INSTALLER.signerSubject || signature.thumbprint !== OFFICIAL_INSTALLER.signerThumbprint) throw new Error('Public bootstrap preparation/signature receipt is invalid');
-    assertExactFiles(walkFiles(bootstrapRoot), [...bootstrapFiles.map(item => item.sourcePath), 'BOOTSTRAP-RESOURCES.json'], 'bootstrap resource stage');
   }
-  for (const item of bootstrapFiles) add(bootstrapRoot, item.sourcePath, `resources/app/${item.sourcePath}`, item);
-  if (pinOfficial) {
-    const launcher = inputs.find(item => item.destination === 'resources/app/native/backend-job/StillBackendLauncher.exe');
-    if (!launcher || launcher.sha256 !== PUBLIC_LAUNCHER_SHA256 || !inputs.some(item => item.destination === 'resources/app/installer/NSIS-COPYING.txt')) throw new Error('Public launcher or installer license is missing or changed');
+  let bootstrap = null, native = null, nativeProof = null;
+  if (gstreamer) {
+    if (!gstreamerRoot || !nativeBuild) throw new Error('The candidate requires the newly built GStreamer runtime and helper');
+    const gst = gstInputs(sourceRoot), plugin = gst.files.at(-1).path;
+    assertExactFiles(walkFiles(gstreamerRoot), gst.files.map(item => item.path), 'GStreamer runtime');
+    native = JSON.parse(regularBytes(nativeBuild, gst.source.wasapiCompilation.receipt));
+    nativeProof = JSON.parse(regularBytes(nativeBuild, 'release-native-proof.json'));
+    checkNativeProof(nativeProof);
+    checkGstReceipt(native, gst.source, verifyBuiltPE(nativeBuild, 'still-gstreamer.exe'), verifyBuiltPE(gstreamerRoot, plugin));
+    for (const item of gst.files) add(gstreamerRoot, item.path, GST_RUNTIME + '/' + item.path,
+      item.path === plugin ? {bytes: native.patchedPlugin.size, sha256: native.patchedPlugin.sha256} : {bytes: item.size, sha256: item.sha256});
+    add(nativeBuild, 'still-gstreamer.exe', GST_HELPER, {bytes: native.helper.size, sha256: native.helper.sha256});
+  } else {
+    bootstrapRoot = assertNoLinks(bootstrapRoot);
+    if (!appFiles.some(item => item.path === PUBLIC_MARKER.backendBootstrapManifest)) throw new Error('Public bootstrap manifest must be explicitly allowlisted');
+    bootstrap = JSON.parse(regularBytes(sourceRoot, PUBLIC_MARKER.backendBootstrapManifest));
+    const bootstrapFiles = validateBootstrapManifest(bootstrap, {pinOfficial});
+    if (fs.existsSync(path.join(bootstrapRoot, 'BOOTSTRAP-INCOMPLETE'))) throw new Error('Public bootstrap resource stage is incomplete');
+    if (pinOfficial) {
+      const receipt = JSON.parse(regularBytes(bootstrapRoot, 'BOOTSTRAP-RESOURCES.json')), signature = receipt.officialInstaller?.signature;
+      if (receipt.sourceManifestSha256 !== sha256(regularBytes(sourceRoot, 'installer/bootstrap-sources.json')) || signature?.status !== 'Valid' ||
+          signature.subject !== OFFICIAL_INSTALLER.signerSubject || signature.thumbprint !== OFFICIAL_INSTALLER.signerThumbprint) throw new Error('Public bootstrap preparation/signature receipt is invalid');
+      assertExactFiles(walkFiles(bootstrapRoot), [...bootstrapFiles.map(item => item.sourcePath), 'BOOTSTRAP-RESOURCES.json'], 'bootstrap resource stage');
+    }
+    for (const item of bootstrapFiles) add(bootstrapRoot, item.sourcePath, `resources/app/${item.sourcePath}`, item);
+    if (pinOfficial) {
+      const launcher = inputs.find(item => item.destination === 'resources/app/native/backend-job/StillBackendLauncher.exe');
+      if (!launcher || launcher.sha256 !== PUBLIC_LAUNCHER_SHA256 || !inputs.some(item => item.destination === 'resources/app/installer/NSIS-COPYING.txt')) throw new Error('Public launcher or installer license is missing or changed');
+    }
   }
   for (const item of dependencyFiles) add(dependencyRoot, item.path, `resources/app/${item.path}`, item);
   for (const item of electronFiles) {
@@ -221,16 +304,16 @@ function loadInputs(sourceRoot = ROOT, {dependencyRoot = sourceRoot, electronRoo
   for (const file of ['package.json', 'package-lock.json']) add(sourceRoot, file, `resources/app/${file}`);
   const destinations = inputs.map(item => item.destination.toLowerCase());
   if (new Set(destinations).size !== destinations.length) throw new Error('Public output destination collision');
-  return {inputs, packageInfo, bootstrap, manifests: MANIFESTS.map((file, index) => ({path: file, sha256: sha256(manifestBytes[index])})), electron: {version: electron.version, archive: electron.archive, archiveSha256: electron.archiveSha256}, dependencies: declarations};
+  return {inputs, packageInfo, bootstrap, native, nativeProof, manifests: manifests.map((file, index) => ({path: file, sha256: sha256(manifestBytes[index])})), electron: {version: electron.version, archive: electron.archive, archiveSha256: electron.archiveSha256}, dependencies: declarations};
 }
-function validateOutput(sourceRoot, outputDirectory) {
-  const distribution = assertNoLinks(path.join(sourceRoot, 'dist'), {allowMissing: true}), output = assertNoLinks(outputDirectory, {allowMissing: true});
+function validateOutput(sourceRoot, outputDirectory, outputRoot = path.join(sourceRoot, 'dist')) {
+  const distribution = assertNoLinks(outputRoot, {allowMissing: true}), output = assertNoLinks(outputDirectory, {allowMissing: true});
   if (path.dirname(output).toLowerCase() !== distribution.toLowerCase() || !/^Still-public-[a-zA-Z0-9][a-zA-Z0-9._-]{0,70}$/.test(path.basename(output))) throw new Error('Public package output must be a new named Still-public-* direct child of dist');
   if (fs.existsSync(output)) throw new Error('Public package output already exists; use a fresh build name and retain the existing package');
   return output;
 }
 function snapshotFiles(directory) {
-  return Object.fromEntries(walkFiles(directory).map(relative => {assertPublicPath(relative); const bytes = regularBytes(directory, relative); return [relative, {bytes: bytes.length, sha256: sha256(bytes)}];}));
+  return Object.fromEntries(walkFiles(directory).map(relative => {assertPublicPath(relative); return [relative, fileRecordAt(directory, relative)];}));
 }
 function verifyPublicPackage(directory, {sourceRoot = ROOT, pinOfficial = true} = {}) {
   assertNoLinks(directory);
@@ -240,17 +323,30 @@ function verifyPublicPackage(directory, {sourceRoot = ROOT, pinOfficial = true} 
   if (regularBytes(directory, 'BUILD-INFO.sha256').toString('utf8') !== `${sha256(bytes)}  BUILD-INFO.json\n`) throw new Error('Public build metadata hash mismatch');
   // BUILD-INFO is an integrity record, not authority to extend the payload.
   // Bind its complete namespace to the independently reviewed source lists.
-  const lists = MANIFESTS.map(relative => {const raw = regularBytes(sourceRoot, relative); return {path: relative, sha256: sha256(raw), value: JSON.parse(raw)};});
+  const gstreamer = JSON.parse(regularBytes(sourceRoot, 'package.json')).version === GST_VERSION;
+  if (gstreamer && (info.version !== GST_VERSION || JSON.stringify(info.correspondingSource) !== JSON.stringify(GST_ARCHIVE))) throw new Error('Unexpected GStreamer build version');
+  const lists = (gstreamer ? [...MANIFESTS, ...GST_LOCKS] : MANIFESTS).map(relative => {const raw = regularBytes(sourceRoot, relative); return {path: relative, sha256: sha256(raw), value: JSON.parse(raw)};});
   if (JSON.stringify(info.inputAllowlists) !== JSON.stringify(lists.map(({path: file, sha256: hash}) => ({path: file, sha256: hash})))) throw new Error('Public package allowlist provenance differs from the reviewed source');
   const [app, dependencies, electron] = lists.map(item => item.value);
-  const bootstrapBytes = regularBytes(directory, `resources/app/${PUBLIC_MARKER.backendBootstrapManifest}`);
-  if (!bootstrapBytes.equals(regularBytes(sourceRoot, PUBLIC_MARKER.backendBootstrapManifest))) throw new Error('Packaged bootstrap manifest differs from the reviewed source');
-  const bootstrap = JSON.parse(bootstrapBytes);
-  const bootstrapFiles = validateBootstrapManifest(bootstrap, {pinOfficial});
+  let bootstrapFiles = [], gstFiles = [];
+  if (gstreamer) {
+    const gst = gstInputs(sourceRoot);
+    const runtime = path.join(directory, GST_RUNTIME), plugin = gst.files.at(-1).path;
+    checkNativeProof(info.nativeProof);
+    checkGstReceipt(info.nativeBuild, gst.source, verifyBuiltPE(directory, GST_HELPER), verifyBuiltPE(runtime, plugin));
+    gstFiles = gst.files.map(item => ({...item, bytes: item.size, destination: GST_RUNTIME + '/' + item.path}));
+    gstFiles[gstFiles.length - 1] = {destination: GST_RUNTIME + '/' + plugin, bytes: info.nativeBuild.patchedPlugin.size, sha256: info.nativeBuild.patchedPlugin.sha256};
+    gstFiles.push({destination: GST_HELPER, bytes: info.nativeBuild.helper.size, sha256: info.nativeBuild.helper.sha256});
+  } else {
+    const bootstrapBytes = regularBytes(directory, `resources/app/${PUBLIC_MARKER.backendBootstrapManifest}`);
+    if (!bootstrapBytes.equals(regularBytes(sourceRoot, PUBLIC_MARKER.backendBootstrapManifest))) throw new Error('Packaged bootstrap manifest differs from the reviewed source');
+    const bootstrap = JSON.parse(bootstrapBytes);
+    bootstrapFiles = validateBootstrapManifest(bootstrap, {pinOfficial});
+  }
   const approvedSources = [...validateFileList(app).filter(item => !PRIVATE_RUNTIME_SOURCE_PATHS.includes(item.path)).map(item => `resources/app/${item.path}`),
     ...validateFileList(dependencies, {hashed: true}).map(item => `resources/app/${item.path}`),
     ...validateFileList(electron, {hashed: true}).filter(item => item.path !== 'resources/default_app.asar').map(item => item.path === 'electron.exe' ? 'Still.exe' : item.path),
-    ...bootstrapFiles.map(item => `resources/app/${item.sourcePath}`), 'resources/app/package.json', 'resources/app/package-lock.json'];
+    ...bootstrapFiles.map(item => `resources/app/${item.sourcePath}`), ...gstFiles.map(item => item.destination), 'resources/app/package.json', 'resources/app/package-lock.json'];
   assertExactFiles(Object.keys(info.sourceFiles || {}), approvedSources, 'recorded public source');
   assertExactFiles(Object.keys(info.files), [...approvedSources, ...PRIVATE_RUNTIME_SOURCE_PATHS.map(relative => `resources/app/${relative}`), `resources/app/${MARKER_PATH}`, 'START-HERE.txt', 'THIRD-PARTY-NOTICES.txt'], 'recorded public payload');
   assertExactFiles(walkFiles(directory), [...Object.keys(info.files), 'BUILD-INFO.json', 'BUILD-INFO.sha256'], 'actual public payload');
@@ -268,7 +364,7 @@ function verifyPublicPackage(directory, {sourceRoot = ROOT, pinOfficial = true} 
   verifyCueReadLeaseRuntimeAssets(path.join(directory, 'resources/app'));
   for (const item of [...dependencies.files.map(item => ({...item, destination: `resources/app/${item.path}`})),
     ...electron.files.filter(item => item.path !== 'resources/default_app.asar').map(item => ({...item, destination: item.path === 'electron.exe' ? 'Still.exe' : item.path})),
-    ...bootstrapFiles.map(item => ({...item, destination: `resources/app/${item.sourcePath}`}))]) {
+    ...bootstrapFiles.map(item => ({...item, destination: `resources/app/${item.sourcePath}`})), ...gstFiles]) {
     const actual = info.files[item.destination];
     if (actual.bytes !== item.bytes || actual.sha256 !== item.sha256) throw new Error(`Frozen public runtime hash mismatch: ${item.destination}`);
   }
@@ -277,15 +373,17 @@ function verifyPublicPackage(directory, {sourceRoot = ROOT, pinOfficial = true} 
   if (JSON.stringify(marker) !== JSON.stringify(PUBLIC_MARKER)) throw new Error('Invalid public distribution marker');
   return info;
 }
-function packagePublic({sourceRoot = ROOT, outputDirectory, dependencyRoot = sourceRoot, electronRoot, bootstrapRoot, recordedAt = new Date().toISOString(), validateSources = true, runGit = spawnSync, pinOfficial = true} = {}) {
+function packagePublic({sourceRoot = ROOT, outputDirectory, outputRoot, dependencyRoot = sourceRoot, electronRoot, bootstrapRoot, gstreamerRoot, nativeBuild, recordedAt = new Date().toISOString(), validateSources = true, runGit = spawnSync, pinOfficial = true} = {}) {
   if (!outputDirectory) throw new Error('A fresh public output directory is required');
   if (!Number.isFinite(Date.parse(recordedAt))) throw new Error('Invalid public build timestamp');
-  const output = validateOutput(sourceRoot, outputDirectory);
-  const loaded = loadInputs(sourceRoot, {dependencyRoot, ...(electronRoot ? {electronRoot} : {}), ...(bootstrapRoot ? {bootstrapRoot} : {}), pinOfficial});
+  const output = validateOutput(sourceRoot, outputDirectory, outputRoot);
+  const loaded = loadInputs(sourceRoot, {dependencyRoot, gstreamerRoot, nativeBuild, ...(electronRoot ? {electronRoot} : {}), ...(bootstrapRoot ? {bootstrapRoot} : {}), pinOfficial});
   if (validateSources) {
     require('./build').checkRendererAssets(path.join(sourceRoot, 'src/renderer'));
-    require('./runtime-assets').verifyRuntimeAssets(sourceRoot);
-    require('./install-spectrum-component').verifySpectrumDelivery(sourceRoot);
+    if (!loaded.native) {
+      require('./runtime-assets').verifyRuntimeAssets(sourceRoot);
+      require('./install-spectrum-component').verifySpectrumDelivery(sourceRoot);
+    }
   }
   // Validate every input before the first output write. An output is never
   // reused, so there is no existing app, backend or user profile to overwrite.
@@ -304,7 +402,7 @@ function packagePublic({sourceRoot = ROOT, outputDirectory, dependencyRoot = sou
     writeGenerated(`resources/app/${relative}`, bytes);
   }
   writeGenerated(`resources/app/${MARKER_PATH}`, `${JSON.stringify(PUBLIC_MARKER, null, 2)}\n`);
-  writeGenerated('START-HERE.txt', 'STILL · 静室 — Windows x64\r\n\r\nInstall using the STILL setup. On first launch STILL prepares its dedicated local backend from the carried unchanged official foobar2000 installer using the separate, verified 7-Zip CLI.\r\nOnly allowlisted original members are deployed on this computer; no existing foobar installation or user profile is imported.\r\nApplication data, library, sign-in state and the dedicated backend live under %LOCALAPPDATA%\\STILL.\r\nUninstalling STILL retains this data. Imported audio remains in its original location.\r\nThis build is unsigned. No successful installation or audio playback is claimed by artifact checks.\r\nSee resources\\app\\docs\\public-installer.md for setup and limitations.\r\n');
+  writeGenerated('START-HERE.txt', loaded.native ? 'STILL · 静室 — Windows x64\r\n\r\nSTILL includes its GStreamer playback runtime and runs without a backend install.\r\nUser data is retained in %LOCALAPPDATA%\\STILL after uninstall. Imported audio stays in place.\r\nThis build is unsigned. See the installed public installer guide and third-party notices.\r\n' : 'STILL · 静室 — Windows x64\r\n\r\nInstall using the STILL setup. On first launch STILL prepares its dedicated local backend from the carried unchanged official foobar2000 installer using the separate, verified 7-Zip CLI.\r\nOnly allowlisted original members are deployed on this computer; no existing foobar installation or user profile is imported.\r\nApplication data, library, sign-in state and the dedicated backend live under %LOCALAPPDATA%\\STILL.\r\nUninstalling STILL retains this data. Imported audio remains in its original location.\r\nThis build is unsigned. No successful installation or audio playback is claimed by artifact checks.\r\nSee resources\\app\\docs\\public-installer.md for setup and limitations.\r\n');
   const notices = [
     'STILL retains the existing project authorization. No additional project-wide license is granted by this package.', '',
     `Electron ${loaded.electron.version}: LICENSE and LICENSES.chromium.html at the install root.`,
@@ -319,7 +417,7 @@ function packagePublic({sourceRoot = ROOT, outputDirectory, dependencyRoot = sou
     ...loaded.dependencies.map(item => `${item.path} ${item.version}`), '',
     'foobar2000 itself is included only as the unmodified official setup file; its own license remains applicable. Only the recipient-side app deploys the allowlisted original members into a fresh dedicated directory. No third-party author endorsement is implied.', ''
   ].join('\r\n');
-  writeGenerated('THIRD-PARTY-NOTICES.txt', notices);
+  writeGenerated('THIRD-PARTY-NOTICES.txt', loaded.native ? regularBytes(sourceRoot, 'THIRD_PARTY_NOTICES.md') : notices);
   for (const input of loaded.inputs) {
     const source = regularBytes(input.base, input.source), target = regularBytes(output, input.destination);
     if (sha256(source) !== input.sha256 || sha256(target) !== input.sha256) throw new Error(`Public snapshot drift: ${input.source}`);
@@ -334,8 +432,8 @@ function packagePublic({sourceRoot = ROOT, outputDirectory, dependencyRoot = sou
   const gitDirty = worktree.status === 0 ? Boolean(worktree.stdout.trim()) : null;
   const info = {schemaVersion: 1, builtAt: recordedAt, version: loaded.packageInfo.version, platform: 'win32', arch: 'x64', publicDistribution: true,
     privateUseOnly: false, unsigned: true, gitCommit, gitDirty, sourceSnapshotSha256, sourceFrozenSnapshot: sourceSnapshotSha256, inputAllowlists: loaded.manifests, electron: loaded.electron,
-    dependencies: loaded.dependencies, storage: PUBLIC_MARKER, sourceFiles, files,
-    validation: {status: 'artifact-integrity-only', unverified: ['Interactive install/uninstall and upgrade on a clean Windows account', 'First-run automatic recipient-side backend deployment and real playback', 'Code signing and SmartScreen reputation']}};
+    dependencies: loaded.dependencies, ...(loaded.native ? {nativeBuild: loaded.native, nativeProof: loaded.nativeProof, correspondingSource: GST_ARCHIVE} : {}), storage: PUBLIC_MARKER, sourceFiles, files,
+    validation: {status: 'artifact-integrity-only', unverified: ['Interactive install/uninstall and upgrade on a clean Windows account', loaded.native ? 'Interactive playback on the recipient Windows hardware' : 'First-run automatic recipient-side backend deployment and real playback', 'Code signing and SmartScreen reputation']}};
   const infoBytes = Buffer.from(`${JSON.stringify(info, null, 2)}\n`);
   writeGenerated('BUILD-INFO.json', infoBytes); writeGenerated('BUILD-INFO.sha256', `${sha256(infoBytes)}  BUILD-INFO.json\n`);
   fs.unlinkSync(path.join(output, 'PUBLIC-PACKAGE-INCOMPLETE'));
@@ -343,10 +441,18 @@ function packagePublic({sourceRoot = ROOT, outputDirectory, dependencyRoot = sou
   return {outputDirectory: output, info, buildInfoSha256: sha256(infoBytes)};
 }
 function main(args = process.argv.slice(2)) {
-  if (args.length !== 2 || args[0] !== '--output') throw new Error('Usage: node scripts/package-public.js --output dist/Still-public-<fresh-name>');
-  const result = packagePublic({outputDirectory: path.resolve(ROOT, args[1])});
+  const options = new Map([['--output', 'outputDirectory'], ['--output-root', 'outputRoot'], ['--dependency-root', 'dependencyRoot'],
+    ['--electron-root', 'electronRoot'], ['--gstreamer-root', 'gstreamerRoot'], ['--native-build', 'nativeBuild']]);
+  const values = {};
+  for (let i = 0; i < args.length; i += 2) {
+    const name = options.get(args[i]), value = args[i + 1];
+    if (!name || values[name] || !value || value.startsWith('--')) throw new Error('Invalid public package argument: ' + args[i]);
+    values[name] = path.resolve(ROOT, value);
+  }
+  if (!values.outputDirectory) throw new Error('Use --output with a fresh Still-public-* directory');
+  const result = packagePublic(values);
   process.stdout.write(`Public package verified: ${result.outputDirectory}\nBUILD-INFO SHA256: ${result.buildInfoSha256}\n`);
 }
 if (require.main === module) {try {main();} catch (error) {process.stderr.write(`${error.message}\n`); process.exitCode = 1;}}
-module.exports = {ROOT, HASH, MANIFESTS, MARKER_PATH, PUBLIC_MARKER, PUBLIC_POLICY, OFFICIAL_INSTALLER, EXTRACTOR_PATHS, EXTRACTOR_PINS, sha256, safeRelative, assertPublicPath, assertNoLinks, regularBytes, walkFiles,
+module.exports = {GST_VERSION, GST_ARCHIVE, GST_RUNTIME, GST_HELPER, fileRecordAt, ROOT, HASH, MANIFESTS, MARKER_PATH, PUBLIC_MARKER, PUBLIC_POLICY, OFFICIAL_INSTALLER, EXTRACTOR_PATHS, EXTRACTOR_PINS, sha256, safeRelative, assertPublicPath, assertNoLinks, regularBytes, walkFiles,
   validateFileList, validateBootstrapManifest, publicRuntimeFiles, assertExactFiles, loadInputs, validateOutput, snapshotFiles, verifyPublicPackage, packagePublic, main};

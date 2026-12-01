@@ -6,11 +6,13 @@ const channels = new Set([
   'backend:setupStatus', 'backend:setupBegin', 'backend:setupComplete', 'backend:setupCancel',
   'desktop:status', 'desktop:sleepTimer:set', 'desktop:sleepTimer:cancel',
   'dac:list', 'dac:prepare', 'dac:confirm', 'dac:revoke',
-  'source:status', 'source:select', 'apple:status', 'apple:library', 'apple:search', 'apple:authorize', 'backend:retry',
+  'source:status', 'backend:retry',
   'library:list', 'library:import', 'library:refresh', 'library:remove', 'library:reveal',
   'playlist:create', 'playlist:rename', 'playlist:delete', 'playlist:addTracks', 'playlist:removeItem', 'playlist:moveItem',
   'player:state', 'player:context', 'player:spectrum', 'player:play', 'player:toggle', 'player:pause', 'player:stop', 'player:next', 'player:previous', 'player:seek', 'player:volume', 'player:order',
-  'queue:list', 'queue:add', 'queue:remove', 'queue:clear', 'audio:outputs', 'audio:select', 'audio:details',
+  'queue:list', 'queue:add', 'queue:remove', 'queue:clear', 'audio:outputs', 'audio:select', 'audio:details', 'audio:precisionPolicy',
+  'audio:preferences', 'hifi:choose', 'hifi:analyze', 'hifi:album', 'hifi:compare', 'hifi:cancelAnalysis',
+  'hifi:abxState', 'hifi:abxStart', 'hifi:abxPreview', 'hifi:abxAnswer', 'hifi:abxPause', 'hifi:abxFinish', 'hifi:abxCancel',
   'settings:get', 'settings:update', 'lyrics:resolve', 'lyrics:search', 'lyrics:preview', 'lyrics:bind', 'lyrics:import', 'lyrics:offset', 'lyrics:unbind'
 ]);
 const events = new Set(['player', 'library', 'settings', 'source', 'error', 'backend-setup', 'desktop', 'cue-discovery']);

@@ -5,8 +5,6 @@ const path = require('node:path');
 const {isVerifiedBackendChildExit} = require('../src/main/backend');
 const {createFoobarSessionService} = require('../src/main/foobar-session');
 const {createPlaybackCoordinator} = require('../src/main/playback-coordinator');
-const {createHandlers, prepareLocalPlaybackLifecycle, verifyAppleOutputRelease} = require('../src/main/main');
-const {createAppleAdapter} = require('../src/main/ipc-handlers');
 const {mainCoreFixture} = require('./helpers/main-core-fixture');
 const {syntheticOfficialAppleHost} = require('./helpers/synthetic-official-apple-host');
 
@@ -73,39 +71,6 @@ test('main management forwarding cannot turn a serialized proof or an offline li
   try {await assert.rejects(live.guarded.prepareOutputHandoff({}), {code: 'STILL_HANDOFF_SESSION_UNVERIFIED'});
     await assert.rejects(live.guarded.releaseOutput({}), {code: 'STILL_HANDOFF_SESSION_UNVERIFIED'}); assert.equal(live.calls.length, liveBefore);
   } finally {live.manager.getInfo = original;}
-});
-
-test('public local play restores the owned backend when the next Apple host exited before sending any audio RPC', async t => {
-  let official, crashed = false, fallbackChecks = 0, bridgeReady = true;
-  const fixture = await mainCoreFixture(t, {allowPlay: true, onExit() {
-    if (crashed) return;
-    crashed = true; official.crash();
-  }});
-  const {guarded: local, manager: backend, raw: bridge, getInfo} = fixture;
-  official = syntheticOfficialAppleHost(t, {verifyOutputReleased: options => {
-    fallbackChecks++;
-    return verifyAppleOutputRelease({rawFoobar: bridge, backend, isActive: () => true}, options);
-  }});
-  const apple = official.service;
-  await apple.initialize(); await apple.authorize();
-  const coordinator = createPlaybackCoordinator({engines: {local, apple: createAppleAdapter(apple)}});
-  const track = {id: 'fixture-local', ...fixture.rows[1]};
-  const handlers = createHandlers({foobar: local, apple, coordinator, getBackendInfo: getInfo,
-    library: {list: () => ({tracks: [track]}), getTrack: id => id === track.id ? track : null},
-    prepareLocalPlayback: (input, context) => prepareLocalPlaybackLifecycle({backend, foobar: local, bridge,
-      isBridgeReady: () => bridgeReady, onBridgeReady: ready => {bridgeReady = ready;}}, input, context)});
-  t.after(async () => {handlers.closePlaybackContext(); await coordinator.close();});
-  assert.equal((await handlers['player:state']({})).source, 'local');
-  await assert.rejects(handlers['player:play']({source: 'apple', id: 'fixture-apple'}), {code: 'session-closed'});
-  assert.equal(fixture.exitCalls(), 1);
-  assert.equal(getInfo().status, 'standby');
-  assert.equal(official.wire.some(method => method === 'play' || method === 'resume'), false);
-  const restored = await handlers['player:play']({source: 'local', trackId: track.id});
-  assert.equal(restored.source, 'local'); assert.equal(restored.state, 'playing');
-  assert.equal(restored.currentTrackId, track.id);
-  assert.equal(getInfo().status, 'ready'); assert.equal(bridgeReady, true);
-  assert.equal(fallbackChecks, 0);
-  assert.ok(fixture.calls.some(call => call.method === 'POST' && call.route === 'player/play/deck/0'));
 });
 
 test('a new silent Apple helper can release after a previous audio session had a verified exit', async t => {

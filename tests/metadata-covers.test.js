@@ -12,7 +12,7 @@ const {createPublicFetchService} = require('../src/main/public-fetch');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const uuid = name => {const h=createHash('sha256').update(name).digest('hex');return h.slice(0,8)+'-'+h.slice(8,12)+'-4'+h.slice(13,16)+'-8'+h.slice(17,20)+'-'+h.slice(20,32);};
 const art = name => 'https://coverartarchive.org/release/'+uuid(name)+'/front-500';
-const scheme = url => 'still-apple-art://art/'+createHash('sha256').update(url).digest('hex');
+const scheme = url => 'still-online-art://art/'+createHash('sha256').update(url).digest('hex');
 const track = (album='Album', artist='Artist') => ({id: album, artist, album, coverUrl: ''});
 const row = (album='Album', artist='Artist', id=1) => ({id:uuid(album+id),title:album,'artist-credit':[{name:artist,artist:{name:artist}}]});
 const response = (releases,count=releases.length) => new Response(JSON.stringify({releases,count}), {headers:{'content-type':'application/json'}});
@@ -43,13 +43,13 @@ test('exact normalized metadata only, bounded request, fixed CAA scheme and sour
   calls++;const url=new URL(u);assert.equal(url.origin,'https://musicbrainz.org');assert.match(url.searchParams.get('query'),/release:/);assert.equal(o.headers['User-Agent'],'STILL/1.0.0 (https://fixture.invalid/contact)');assert.equal(o.credentials,'omit');assert.equal(o.redirect,'error');assert.equal(o.headers.Authorization,undefined);return response([row(' ALBUM ','ARTIST')]);
  }});
  const original=track();assert.equal(service.decorateTrack(original).coverMetadataStatus,'queued');
- const result=await settled(service);assert.equal(result.coverMetadataStatus,'matched');assert.match(result.coverUrl,/^still-apple-art:\/\/art\/[a-f0-9]{64}$/);assert.equal(remote,'https://coverartarchive.org/release/'+row(' ALBUM ','ARTIST').id+'/front-500');
+ const result=await settled(service);assert.equal(result.coverMetadataStatus,'matched');assert.match(result.coverUrl,/^still-online-art:\/\/art\/[a-f0-9]{64}$/);assert.equal(remote,'https://coverartarchive.org/release/'+row(' ALBUM ','ARTIST').id+'/front-500');
  assert.equal(result.coverMetadataSource.provider,'Cover Art Archive');assert.equal(result.coverMetadataSource.sourceUrl,'https://musicbrainz.org/release/'+row(' ALBUM ','ARTIST').id);assert.equal(original.coverUrl,'');assert.equal(calls,1);
 });
 test('offline restart reuses persisted positive cache without fetch',async t=>{
  const {service,root}=await setup(t,{fetchImpl:async()=>response([row()])});await settled(service);await service.close();
  const second=createMetadataCoverService({cacheDirectory:path.join(root,'cache'),artworkUrlFor:scheme,fetchImpl:async()=>{throw new Error('Offline fetch must never occur');}});t.after(()=>second.close());await second.initialize();
- assert.equal(second.decorateTrack(track()).coverMetadataStatus,'matched');assert.match(second.decorateTrack(track()).coverUrl,/still-apple-art:/);
+ assert.equal(second.decorateTrack(track()).coverMetadataStatus,'matched');assert.match(second.decorateTrack(track()).coverUrl,/still-online-art:/);
 });
 test('edition differences, no result, ambiguous IDs or images never bind',async t=>{
  for(const results of [[row('Album (Live)')],[],[row(),row('Album','Artist',2)]] ){

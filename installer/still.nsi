@@ -25,7 +25,11 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "STILL contributors; third-party not
 !include "${STILL_NONUI_HELPER_INCLUDE}"
 !include "${STILL_DIRECTORY_HELPER_INCLUDE}"
 !define MUI_ABORTWARNING
+!ifdef STILL_BUNDLED_GSTREAMER
+  !define MUI_FINISHPAGE_TEXT "STILL and its GStreamer runtime are installed for this Windows user.$\r$\n$\r$\nYour library and settings stay in %LOCALAPPDATA%\STILL when you uninstall. This build is unsigned."
+!else
 !define MUI_FINISHPAGE_TEXT "STILL is installed for this Windows user.$\r$\n$\r$\nOn first launch STILL automatically prepares its dedicated local backend from the unchanged official installer using the separately supplied 7-Zip CLI. Library, sign-in state and backend data are stored in %LOCALAPPDATA%\STILL and are retained when you uninstall.$\r$\n$\r$\nThis build is unsigned."
+!endif
 !insertmacro MUI_PAGE_WELCOME
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE ValidateInstallDirectory
 !insertmacro MUI_PAGE_DIRECTORY

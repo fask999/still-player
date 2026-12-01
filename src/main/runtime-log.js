@@ -23,6 +23,7 @@ const EVENTS = Object.freeze({
   'cue-playback-guard': 'CUE 播放核验报告运行时故障。',
   'poll-failed': '读取播放状态失败。',
   'local-control-trace': '本地播放请求诊断事件。',
+  'gstreamer-error': 'GStreamer 播放或音频输出操作失败。',
   'spectrum-reader-failed': '频谱读取器异常结束。',
   'spectrum-reader-cooldown': '频谱读取器暂时冷却。',
   'spectrum-reader-recovered': '频谱读取器已恢复。',

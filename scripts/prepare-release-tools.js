@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {spawnSync} = require('node:child_process');
-const {ROOT, sha256, assertNoLinks, regularBytes, walkFiles} = require('./package-public');
+const {ROOT, GST_VERSION, sha256, assertNoLinks, regularBytes, walkFiles} = require('./package-public');
 const {safeZipEntries, writeEntries, assertNames, HASH, exact} = require('./release-public-integrity');
 const {prepareBootstrap, loadSources} = require('./prepare-public-bootstrap');
 const {loadToolchain} = require('./build-installer');
@@ -95,7 +95,7 @@ async function prepareReleaseTools({root = ROOT, fetcher = fetch, run = spawnSyn
     if (result.status !== 0 || !Buffer.isBuffer(result.stdout) || result.stdout.length !== expected.bytes || sha256(result.stdout) !== expected.sha256) throw new Error('Exact 7-Zip CLI archive member differs');
     fs.writeFileSync(path.join(portable, name), result.stdout, {flag: 'wx'});
   }
-  await prepareBootstrap({sourceRoot: root, extractorDirectory: portable, fetcher});
+  if (lock.version !== GST_VERSION) await prepareBootstrap({sourceRoot: root, extractorDirectory: portable, fetcher});
   const dependencyRoot = path.join(stage, 'production'); fs.mkdirSync(dependencyRoot);
   for (const file of ['package.json', 'package-lock.json']) fs.writeFileSync(path.join(dependencyRoot, file), regularBytes(root, file), {flag: 'wx'});
   runNode(node, [npm, 'ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], {cwd: dependencyRoot, env: environment, run});

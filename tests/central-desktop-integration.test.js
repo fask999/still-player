@@ -11,7 +11,7 @@ const {mainCoreFixture} = require('./helpers/main-core-fixture');
 const {createPlaybackCoordinator} = require('../src/main/playback-coordinator');
 const {createDesktopIntegration} = require('../src/main/desktop-integration');
 const {createDesktopPlaybackCallbacks, shutdownDesktop, createHandlers} = require('../src/main/main');
-const {commandAvailability, createAppleAdapter} = require('../src/main/ipc-handlers');
+const {commandAvailability} = require('../src/main/ipc-handlers');
 const {SMOKE_READ_CHANNELS} = require('../src/main/smoke');
 const {DEFAULTS, createSettingsService} = require('../src/main/settings');
 const {readBackendRuntimeAssets, readDesktopMediaRuntimeAssets, readCueReadLeaseRuntimeAssets} = require('../src/main/backend-job');
@@ -157,27 +157,27 @@ test('desktop callbacks route controls through current-source coordinator and en
   const calls = []; let runtime = {};
   const callbacks = createDesktopPlaybackCallbacks({coordinator: {commandForCurrentSource: async (...args) => {calls.push(args); return {state: 'paused'};}},
     getRuntimeState: () => runtime, mapState: state => ({...state, mapped: true})});
-  assert.equal((await callbacks.performAction({action: 'play', source: 'apple', generation: 4})).mapped, true);
+  assert.equal((await callbacks.performAction({action: 'play', source: 'local', generation: 4})).mapped, true);
   await callbacks.performAction({action: 'seek', source: 'local', generation: 5, position: 6});
-  assert.deepEqual(calls, [['apple', 4, 'resume'], ['local', 5, 'seek', 6]]);
-  for (const value of [{action: 'openPath', source: 'local', generation: 5}, {action: 'seek', source: 'local', generation: 5, position: Infinity}, {action: 'stop', source: 'foreign', generation: 5}]) await assert.rejects(callbacks.performAction(value));
+  assert.deepEqual(calls, [['local', 4, 'resume'], ['local', 5, 'seek', 6]]);
+  for (const value of [{action: 'openPath', source: 'local', generation: 5}, {action: 'seek', source: 'local', generation: 5, position: Infinity}, {action: 'stop', source: 'foreign', generation: 5}, {action: 'play', source: 'apple', generation: 5}]) await assert.rejects(callbacks.performAction(value));
   runtime = {readOnly: true}; await assert.rejects(callbacks.performAction({action: 'stop', source: 'local', generation: 5})); assert.equal(calls.length, 2);
 });
 
-test('explicit desktop Play cannot pause an Apple source that resumed outside the coordinator', async t => {
+test('explicit desktop Play cannot pause a local source that resumed outside the coordinator', async t => {
   const calls = [];
   let state = 'paused';
-  const apple = createAppleAdapter({getState: async () => ({available: true, state}),
+  const local = {getState: async () => ({available: true, state}),
     async play() {}, async resume(context) {context.check(); calls.push('resume'); state = 'playing';},
-    async pause() {calls.push('pause'); state = 'paused';}});
-  const coordinator = createPlaybackCoordinator({engines: {apple}, defaultSource: 'apple'});
+    async pause() {calls.push('pause'); state = 'paused';}};
+  const coordinator = createPlaybackCoordinator({engines: {local}});
   const callbacks = createDesktopPlaybackCallbacks({coordinator});
   t.after(() => coordinator.close());
   const observed = await coordinator.getState();
   state = 'playing';
   assert.equal((await callbacks.performAction({action: 'play', source: observed.source, generation: observed.generation})).state, 'playing');
   assert.deepEqual(calls, ['resume']);
-  assert.equal((await coordinator.command('toggle')).state, 'paused');
+  assert.equal((await coordinator.command('pause')).state, 'paused');
   assert.deepEqual(calls, ['resume', 'pause']);
 });
 
@@ -315,14 +315,14 @@ test('production owned-session contract releases through exact endpoint and stri
   assert.equal(f.calls.some(call => /player\/play/.test(call.route)), false);
 });
 
-test('real desktop timer composes with main callbacks and owned release while browsing another source', async t => {
+test('real desktop timer composes with main callbacks and the legacy owned local release', async t => {
   const f = await mainCoreFixture(t), clock = timerClock(), settings = {get: () => ({...DEFAULTS, desktop: {...DEFAULTS.desktop, preventSleep: false, systemMediaControls: false}})};
   const h = createHandlers({coordinator: f.coordinator, foobar: f.guarded, getBackendInfo: f.getInfo,
     library: {list: () => ({tracks: [], playlists: []})}, settings});
   const desktop = createDesktopIntegration({settings, clock, getPlayer: () => h['player:state']({}), getSources: () => h['source:status']({}),
     ...createDesktopPlaybackCallbacks({coordinator: f.coordinator}), createMediaClient() {assert.fail('Disabled SMTC must never create a native client');}});
   t.after(() => desktop.beginShutdown()); t.after(() => h.closePlaybackContext());
-  await h['source:select']({source: 'apple'});
+  assert.equal(h['source:select'], undefined);
   desktop.handlers['desktop:sleepTimer:set']({minutes: 1}); clock.advance(60000);
   await waitFor(() => ['completed', 'error'].includes(desktop.getStatus().sleepTimer.status));
   assert.equal(desktop.getStatus().sleepTimer.status, 'completed'); assert.equal(f.exitCalls(), 1); assert.equal(f.appleStarts(), 0);

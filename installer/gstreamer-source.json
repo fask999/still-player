@@ -1,0 +1,546 @@
+{
+  "schemaVersion": 1,
+  "releaseUrl": "https://github.com/fask999/still-player/releases/download/v1.1.3",
+  "archiveName": "STILL-GStreamer-1.28.9-Windows-x64-Source.tar",
+  "version": "1.28.9",
+  "wasapiCompilation": {
+    "buildScript": "scripts/build-gstreamer-windows.ps1",
+    "batch": {
+      "path": "compile.cmd",
+      "size": 1605,
+      "sha256": "4aa27e16485f9eb3d92e17c4d095fda92df65f9a4cf0e0466dfdcbdda7cfae1f"
+    },
+    "receipt": "wasapi2-source-build.json",
+    "stages": [
+      "Run BuildOnly from the STILL source root using the x64 SDK.",
+      "Check the generated source and compiler batch hashes.",
+      "Prepend the dated notices to the two modified GStreamer files.",
+      "Run the same compiler batch on the noticed source.",
+      "Bind the actual new plugin and helper SHA-256 in the build receipt."
+    ]
+  },
+  "cerbero": {
+    "version": "1.28.9",
+    "commit": "efda998b6e8032a8ed785a70000a63d337898f82",
+    "platform": "native Windows MSVC x86_64, Microsoft Visual Studio 2022 Release CRT",
+    "config": "config/win64.cbc",
+    "packagingScripts": [
+      "ci/cerbero_setup.sh",
+      "packages/gstreamer-1.0.package"
+    ],
+    "ffmpegUpstreamReleaseCommit": "b08d7969c550a804a59511c7b83f2dd8cc0499b8",
+    "ffmpegCompiledVersionLabel": "18f4ed4",
+    "ffmpegOptions": {
+      "gpl": "disabled (Meson default)",
+      "nonfree": "disabled",
+      "version3": "disabled",
+      "default_library": "both",
+      "b_vscrt": "md",
+      "debug": true,
+      "optimization": 2,
+      "protocols": "disabled",
+      "devices": "disabled",
+      "network": "disabled"
+    }
+  },
+  "toolchainNotices": [
+    {
+      "component": "mingw-runtime",
+      "version": "MinGW-w64 12.0.0 / GCC 14.2.0",
+      "cerberoConfig": "cerbero/bootstrap/windows.py",
+      "recipe": "recipes/mingw-runtime.recipe",
+      "appliesTo": "Compiler runtime incorporated by the Cerbero mpg123 build. The runtime payload has no MinGW DLL imports."
+    }
+  ],
+  "electronFfmpeg": {
+    "electronVersion": "45.1.0",
+    "chromiumVersion": "156.0.8078.49",
+    "chromiumDepsUrl": "https://chromium.googlesource.com/chromium/src/+/156.0.8078.49/DEPS",
+    "ffmpegCommit": "9db86ce5b5b454dfc96c435f9f0723012980c37f",
+    "patches": "patches/ffmpeg",
+    "electronGnArguments": "build/args/release.gn",
+    "ffmpegGnTarget": "//third_party/ffmpeg:ffmpeg",
+    "vendorArchive": {
+      "file": "electron-v45.1.0-win32-x64.zip",
+      "url": "https://github.com/electron/electron/releases/download/v45.1.0/electron-v45.1.0-win32-x64.zip",
+      "size": 158224448,
+      "sha256": "55eaba17abff7b5bba6c3bbc85068967379024fe742fe9c7fdba9118922ccbe2"
+    },
+    "binary": {
+      "path": "ffmpeg.dll",
+      "size": 3097600,
+      "sha256": "06c7fb1de78d22e4a5a6195c5c748789f509c81e5efd669d70ee16e00732f436"
+    },
+    "notices": [
+      {
+        "path": "LICENSE",
+        "size": 1096,
+        "sha256": "5154e165bd6c2cc0cfbcd8916498c7abab0497923bafcd5cb07673fe8480087d"
+      },
+      {
+        "path": "LICENSES.chromium.html",
+        "size": 5705935,
+        "sha256": "7dac8267ac6da8d959cfe88f5f055b18a397f10230380b5329125e167bf5639b"
+      }
+    ]
+  },
+  "upstream": [
+    {
+      "component": "bzip2",
+      "file": "bzip2-1.0.8.tar.gz",
+      "size": 810029,
+      "sha256": "ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269",
+      "url": "https://origin.gstreamer.freedesktop.org/src/mirror/bzip2/bzip2-1.0.8.tar.gz",
+      "cerberoRecipe": "recipes/bzip2.recipe",
+      "license": "bzip2-1.0.6"
+    },
+    {
+      "component": "cerbero",
+      "file": "cerbero-efda998b6e8032a8ed785a70000a63d337898f82.tar.gz",
+      "license": "GPL-2.0-or-later for the build tool; see the individual recipe and patch notices",
+      "url": "https://gitlab.freedesktop.org/gstreamer/cerbero/-/archive/efda998b6e8032a8ed785a70000a63d337898f82/cerbero-efda998b6e8032a8ed785a70000a63d337898f82.tar.gz",
+      "size": 2965354,
+      "sha256": "f9b641c2d9bcbc0ef0d395ef360fab5a38dbec8dba66668e7ab078d103d1e185"
+    },
+    {
+      "component": "electron",
+      "file": "electron-45.1.0.tar.gz",
+      "license": "MIT and source tree component notices",
+      "url": "https://codeload.github.com/electron/electron/tar.gz/refs/tags/v45.1.0",
+      "size": 20275174,
+      "sha256": "6715511ea7bff242d9acdb8a20e402ec9fb869cc346a424b7251e0b33bd9b63b"
+    },
+    {
+      "component": "electron-ffmpeg",
+      "file": "chromium-ffmpeg-9db86ce5b5b454dfc96c435f9f0723012980c37f.tar.gz",
+      "license": "LGPL-2.1-or-later for the configured shared library",
+      "url": "https://chromium.googlesource.com/chromium/third_party/ffmpeg.git",
+      "gitCommit": "9db86ce5b5b454dfc96c435f9f0723012980c37f",
+      "gitTree": "92494155280ad804b8f3da29425fb0b32b6c27e4",
+      "size": 18534191,
+      "sha256": "960eb4081ae647e0fe9a0519b2d024849a6a6e7546cba4da78b6f8f837f8d443"
+    },
+    {
+      "component": "ffmpeg",
+      "file": "ffmpeg-7.1.tar.xz",
+      "size": 11011364,
+      "sha256": "40973d44970dbc83ef302b0609f2e74982be2d85916dd2ee7472d30678a7abe6",
+      "url": "https://origin.gstreamer.freedesktop.org/src/mirror/ffmpeg/ffmpeg-7.1.tar.xz",
+      "cerberoRecipe": "recipes/ffmpeg.recipe",
+      "license": "LGPL-2.1-or-later for the configured shared libraries"
+    },
+    {
+      "component": "flac",
+      "file": "flac-1.4.3.tar.xz",
+      "size": 1006728,
+      "sha256": "6c58e69cd22348f441b861092b825e591d0b822e106de6eb0ee4d05d27205b70",
+      "url": "https://origin.gstreamer.freedesktop.org/src/mirror/flac/flac-1.4.3.tar.xz",
+      "cerberoRecipe": "recipes/flac.recipe",
+      "license": "BSD-3-Clause for the included libFLAC"
+    },
+    {
+      "component": "glib",
+      "file": "glib-2.82.4.tar.xz",
+      "size": 5556896,
+      "sha256": "37dd0877fe964cd15e9a2710b044a1830fb1bd93652a6d0cb6b8b2dff187c709",
+      "url": "https://download.gnome.org/sources/glib/2.82/glib-2.82.4.tar.xz",
+      "cerberoRecipe": "recipes/glib.recipe",
+      "license": "LGPL-2.0-or-later"
+    },
+    {
+      "component": "gst-libav",
+      "file": "gst-libav-1.28.9.tar.xz",
+      "size": 228604,
+      "sha256": "4b3df21fa70972a80891d2298cf32c14a62c3db4483d545c7ac018230399186b",
+      "url": "https://origin.gstreamer.freedesktop.org/src/gst-libav/gst-libav-1.28.9.tar.xz",
+      "cerberoRecipe": "recipes/gst-libav-1.0.recipe",
+      "license": "LGPL-2.0-or-later"
+    },
+    {
+      "component": "gst-plugins-bad",
+      "file": "gst-plugins-bad-1.28.9.tar.xz",
+      "size": 8394184,
+      "sha256": "4a4e0b7bf84f868378c48f143a7ac3a98923b488a5b74f1a35ba46bc3c43f6b1",
+      "url": "https://origin.gstreamer.freedesktop.org/src/gst-plugins-bad/gst-plugins-bad-1.28.9.tar.xz",
+      "cerberoRecipe": "recipes/gst-plugins-bad-1.0.recipe",
+      "license": "LGPL-2.0-or-later; STILL WASAPI2 additions LGPL-2.1-or-later"
+    },
+    {
+      "component": "gst-plugins-base",
+      "file": "gst-plugins-base-1.28.9.tar.xz",
+      "size": 2579548,
+      "sha256": "c1fda668b520e6aef763c0eb962c032c9fe52bce322e8b00c69b4e9e847bddc1",
+      "url": "https://origin.gstreamer.freedesktop.org/src/gst-plugins-base/gst-plugins-base-1.28.9.tar.xz",
+      "cerberoRecipe": "recipes/gst-plugins-base-1.0.recipe",
+      "license": "LGPL-2.0-or-later"
+    },
+    {
+      "component": "gst-plugins-good",
+      "file": "gst-plugins-good-1.28.9.tar.xz",
+      "size": 6030788,
+      "sha256": "e518cd97483706a252e95e60312a22d23dec6f5e7673af6f5bde719c3a9ca7f4",
+      "url": "https://origin.gstreamer.freedesktop.org/src/gst-plugins-good/gst-plugins-good-1.28.9.tar.xz",
+      "cerberoRecipe": "recipes/gst-plugins-good-1.0.recipe",
+      "license": "LGPL-2.0-or-later"
+    },
+    {
+      "component": "gst-plugins-ugly",
+      "file": "gst-plugins-ugly-1.28.9.tar.xz",
+      "size": 251820,
+      "sha256": "550a52536962186f5488e06b5c08f31ae0f18400aee32a3385156d31cb4b1189",
+      "url": "https://origin.gstreamer.freedesktop.org/src/gst-plugins-ugly/gst-plugins-ugly-1.28.9.tar.xz",
+      "cerberoRecipe": "recipes/gst-plugins-ugly-1.0.recipe",
+      "license": "LGPL-2.0-or-later for the included ASF and RealMedia plugins"
+    },
+    {
+      "component": "gstreamer",
+      "file": "gstreamer-1.28.9.tar.xz",
+      "size": 1971604,
+      "sha256": "6dbf744f583131a34845cc641e803843766a9ba80ce00378a9043fd6d8d5fb38",
+      "url": "https://origin.gstreamer.freedesktop.org/src/gstreamer/gstreamer-1.28.9.tar.xz",
+      "cerberoRecipe": "recipes/gstreamer-1.0.recipe",
+      "license": "LGPL-2.0-or-later"
+    },
+    {
+      "component": "libffi",
+      "file": "libffi-meson-3.2.9999.5.tar.bz2",
+      "size": 400925,
+      "sha256": "b4d403932a8860589e571300e807e40bb4f7d9d2630c8ec19c29fb9e7b0fd227",
+      "url": "https://origin.gstreamer.freedesktop.org/src/mirror/libffi/libffi-meson-3.2.9999.5.tar.bz2",
+      "cerberoRecipe": "recipes/libffi.recipe",
+      "license": "MIT"
+    },
+    {
+      "component": "libogg",
+      "file": "libogg-1.3.5.tar.xz",
+      "size": 429076,
+      "sha256": "c4d91be36fc8e54deae7575241e03f4211eb102afb3fc0775fbbc1b740016705",
+      "url": "https://origin.gstreamer.freedesktop.org/src/mirror/libogg/libogg-1.3.5.tar.xz",
+      "cerberoRecipe": "recipes/libogg.recipe",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "component": "libvorbis",
+      "file": "libvorbis-1.3.7.tar.xz",
+      "size": 1203792,
+      "sha256": "b33cc4934322bcbf6efcbacf49e3ca01aadbea4114ec9589d1b1e9d20f72954b",
+      "url": "https://origin.gstreamer.freedesktop.org/src/mirror/libvorbis/libvorbis-1.3.7.tar.xz",
+      "cerberoRecipe": "recipes/libvorbis.recipe",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "component": "mpg123",
+      "file": "mpg123-1.32.7.tar.bz2",
+      "size": 1117057,
+      "sha256": "3c8919243707951cac0e3c39bbf28653bcaffc43c98ff16801a27350db8f0f21",
+      "url": "https://origin.gstreamer.freedesktop.org/src/mirror/mpg123/mpg123-1.32.7.tar.bz2",
+      "cerberoRecipe": "recipes/mpg123.recipe",
+      "license": "LGPL-2.1-or-later"
+    },
+    {
+      "component": "opus",
+      "file": "opus-1.5.2.tar.gz",
+      "size": 7839412,
+      "sha256": "65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1",
+      "url": "https://origin.gstreamer.freedesktop.org/src/mirror/opus/opus-1.5.2.tar.gz",
+      "cerberoRecipe": "recipes/opus.recipe",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "component": "orc",
+      "file": "orc-0.4.42.tar.xz",
+      "size": 280792,
+      "sha256": "7ec912ab59af3cc97874c456a56a8ae1eec520c385ec447e8a102b2bd122c90c",
+      "url": "https://origin.gstreamer.freedesktop.org/src/orc/orc-0.4.42.tar.xz",
+      "cerberoRecipe": "recipes/orc.recipe",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "component": "pcre2",
+      "file": "pcre2-10.42.tar.bz2",
+      "size": 1799866,
+      "sha256": "8d36cd8cb6ea2a4c2bb358ff6411b0c788633a2a45dabbf1aeb4b701d1b5e840",
+      "url": "https://origin.gstreamer.freedesktop.org/src/mirror/pcre2/pcre2-10.42.tar.bz2",
+      "cerberoRecipe": "recipes/pcre2.recipe",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "component": "proxy-libintl",
+      "file": "proxy-libintl-0.5.tar.gz",
+      "size": 13056,
+      "sha256": "f7a1cbd7579baaf575c66f9d99fb6295e9b0684a28b095967cfda17857595303",
+      "url": "https://codeload.github.com/frida/proxy-libintl/tar.gz/refs/tags/0.5",
+      "cerberoRecipe": "recipes/proxy-libintl.recipe",
+      "license": "LGPL-2.0-or-later"
+    },
+    {
+      "component": "speex",
+      "file": "speex-1.2.1.tar.gz",
+      "size": 1043278,
+      "sha256": "4b44d4f2b38a370a2d98a78329fefc56a0cf93d1c1be70029217baae6628feea",
+      "url": "https://origin.gstreamer.freedesktop.org/src/mirror/speex/speex-1.2.1.tar.gz",
+      "cerberoRecipe": "recipes/speex.recipe",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "component": "wavpack",
+      "file": "wavpack-5.8.1.tar.xz",
+      "size": 822696,
+      "sha256": "7322775498602c8850afcfc1ae38f99df4cbcd51386e873d6b0f8047e55c0c26",
+      "url": "https://origin.gstreamer.freedesktop.org/src/mirror/wavpack/wavpack-5.8.1.tar.xz",
+      "cerberoRecipe": "recipes/wavpack.recipe",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "component": "zlib",
+      "file": "zlib-1.3.1.tar.gz",
+      "size": 1512791,
+      "sha256": "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23",
+      "url": "https://origin.gstreamer.freedesktop.org/src/mirror/zlib/zlib-1.3.1.tar.gz",
+      "cerberoRecipe": "recipes/zlib.recipe",
+      "license": "Zlib"
+    }
+  ],
+  "derivedNotices": [
+    {
+      "path": "gst-libav-1.0/COPYING",
+      "archive": "gst-libav-1.28.9.tar.xz",
+      "member": "gst-libav-1.28.9/COPYING",
+      "size": 26431,
+      "sha256": "ad2eec519ebd4b5df86ea84dff24ae3bfa2edea846a703b58902dd221ae375db"
+    },
+    {
+      "path": "gst-plugins-good-1.0/COPYING",
+      "archive": "gst-plugins-good-1.28.9.tar.xz",
+      "member": "gst-plugins-good-1.28.9/COPYING",
+      "size": 26432,
+      "sha256": "6095e9ffa777dd22839f7801aa845b31c9ed07f3d6bf8a26dc5d2dec8ccc0ef3"
+    },
+    {
+      "path": "gst-plugins-ugly-1.0/COPYING",
+      "archive": "gst-plugins-ugly-1.28.9.tar.xz",
+      "member": "gst-plugins-ugly-1.28.9/COPYING",
+      "size": 26432,
+      "sha256": "6095e9ffa777dd22839f7801aa845b31c9ed07f3d6bf8a26dc5d2dec8ccc0ef3"
+    }
+  ],
+  "stillInputs": [
+    {
+      "path": "docs/gstreamer-redistribution.md",
+      "size": 6756,
+      "sha256": "ec693a250b0d99e5e0ff445e784bf4f3852ca6ec147c76312f267bba88042f5b"
+    },
+    {
+      "path": "installer/gstreamer-runtime.json",
+      "size": 78084,
+      "sha256": "f5b26dc95d809ce06118674be7fc2b567a81fcc7df2fd7726314aff62c93c833"
+    },
+    {
+      "path": "native/gstreamer/gst-media-source.c",
+      "size": 24655,
+      "sha256": "a4a709408186fca2e974519e6c05859d8085dbb07cf7e7cbee9fd5ddd2370a9d"
+    },
+    {
+      "path": "native/gstreamer/gst-media-source.h",
+      "size": 1689,
+      "sha256": "c6fb85e123cfb9186bfce74b8fe852b81f428f88e9f5d13f29cde27dbb630a72"
+    },
+    {
+      "path": "native/gstreamer/gst-output.c",
+      "size": 28221,
+      "sha256": "531c6da119994dc97bdbd9fd86d8089e2aefee1607c64f8783534c06f1201a4d"
+    },
+    {
+      "path": "native/gstreamer/gst-output.h",
+      "size": 1132,
+      "sha256": "2d554f9dcf11dc440b39ff6dfe7cf13950f319407db95cb450e84903a3c682d5"
+    },
+    {
+      "path": "native/gstreamer/still-dop-guard.c",
+      "size": 12595,
+      "sha256": "62f9369c1c27206e76b4a2f860dde304b2b0c4fa4a9dd4220e1ff296a708d6e7"
+    },
+    {
+      "path": "native/gstreamer/still-dop-guard.h",
+      "size": 922,
+      "sha256": "2342ff37d41ec3b40913a92ec915d08a68090b7ffa478aee3f0c8cb5420b17f7"
+    },
+    {
+      "path": "native/gstreamer/still-dsd-win.cpp",
+      "size": 69293,
+      "sha256": "9a3e7f75cbb198cef2ece70be60d155c45dc80e893805dd335634df9d49fe4b0"
+    },
+    {
+      "path": "native/gstreamer/still-dsd-win.h",
+      "size": 4414,
+      "sha256": "1aeb06fe1c49988286e4837449099c61f028d103955f85dbbe6f97d35dfad311"
+    },
+    {
+      "path": "native/gstreamer/still-gstreamer.c",
+      "size": 141607,
+      "sha256": "e4f19353f0fa573a7fe2170991c6742e0e9b7e9a50b6854b5eec121f3fbc039f"
+    },
+    {
+      "path": "native/gstreamer/still-hifi-scan.c",
+      "size": 20539,
+      "sha256": "01ff468915553122fccd185c4aead9dfd925913982bacf7c82474f95b6323786"
+    },
+    {
+      "path": "native/gstreamer/still-hifi-scan.h",
+      "size": 489,
+      "sha256": "28e3eeaef5d6d6310170464262392e3afb09d204cffc33410fec3ee7ccd41781"
+    },
+    {
+      "path": "native/gstreamer/still-pcm-processing.c",
+      "size": 30307,
+      "sha256": "eed61b3d3da887f6f935ab21f89df4064cb0ec4bd57d8660d43d89d87140fda3"
+    },
+    {
+      "path": "native/gstreamer/still-pcm-processing.h",
+      "size": 3051,
+      "sha256": "27c9a6aab4d5a13f98850fea54df7c093829564658786e91c5ac1fb48dc31e5d"
+    },
+    {
+      "path": "native/gstreamer/still-spectrum.c",
+      "size": 4737,
+      "sha256": "515f1d20124a6fbc1c1ac4605842d3f5ba145de99c7d755480fa8a06a630a335"
+    },
+    {
+      "path": "native/gstreamer/still-spectrum.h",
+      "size": 701,
+      "sha256": "8d746652ac82195bff4cafdab7799af3285213235aa63a367b8f9ae03a85ef82"
+    },
+    {
+      "path": "scripts/build-gstreamer-windows.ps1",
+      "size": 7891,
+      "sha256": "5d199232bb3f3bec5b94f5b69ab620680673cd27766940125133e409a73380ae"
+    },
+    {
+      "path": "scripts/prepare-gstreamer-distribution.js",
+      "size": 24013,
+      "sha256": "42a0ddf5372d715db32cfda8f159169e92a00f35f87470853b5078f18599961e"
+    },
+    {
+      "path": "scripts/prepare-gstreamer-wasapi2.ps1",
+      "size": 84732,
+      "sha256": "f5f415c0de6e0e75423a0b7ccd41bf2707c033b5edcffb42d3ebd249f5ce5b17"
+    },
+    {
+      "path": "scripts/still-wasapi-capture.hpp",
+      "size": 12822,
+      "sha256": "e8a113c660b2a5639dc02fdbc7ce58bf994815be34cac8f172484682cff9027f"
+    },
+    {
+      "path": "scripts/still-wasapi-exclusive.hpp",
+      "size": 27781,
+      "sha256": "6f7f4ff24fddd16b9736c5cc8ab833043aada9ab0adf59d227d7cf41603399c0"
+    }
+  ],
+  "generatedWasapi2": [
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/config.h",
+      "size": 240,
+      "sha256": "2141c2a767a27a07075c2dc614a83eef00a52a88778d2f7548cce0c97cc2406b"
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2activator.cpp",
+      "size": 4295,
+      "sha256": "5e0573a39707cf80605fc6eee3773f3d30f286388d2fffb267402d24595b7191"
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2activator.h",
+      "size": 2921,
+      "sha256": "ad18e4fc90c004671023e6770662a12c9d49634562155184ea0aee6e5692b500"
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2device.cpp",
+      "size": 17699,
+      "sha256": "ec8dd0dc6043fb3456eb8d6da1ac4aa2a501ed35abb8218e7ddd38e583b62d08"
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2device.h",
+      "size": 1353,
+      "sha256": "311205123be7123b24acf3ddc986422eeaf2ab630b8ebabe0efdf6e4d1211c03"
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2enumerator.cpp",
+      "size": 26347,
+      "sha256": "56c4c2f6481d21b6185c94e7b8f9c56dca5142ed004f5d9b29368b57bfab981c"
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2enumerator.h",
+      "size": 2429,
+      "sha256": "80a9ff68563b24201dfd6b8fadc28532999071ac0cbd85a72fb87445b5b8b3dc"
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2rbuf.cpp",
+      "size": 138901,
+      "sha256": "6ceb7540ba3da05bc3b4c442fa2ec1bd77b75085e679c80b0ff5f609507ea0c1",
+      "beforeNotice": {
+        "size": 138779,
+        "sha256": "4d518bdf9478a2de7fde4b864fadfc2278cdd6eacf74383f8939e1b4255e27b5"
+      },
+      "modificationNotice": "STILL modified this file on 2026-11-29 for WASAPI2 exclusive buffering, PCM precision and submission reporting."
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2rbuf.h",
+      "size": 2504,
+      "sha256": "c3d5b0aac3d77701dbbbf10ceb78f9ef0f0b7b2f6ab9b999d65074971623699d"
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2sink.cpp",
+      "size": 16432,
+      "sha256": "ba558c21910c9dc232d92c00496cf94507c40603febaacfdb53a7cdc8b8b619d",
+      "beforeNotice": {
+        "size": 16317,
+        "sha256": "63622b8b225169a3335da899c83ba7ed6761d23ab83eba104277ba303633e122"
+      },
+      "modificationNotice": "STILL modified this file on 2026-11-29 for WASAPI2 exclusive format negotiation and precision reporting."
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2sink.h",
+      "size": 1161,
+      "sha256": "60e7efa59a7cceb62b86041ef00766d798a51432292c8cd8926d738033275644"
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2src.cpp",
+      "size": 18838,
+      "sha256": "104f4d40e6904319e33034c945b8b69e38a4b5199039f2bb2d6dd7b3aa8481ec"
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2src.h",
+      "size": 1152,
+      "sha256": "d569f47eeb9eb77bec881b6cf5146a3f8c445a30e59950f40888dd1a8c80220a"
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2util.cpp",
+      "size": 37963,
+      "sha256": "bd52a912c923a97b83a9a1fa057bda03e9c1527bf6718f4347a7d20a5c913b5f"
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2util.h",
+      "size": 4964,
+      "sha256": "f810901b16dc81ff79f52bc36a8c443309dbcda2d6c1fd46461cb3dd5c51f2d5"
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/meson.build",
+      "size": 3275,
+      "sha256": "c1bd0b84b1a4d303a20b36ded4450d5e2a365c7b924f8485a97b7f57fbd1ca32"
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/plugin.cpp",
+      "size": 1955,
+      "sha256": "eb93e4eb796c3eff61d94a1bfb04c3a7076c6fc4d9cc45bb07605952fa0bff52"
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/still-wasapi-capture.hpp",
+      "size": 12822,
+      "sha256": "e8a113c660b2a5639dc02fdbc7ce58bf994815be34cac8f172484682cff9027f"
+    },
+    {
+      "path": "gst-plugins-bad-1.28.9/sys/wasapi2/still-wasapi-exclusive.hpp",
+      "size": 27781,
+      "sha256": "6f7f4ff24fddd16b9736c5cc8ab833043aada9ab0adf59d227d7cf41603399c0"
+    }
+  ]
+}

@@ -1,9 +1,9 @@
 # Public release candidate and promotion
 
 Only the authorized repository maintainer pushes candidate refs and annotated
-version tags. These scripts do not create or push either kind of ref, change
-repository visibility, change project licensing, run the application, register
-system media controls, or invoke an uninstaller.
+version tags. Candidate builds and tag verification use read-only repository
+permissions. The disposable Setup acceptance job uses the current-user
+installation and rollback contract.
 
 ## Candidate
 
@@ -35,14 +35,30 @@ Its only namespaces are the closed `public/` directory and these five files
 under `release/`: Setup EXE, `SHA256SUMS.txt`, `BUILD-INFO.json`,
 `INSTALLER-INFO.json`, `RELEASE-INFO.json`. Compiler logs, QA logs, evidence,
 credentials, source toolchains, user data, profiles and expanded foobar core
-are not uploaded. The complete public directory is for candidate inspection;
-only the five release files become Release assets.
+are excluded from the candidate artifact. The complete public directory is
+for candidate inspection. For 1.1.0 through 1.1.2, the five release files
+become Release assets.
+
+For 1.1.3 the candidate builds, tests and packages the GStreamer 1.28.9
+runtime from the locked Windows x64 SDK and source recipe. BUILD-INFO and
+RELEASE-INFO bind the same BuildOnly hashes, the notice-bearing rebuild,
+its native contract output and the resulting payload. The sixth release
+asset is STILL-GStreamer-1.28.9-Windows-x64-Source.tar. The installer source
+index, RELEASE-INFO and SHA256SUMS name and identify the same source TAR.
+
+The read-only Setup acceptance job downloads the preceding job's exact
+artifact from this attempt. Its companion proof records the Setup hash,
+installed bytes, registration, shortcuts, repeat-install exit, and real
+rollback with synthetic user and unknown-file preservation. Offline normal
+application playback uses the separate exact-Setup acceptance route.
 
 ## Exact-byte acceptance
 
 Download the artifact by its numeric artifact ID and retain the corresponding
-Actions artifact metadata JSON from the API. Before downloading, check that
-`size_in_bytes` fits the authorized downloader's limit of 536,870,912 bytes.
+Actions artifact metadata JSON from the API. For 1.1.3, the streaming verifier
+accepts up to 768 MiB compressed and 768 MiB expanded, with a 384 MiB limit per
+entry and at most 6,000 entries. It checks free disk space, file extents, CRCs
+and the Actions digest. ZIP64 and spanning are rejected.
 Check out the exact clean source commit, then run the read-only archive
 verifier into a fresh directory:
 
@@ -91,8 +107,8 @@ and saves no notes. The job requires HTTP 200 and the expected response shape.
 It discards the generated text and checks the complete authenticated release
 listing up to 20 pages. An existing release or draft with the tag or an
 unknown page stops publication. The job checks the existing tag again and
-creates one draft using that tag name. It uploads exactly five assets,
-downloads and hashes every remote asset, checks tag identity again, and makes
+creates one draft using that tag name. It uploads the exact versioned asset
+set, downloads and hashes every remote asset, checks tag identity again, and makes
 the draft public. A failure
 leaves the own draft for CEO review. No release, asset or tag is automatically
 deleted, resumed or overwritten.

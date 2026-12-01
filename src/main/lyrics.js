@@ -1138,7 +1138,7 @@ function createLyricsService(options) {
       const matches = records.filter(record => strict(record.trackName) === strict(track.title) && strict(record.artistName) === strict(track.artist)
         && strict(record.albumName) === strict(track.album) && Math.abs(record.duration - track.duration) <= 2);
       if (matches.length !== 1) return { document: failed('not-found', { reason: matches.length > 1 ? 'selection-required' : 'no-match', candidateCount: records.length }),
-        definitiveMiss: primaryMiss && records.length === 0 };
+        definitiveMiss: primaryMiss && records.length === 0, primaryError: primary.error };
       const record = await fallbackClient.get(matches[0], context);
       if (context.signal.aborted || !(await context.isCurrent())) return { document: primary };
       // Do not trust a custom/injected adapter to substitute a different version.
@@ -1177,30 +1177,40 @@ function createLyricsService(options) {
       if (!current(trackId, token)) return superseded(trackId);
       if (!(await sameTrack(trackId, track))) return empty(trackId, 'not-found', { superseded: true, reason: 'track-changed' });
       if (!current(trackId, token)) return superseded(trackId);
-      if (local) return decorate(local, trackId, { local: true });
+      if (local && SUCCESS.has(local.status)) return decorate(local, trackId, { local: true });
       const context = scope(trackId, 'resolve', () => contextCurrent(trackId, token, track));
       const embedded = await embeddedDocument(track, trackId, context);
       if (!current(trackId, token)) return superseded(trackId);
       if (!(await sameTrack(trackId, track))) return empty(trackId, 'not-found', { superseded: true, reason: 'track-changed' });
       if (!current(trackId, token)) return superseded(trackId);
       if (embedded && !embedded.warning) return decorate(embedded, trackId, { local: true });
-      const withEmbeddedWarning = document => embedded?.warning ? { ...document, embeddedWarning: embedded.warning } : document;
+      // Add diagnostics only to the requested result, after any cache writes.
+      const withSourceDiagnostics = (document, primaryFailure) => {
+        const warnings = embedded?.warning ? { embeddedWarning: embedded.warning } : null;
+        if (!local || SUCCESS.has(document.status)) return warnings ? { ...document, ...warnings } : document;
+        const error = primaryFailure ?? document.error;
+        if (document.status === 'not-found' && !error && document.reason !== 'selection-required') {
+          return decorate(local, trackId, { local: true, reason: document.reason, ...warnings });
+        }
+        const localError = `本地歌词解析失败：${local.error}`;
+        return { ...document, ...warnings, error: [error, localError].filter(Boolean).join('\n') };
+      };
       const prefs = await settings();
       const settingsAtStart = onlineSettingsVersion;
       if (!current(trackId, token)) return superseded(trackId);
       if (!(await sameTrack(trackId, track))) return empty(trackId, 'not-found', { superseded: true, reason: 'track-changed' });
       if (!current(trackId, token)) return superseded(trackId);
       const cached = prefs.cacheEnabled ? cacheDocument(trackId, track) : null;
-      if (cached && !force) return withEmbeddedWarning(cached);
+      if (cached && !force) return withSourceDiagnostics(cached);
       const blocked = onlineBlocked(prefs);
-      if (blocked || !allowOnline) return withEmbeddedWarning(cached || empty(trackId, 'not-found', { reason: blocked || 'no-match' }));
+      if (blocked || !allowOnline) return withSourceDiagnostics(cached || empty(trackId, 'not-found', { reason: blocked || 'no-match' }));
       const key = metadataFingerprint(track);
       const miss = !force && prefs.cacheEnabled ? rememberedMiss(trackId, key) : null;
-      if (miss) return withEmbeddedWarning(miss);
+      if (miss) return withSourceDiagnostics(miss);
       const { signal } = context;
       const onlineCurrent = async () => !signal.aborted && !onlineBlocked(await settings()) && await context.isCurrent();
-      let document, definitiveMiss;
-      try { ({ document, definitiveMiss } = await onlineDocument(track, trackId, force ? { ...prefs, cacheEnabled: false } : prefs, { signal, isCurrent: onlineCurrent })); }
+      let document, definitiveMiss, primaryError;
+      try { ({ document, definitiveMiss, primaryError } = await onlineDocument(track, trackId, force ? { ...prefs, cacheEnabled: false } : prefs, { signal, isCurrent: onlineCurrent })); }
       catch (error) {
         document = empty(trackId, error.status || 'network-error', { error: error.message, errorCode: error.code });
       }
@@ -1209,7 +1219,7 @@ function createLyricsService(options) {
       if (!current(trackId, token)) return superseded(trackId);
       if (!(await sameTrack(trackId, track))) return empty(trackId, 'not-found', { superseded: true, reason: 'track-changed' });
       if (!current(trackId, token)) return superseded(trackId);
-      if (onlineBlocked(latestPrefs)) return withEmbeddedWarning((latestPrefs.cacheEnabled && cached) || empty(trackId, 'not-found', { reason: onlineBlocked(latestPrefs) }));
+      if (onlineBlocked(latestPrefs)) return withSourceDiagnostics((latestPrefs.cacheEnabled && cached) || empty(trackId, 'not-found', { reason: onlineBlocked(latestPrefs) }));
       if (SUCCESS.has(document.status) && latestPrefs.cacheEnabled) {
         try {
           await commit(next => { next.cache[trackId] = { metadataKey: key, document: { ...clone(document), fromCache: false }, storedAt: Date.now() }; },
@@ -1221,13 +1231,18 @@ function createLyricsService(options) {
       if (!(await sameTrack(trackId, track))) return empty(trackId, 'not-found', { superseded: true, reason: 'track-changed' });
       if (!current(trackId, token)) return superseded(trackId);
       const offlineCopy = publicationPrefs.cacheEnabled ? cached : null;
-      if (onlineBlocked(publicationPrefs)) return withEmbeddedWarning(offlineCopy || empty(trackId, 'not-found', { reason: onlineBlocked(publicationPrefs) }));
-      if (offlineCopy && (['parse-error', 'network-error'].includes(document.status) || (!SUCCESS.has(document.status) && ['parse-error', 'network-error'].includes(document.primaryStatus)))) {
-        document = { ...offlineCopy, refreshStatus: document.status, error: document.error, errorCode: document.errorCode,
+      if (onlineBlocked(publicationPrefs)) return withSourceDiagnostics(offlineCopy || empty(trackId, 'not-found', { reason: onlineBlocked(publicationPrefs) }));
+      const primaryFailure = local && !document.error && primaryError ? `LRCLIB：${primaryError}` : undefined;
+      const refreshErrors = ['parse-error', 'network-error'];
+      const isRefreshError = refreshErrors.includes(document.status);
+      if (offlineCopy && (isRefreshError || (!SUCCESS.has(document.status) && refreshErrors.includes(document.primaryStatus)))) {
+        const usePrimaryRefreshError = local && !isRefreshError;
+        document = { ...offlineCopy, refreshStatus: usePrimaryRefreshError ? document.primaryStatus : document.status,
+          error: primaryFailure ?? document.error, errorCode: usePrimaryRefreshError ? document.errorCode ?? document.primaryErrorCode : document.errorCode,
           ...(document.primaryStatus ? { primaryStatus: document.primaryStatus, primaryErrorCode: document.primaryErrorCode } : {}) };
       }
       if (definitiveMiss && !offlineCopy && publicationPrefs.cacheEnabled && settingsAtStart === onlineSettingsVersion && !storageInvalidated) rememberMiss(trackId, key, document);
-      return withEmbeddedWarning(decorate(document, trackId, { fromCache: !!document.fromCache }));
+      return withSourceDiagnostics(decorate(document, trackId, { fromCache: !!document.fromCache }), primaryFailure);
     })();
     // Offset acknowledgements can use local and downloaded documents. They
     // must never become the request a foreground resolve joins for network work.

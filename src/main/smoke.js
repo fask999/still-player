@@ -34,7 +34,7 @@ function withSmokeLyricsFixture(handlers, {enabled, smokeMode, track} = {}) {
     'lyrics:resolve': async p => {if (p.trackId !== track.id) throw new Error('测试歌词仅适用于当前测试曲目。'); return structuredClone(document);},
     'lyrics:search': async () => ({results: [], source: 'smoke-fixture', status: 'not-found', simulatedUIFixture: true, fixtureLabel})};
 }
-const SMOKE_READ_CHANNELS = new Set(['app:bootstrap', 'app:restoreInfo', 'source:status', 'source:select', 'apple:status', 'apple:library', 'apple:search', 'library:list', 'player:state', 'player:context', 'player:spectrum', 'queue:list', 'audio:outputs', 'audio:details', 'settings:get', 'desktop:status', 'dac:list', 'lyrics:resolve', 'lyrics:search', 'lyrics:preview']);
+const SMOKE_READ_CHANNELS = new Set(['app:bootstrap', 'app:restoreInfo', 'source:status', 'library:list', 'player:state', 'player:context', 'player:spectrum', 'queue:list', 'audio:outputs', 'audio:details', 'settings:get', 'desktop:status', 'dac:list', 'lyrics:resolve', 'lyrics:search', 'lyrics:preview']);
 const DEFAULT_SMOKE_PLAN = [
   {action: 'click', selector: '[data-view="library"]'},
   {action: 'assert', selector: '#pageTitle', text: '曲目库'}, {action: 'screenshot', name: '01-library'},
@@ -120,27 +120,6 @@ async function runDesktopSmoke({mainWindow, dataDir, version, getState, getActua
     })()`);
     if (report.bridge.nodeExposed || !report.bridge.bridgeReady) throw new Error('Renderer isolation or preload bridge failed');
     await capture('00-startup');
-    const beforeBrowsing = await getState();
-    const selectBrowseSource = async source => {
-      await execute(`document.getElementById(${JSON.stringify(source === 'apple' ? 'sourceApple' : 'sourceLocal')}).click()`);
-      const deadline = Date.now() + 5000;
-      while (await execute(`window.StillApp.state.browseSource !== ${JSON.stringify(source)}`)) {
-        if (Date.now() > deadline) throw new Error('Browsing source did not update');
-        await pause(50);
-      }
-      const selected = await execute(`window.still.invoke('source:status')`);
-      if (selected.selectedSource !== source) throw new Error('Browsing source IPC did not agree with the DOM');
-    };
-    await selectBrowseSource('apple'); await pause(100); await capture('00-apple-source');
-    const whileAppleBrowsing = await getState();
-    await selectBrowseSource('local'); await pause(100); await capture('00-local-source');
-    const afterBrowsing = await getState();
-    const playbackIdentity = state => JSON.stringify({generation: state.generation, source: state.source, state: state.state,
-      currentTrackId: state.currentTrackId || null, path: state.currentTrack?.path || null, subsong: state.currentTrack?.subsong ?? null});
-    report.sourceBrowsing = {before: beforeBrowsing, whileAppleBrowsing, after: afterBrowsing,
-      unchanged: playbackIdentity(beforeBrowsing) === playbackIdentity(whileAppleBrowsing) && playbackIdentity(beforeBrowsing) === playbackIdentity(afterBrowsing),
-      activePlaybackObserved: !simulatedUIFixture && beforeBrowsing.available === true && ['playing', 'paused'].includes(beforeBrowsing.state)};
-    if (!report.sourceBrowsing.unchanged) throw new Error('Browsing source changed actual playback state or generation');
     for (const step of validateSmokePlan(plan)) {
       if (step.action === 'wait') await pause(step.ms);
       else if (step.action === 'resize') {

@@ -5,12 +5,18 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const {createHandlers} = require('../src/main/main');
+const {closest, query} = require('./helpers/renderer-selectors.cjs');
 const renderer = path.join(__dirname, '../src/renderer');
 
 class Element {
+  #parentElement;
+  #ownerDocument;
+  get parentElement() { return this.#parentElement; }
+  set parentElement(value) { this.#parentElement = value; }
+  get ownerDocument() { return this.#ownerDocument; }
+  set ownerDocument(value) { this.#ownerDocument = value; }
   constructor(tag = 'div') {
-    this.tagName = tag.toUpperCase(); this.children = []; this.listeners = {}; this.dataset = {}; this.attributes = {};
+    this.nodeType = 1; this.tagName = tag.toUpperCase(); this.children = []; this.listeners = {}; this.dataset = {}; this.attributes = {};
     this._text = ''; this.value = ''; this.disabled = false; this.hidden = false; this.className = ''; this.open = false;
     this.scrollTop = 0; this.clientHeight = 300; this.scrollCalls = [];
     this.style = {values: {}, setProperty: (key, value) => { this.style.values[key] = value; }};
@@ -22,6 +28,8 @@ class Element {
       contains: name => tokens().has(name)
     };
   }
+  get isConnected() { return this === this.ownerDocument?.root || this.parentElement?.isConnected === true; }
+  get options() { return this.children.filter(child => child.tagName === 'OPTION'); }
   get parentNode() { return this.parentElement || null; }
   get nextSibling() { if (!this.parentElement) return null; const index = this.parentElement.children.indexOf(this); return this.parentElement.children[index + 1] || null; }
   get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
@@ -41,16 +49,34 @@ class Element {
   contains(node) { return this === node || this.children.some(child => child.contains(node)); }
   addEventListener(name, fn) { (this.listeners[name] ||= []).push(fn); }
   setAttribute(name, value) { this.attributes[name] = String(value); if (name === 'class') this.className = String(value); }
+  getAttribute(name) { return this.attributes[name] ?? null; }
+  hasAttribute(name) { return Object.hasOwn(this.attributes, name); }
   removeAttribute(name) { delete this.attributes[name]; }
-  closest(selector = '') { const selectors = selector.split(',').map(value => value.trim()); for (let node = this; node; node = node.parentElement) if (selectors.some(value => value === node.tagName.toLowerCase() || value === '[contenteditable="true"]' && node.attributes.contenteditable === 'true')) return node; return null; }
+  dispatchEvent(event) { return !this.dispatch(event.type, {bubbles: event.bubbles}).defaultPrevented; }
+  querySelectorAll(selector) { return query(this, selector); }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  closest(selector) { return closest(this, selector); }
   focus() { this.focused = true; if (this.ownerDocument) this.ownerDocument.activeElement = this; for (let node = this; node; node = node.parentElement) for (const listener of node.listeners.focusin || []) listener({target: this}); }
   showModal() { this.open = true; }
   close() { this.open = false; this.dispatch('close'); }
-  getBoundingClientRect() { return {top: 0}; }
+  getBoundingClientRect() { return {left: 0, top: 0, right: 100, bottom: 30, width: 100, height: 30}; }
   scrollTo(value) { this.scrollCalls.push(value); this.scrollTop = value.top; }
   dispatch(name, extra = {}) {
-    const event = {target: this, preventDefault() { this.defaultPrevented = true; }, stopImmediatePropagation() { this.stopped = true; }, ...extra};
-    for (const fn of this.listeners[name] || []) { fn(event); if (event.stopped) break; } return event;
+    const event = {type: name, target: this, bubbles: !['blur', 'focus', 'load', 'error', 'close', 'scroll'].includes(name),
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this.propagationStopped = true; },
+      stopImmediatePropagation() { this.stopped = this.propagationStopped = true; }, ...extra};
+    const ancestors = [this];
+    for (let parent = this.parentElement; event.bubbles && parent; parent = parent.parentElement) ancestors.push(parent);
+    for (const node of ancestors) {
+      event.currentTarget = node;
+      for (const listener of [...(node.listeners[name] || [])]) {
+        listener(event);
+        if (event.stopped) break;
+      }
+      if (event.propagationStopped) break;
+    }
+    return event;
   }
   click() { if (!this.disabled) this.dispatch('click'); }
 }
@@ -59,7 +85,7 @@ const offline = {available: false, state: 'unavailable', volume: null};
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => { let resolve, reject; const promise = new Promise((done, fail) => { resolve = done; reject = fail; }); return {promise, resolve, reject}; };
 function walk(element) { return [element, ...element.children.flatMap(walk)]; }
-function findText(element, value) { return walk(element).find(item => item.textContent === value); }
+function findText(element, value) { return walk(element).find(item => item.textContent === value && item.children.every(child => child.textContent !== value)); }
 function findClass(element, name) { return walk(element).find(item => item.classList.contains(name)); }
 function parseShell(html) {
   const root = new Element('document'), stack = [root], elements = {};
@@ -85,21 +111,26 @@ async function setup(data, handler = async () => null, options = {}) {
   const html = fs.readFileSync(path.join(renderer, 'index.html'), 'utf8');
   const {root: documentRoot, elements} = parseShell(html);
   const nav = ['library', 'albums', 'artists', 'playlists'].map(view => walk(documentRoot).find(el => el.dataset.view === view));
-  const appleNav = ['library', 'albums', 'artists', 'playlists'].map(view => walk(documentRoot).find(el => el.dataset.appleView === view));
   const documentListeners = {}, windowListeners = {}, calls = [], events = {}, images = [];
   const document = {
+    root: documentRoot,
     body: walk(documentRoot).find(element => element.tagName === 'BODY'),
     documentElement: walk(documentRoot).find(element => element.tagName === 'HTML'),
     getElementById: id => walk(documentRoot).find(element => element.id === id) || null,
-    createElement: tag => { const element = new Element(tag); element.ownerDocument = document; if (tag === 'img') images.push(element); return element; },
+    createElement: tag => { const element = new Element(tag); element.ownerDocument = document; if (tag === 'img') {
+      element.complete = options.deferCovers !== true;
+      element.naturalWidth = element.naturalHeight = element.complete ? 32 : 0;
+      images.push(element);
+    } return element; },
     createElementNS: (_ns, tag) => { const element = new Element(tag); element.ownerDocument = document; return element; },
-    querySelectorAll: selector => selector === '.nav-item[data-view]' ? nav : selector === '.nav-item[data-apple-view]' ? appleNav : selector === '[data-cover-failed]' ? walk(documentRoot).filter(element => element.dataset.coverFailed) : [],
+    querySelectorAll: selector => documentRoot.querySelectorAll(selector),
+    querySelector: selector => documentRoot.querySelector(selector),
     addEventListener(name, fn) { (documentListeners[name] ||= []).push(fn); }
   };
   for (const element of walk(documentRoot)) element.ownerDocument = document;
   let clock = 0, animationSequence = 0, timerSequence = 0; const animations = new Map(), timers = new Map(), intervals = new Map();
   const context = {
-    document, console, Map, Set, Number, String, Math, Date, URL,
+    document, console, Map, Set, Number, String, Math, Date, URL, Event, AbortController,
     innerWidth: options.width || 1280, innerHeight: options.height || 720,
     devicePixelRatio: options.devicePixelRatio || 1,
     addEventListener(name, fn) { (windowListeners[name] ||= []).push(fn); },
@@ -128,7 +159,7 @@ async function setup(data, handler = async () => null, options = {}) {
   await flush(); await flush();
   // Transport and lyric tests deliberately use the song view; the startup shelf is tested separately.
   if (!options.keepStartupView) context.StillApp.setView('library');
-  return {elements, nav, appleNav, calls, events, context, images, blur() { for (const fn of windowListeners.blur || []) fn(); },
+  return {elements, nav, calls, events, context, images, blur() { for (const fn of windowListeners.blur || []) fn(); },
     dispatchDocument(name, extra = {}) { for (const fn of documentListeners[name] || []) fn({target: document.body, preventDefault() {}, ...extra}); },
     runTimers() {
       let count = 0;
@@ -142,7 +173,7 @@ async function setup(data, handler = async () => null, options = {}) {
       return count;
     },
     resize(width, height) { context.innerWidth = width; context.innerHeight = height; for (const fn of windowListeners.resize || []) fn(); },
-    hasAnimationFrame() { return animations.size > 0; },
+    hasAnimationFrame(name) { return [...animations.values()].some(callback => !name || callback.name === name); },
     dispatchKey(extra = {}) {for (const fn of documentListeners.keydown || []) fn({target: document.body, preventDefault() {}, ...extra});},
     advance(ms) { clock += ms; const callbacks = [...animations.values()]; animations.clear(); for (const callback of callbacks) callback(clock); }};
 }
@@ -153,7 +184,7 @@ function player(track, overrides = {}) {
 test('renderer resources exist, use the isolated bridge and contain no renderer audio engine or mixed glyph icons', () => {
   const html = fs.readFileSync(path.join(renderer, 'index.html'), 'utf8');
   for (const match of html.matchAll(/(?:src|href)="([^"#]+\.(?:js|css))"/g)) assert.ok(fs.existsSync(path.join(renderer, match[1])), match[1]);
-  const sources = ['index.html', 'glass.js', 'app.js', 'features.js', 'desktop-controls.js', 'dac-authorization.js', 'bootstrap.js'].map(file => fs.readFileSync(path.join(renderer, file), 'utf8')).join('\n');
+  const sources = ['index.html', 'glass.js', 'app.js', 'features.js', 'desktop-controls.js', 'cover-pool.js', 'popover.js', 'bootstrap.js'].map(file => fs.readFileSync(path.join(renderer, file), 'utf8')).join('\n');
   assert.doesNotMatch(sources, /<audio\b|new\s+Audio\b|AudioContext|HTMLAudio|[♪♙☷◫▦▶Ⅱ◀↻×≡⚙⌕＋←↓›]/);
   assert.match(html, /script-src 'self'/);
 });
@@ -164,59 +195,25 @@ test('empty library and disconnected player render without invented content', as
   assert.equal(elements.toggle.disabled, true);
   assert.equal(elements.itemCount.textContent, '0 首');
   assert.ok(findText(elements.viewContent, '音乐库还是空的'));
-  assert.deepEqual(calls.map(call => call.channel), ['backend:setupStatus', 'app:bootstrap']);
-  assert.equal(calls[0].payload, undefined);
+  assert.deepEqual(calls.map(call => call.channel), ['desktop:status', 'app:bootstrap']);
+  assert.deepEqual(Object.keys(calls[0].payload), []);
+  assert.deepEqual(Object.keys(calls[1].payload), []);
 });
 
-test('source browsing leaves real playback unchanged and Apple shows only reported capabilities', async () => {
-  const track = {id: 'a', title: 'Local track'};
-  const sources = {
-    local: {available: true, status: 'ready', capabilities: {library: true, playback: true}},
-    apple: {available: false, status: 'unconfigured', message: '需要开发者令牌；受保护播放尚未验证。', capabilities: {authorize: false, library: false, playback: false}}
-  };
-  const {elements, appleNav, calls, events, context} = await setup({library: {tracks: [track], playlists: []}, player: player(track, {source: 'local'}), selectedSource: 'local', sources, settings: defaultSettings},
-    async (channel, payload) => channel === 'source:select' ? {selectedSource: payload.source, sources} : null);
-  elements.content.scrollTop = 270;
-  elements.sourceApple.click(); await flush();
-  assert.equal(context.StillApp.state.browseSource, 'apple');
-  assert.equal(elements.appleContent.hidden, false); assert.equal(elements.content.hidden, true);
-  assert.equal(elements.nowSource.textContent, '本地音乐'); assert.equal(elements.nowTitle.textContent, 'Local track');
-  assert.equal(elements.appleStateTitle.textContent, 'Apple Music 尚未配置');
-  assert.equal(elements.appleStateMessage.textContent, sources.apple.message);
-  assert.equal(elements.appleConfigure.hidden, true); assert.equal(elements.appleDeveloperNote.hidden, true);
-  assert.match(elements.appleCapabilities.textContent, /登录授权 · 未就绪/);
-  assert.match(elements.appleCapabilities.textContent, /订阅曲库 · 未就绪/);
-  appleNav[1].click(); assert.equal(elements.applePageTitle.textContent, '专辑');
-  assert.deepEqual(calls.map(call => call.channel), ['backend:setupStatus', 'app:bootstrap', 'source:select']);
-  elements.sourceLocal.click(); await flush();
-  assert.equal(elements.content.scrollTop, 270); assert.equal(elements.nowSource.textContent, '本地音乐');
-  events.player(player(track, {source: null, lastSource: 'local', state: 'stopped'}));
-  assert.equal(elements.nowSource.textContent, '尚无播放来源');
-  assert.equal(calls.some(call => /^(?:player:|queue:|audio:)/.test(call.channel)), false);
-});
-
-test('renderer source switching matches the real main handlers without issuing engine commands', async () => {
-  const track = {id: 'a', path: 'C:\\Music\\a.wav', subsong: 0, title: 'Local track'}, library = {tracks: [track], playlists: []};
-  const engineWrites = [], current = player(track, {source: 'local', generation: 2, revision: 3});
-  const coordinator = {
-    getState: async () => current, getEngineState: async () => ({available: true}),
-    currentGeneration: () => 2, currentRevision: () => 3,
-    command: async (...args) => { engineWrites.push(args); }, play: async (...args) => { engineWrites.push(args); }
-  };
-  let dispatch = () => {};
-  const handlers = createHandlers({
-    library: {list: async () => library}, foobar: {}, lyrics: {}, settings: {get: () => defaultSettings},
-    dialog: {}, shell: {}, dataDir: 'C:\\Still-data', emit: (channel, value) => dispatch(channel, value),
-    window: () => null, version: 'test', getRestoreInfo: () => ({}), coordinator
-  });
-  const boot = await handlers['app:bootstrap']({});
-  const {elements, events} = await setup(boot, async (channel, payload) => handlers[channel](payload));
-  dispatch = (channel, value) => events[channel]?.(value);
-  elements.sourceApple.click(); await flush();
-  assert.equal(elements.appleContent.hidden, false);
-  assert.equal(elements.nowSource.textContent, '本地音乐');
+test('retired source and DAC controls are absent even with stale bootstrap claims', async () => {
+  const track = {id: 'local-track', title: 'Local track'};
+  const local = {available: true, status: 'ready', capabilities: {playback: true}};
+  const setupData = {library: {tracks: [track], playlists: []}, player: player(track, {source: 'local'}),
+    selectedSource: 'apple', sources: {local, apple: {available: true, capabilities: {playback: true}}},
+    capabilities: {persistUIState: true, dacAuthorization: true}, settings: defaultSettings};
+  const {elements, calls, context} = await setup(setupData);
+  assert.equal(elements.sourceApple, undefined);
+  assert.equal(elements.sourceLocal, undefined);
   assert.equal(elements.nowTitle.textContent, 'Local track');
-  assert.deepEqual(engineWrites, []);
+  elements.audioButton.click(); await flush();
+  assert.equal(context.document.getElementById('backendSetupControls'), null);
+  assert.doesNotMatch(elements.dialogBody.textContent, /Apple Music|DAC 授权/);
+  assert.deepEqual(calls.filter(call => /^(?:source:select|apple:|dac:|backend:setup|player:play)/.test(call.channel)), []);
 });
 
 test('a local backend becoming ready enables real library playback after startup', async () => {
@@ -297,7 +294,7 @@ test('unknown DAC connectivity is not displayed as connected and details disting
   elements.audioButton.click(); await flush(); await flush();
   assert.ok(findText(elements.dialogBody, '本地内核连接'));
   assert.ok(findText(elements.dialogBody, '已连接'));
-  assert.ok(findText(elements.dialogBody, '原音频设备连接'));
+  assert.ok(findText(elements.dialogBody, '所选设备'));
   assert.ok(findText(elements.dialogBody, '未知'));
 });
 
@@ -329,93 +326,6 @@ test('read-only or unsupported settings do not advertise diagnostic export', asy
   assert.equal(f.calls.some(call => call.channel === 'app:exportDiagnostics'), false);
 });
 
-test('DAC settings require an explicit scope and send the exact main prepare payload and opaque confirmation token', async t => {
-  const tokens = {'hardware-instance': 'A'.repeat(43), 'windows-endpoint': 'B'.repeat(43)};
-  const boot = {library: {tracks: [], playlists: []}, player: offline, settings: defaultSettings, capabilities: {persistUIState: true, dacAuthorization: true}};
-  const validationFormat = {sampleRate: 48000, bits: 24, channels: 2};
-  const grants = [{authorizationId: '33333333-3333-4333-8333-333333333333', scope: 'unrecognized', capabilities: ['exclusive-check'], validationFormat, expiresAt: Date.now() + 60000}];
-  let prepared;
-  const handlers = createHandlers({foobar: {}, dacAuthorization: {
-    list: () => grants,
-    prepare(input) {prepared = input; return {token: tokens[input.scope], preview: input};},
-    confirm({token}) {
-      assert.equal(token, tokens[prepared.scope]);
-      const id = prepared.scope === 'hardware-instance' ? '11111111-1111-4111-8111-111111111111' : '22222222-2222-4222-8222-222222222222';
-      const grant = {...prepared, authorizationId: id, expiresAt: Date.now() + 60000}; grants.push(grant); prepared = null; return grant;
-    }
-  }});
-  t.after(() => handlers.closePlaybackContext());
-  const caller = {sender: {}, windowGeneration: 1};
-  const f = await setup(boot, async (channel, payload) => channel.startsWith('dac:') ? handlers[channel](payload, caller) : null);
-  f.elements.audioButton.click(); await flush();
-  const section = findClass(f.elements.dialogBody, 'dac-authorization'); assert.ok(section);
-  const fields = walk(section).find(node => node.tagName === 'FIELDSET'), checkbox = walk(fields).find(node => node.type === 'checkbox');
-  const selects = walk(fields).filter(node => node.tagName === 'SELECT');
-  const scope = selects.find(node => node.attributes['data-dac-scope'] === 'true'), format = selects.find(node => node !== scope);
-  const review = findText(section, '审阅并确认授权');
-  assert.deepEqual(walk(scope).filter(node => node.tagName === 'OPTION').map(node => node.value), ['', 'hardware-instance', 'windows-endpoint']);
-  checkbox.checked = true; format.value = '24'; fields.dispatch('change');
-  assert.equal(scope.value, ''); assert.equal(review.disabled, true); review.click(); await flush();
-  assert.equal(f.calls.some(call => call.channel === 'dac:prepare'), false);
-  for (const value of Object.keys(tokens)) {
-    scope.value = value; fields.dispatch('change'); assert.equal(review.disabled, false);
-    assert.match(section.textContent, value === 'hardware-instance' ? /唯一 USB 实例身份/ : /仅授权本机当前端点.*重新枚举/);
-    review.click(); await flush(); await flush(); assert.ok(findText(section, '已保存授权。'));
-  }
-  const submitted = f.calls.filter(call => ['dac:prepare', 'dac:confirm'].includes(call.channel)).map(call => JSON.parse(JSON.stringify(call.payload)));
-  assert.deepEqual(submitted, Object.entries(tokens).flatMap(([scope, token]) => [{scope, capabilities: ['exclusive-check'], validationFormat}, {token}]));
-  assert.match(section.textContent, /USB 硬件实例 · 11111111/);
-  assert.match(section.textContent, /此 Windows 端点 · 22222222/);
-  assert.doesNotMatch(section.textContent, /33333333/);
-  const disabled = await setup({...boot, capabilities: {persistUIState: false, dacAuthorization: true}});
-  disabled.elements.audioButton.click(); await flush();
-  assert.equal(findClass(disabled.elements.dialogBody, 'dac-authorization'), undefined);
-  assert.equal(disabled.calls.some(call => call.channel.startsWith('dac:')), false);
-});
-
-test('rapid source selections ignore older readbacks without changing the playback source', async () => {
-  const track = {id: 'a', title: 'Local track'}, apple = deferred(), local = deferred();
-  const sources = {local: {available: true}, apple: {status: 'unconfigured', capabilities: {authorize: false, library: false, playback: false}}};
-  const {elements, context} = await setup({library: {tracks: [track], playlists: []}, player: player(track, {source: 'local'}), sources, settings: defaultSettings},
-    async (channel, payload) => channel === 'source:select' ? (payload.source === 'apple' ? apple.promise : local.promise) : null);
-  elements.sourceApple.click(); elements.sourceLocal.click();
-  local.resolve({selectedSource: 'local', sources}); await flush();
-  apple.resolve({selectedSource: 'apple', sources}); await flush();
-  assert.equal(context.StillApp.state.browseSource, 'local');
-  assert.equal(elements.nowSource.textContent, '本地音乐');
-  assert.equal(elements.content.hidden, false);
-});
-
-test('legacy Apple credential capabilities cannot expose setup or invoke credential IPC', async () => {
-  const capabilities = {configureKey: true, importToken: true, authorize: false, library: false, playback: false};
-  const sources = {local: {available: true}, apple: {status: 'unconfigured', message: '尚未配置', capabilities}};
-  const {elements, calls} = await setup({library: {tracks: [], playlists: []}, player: offline, sources, settings: defaultSettings}, async (channel, payload) => {
-    if (channel === 'source:select') return {selectedSource: payload.source, sources};
-    return null;
-  });
-  elements.sourceApple.click(); await flush();
-  assert.equal(elements.appleConfigure.hidden, true); assert.equal(elements.appleConfigure.disabled, true);
-  assert.equal(elements.appleAuthorize.disabled, true);
-  elements.appleConfigure.click(); await flush();
-  assert.equal(elements.dialog.open, false);
-  assert.equal(calls.some(item => /apple:(?:configure|import-token)/.test(item.channel)), false);
-});
-
-test('legacy Apple token import capability has no reachable dialog or IPC', async () => {
-  const capabilities = {configureKey: false, importToken: true, authorize: false, library: false, playback: false};
-  const sources = {local: {available: true}, apple: {status: 'unconfigured', capabilities}};
-  const {elements, calls} = await setup({library: {tracks: [], playlists: []}, player: offline, sources, settings: defaultSettings}, async (channel, payload) => {
-    if (channel === 'source:select') return {selectedSource: payload.source, sources};
-    return null;
-  });
-  elements.sourceApple.click(); await flush(); elements.appleConfigure.click();
-  await flush();
-  assert.equal(elements.appleConfigure.hidden, true); assert.equal(elements.appleConfigure.disabled, true);
-  assert.equal(walk(elements.dialogBody).some(item => /token|\.p8|Team ID|Key ID/.test(item.textContent)), false);
-  assert.equal(calls.some(item => /apple:(?:configure|import-token)/.test(item.channel)), false);
-  assert.equal(elements.dialog.open, false);
-});
-
 test('dialog validation errors remain visible above the modal content', async () => {
   const {elements, calls, context} = await setup({library: {tracks: [], playlists: []}, player: offline, settings: defaultSettings});
   context.StillApp.setView('playlists'); elements.createPlaylist.click();
@@ -424,206 +334,6 @@ test('dialog validation errors remain visible above the modal content', async ()
   assert.match(elements.dialogAlert.textContent, /请输入列表名称/);
   assert.equal(elements.dialog.open, true);
   assert.equal(calls.some(item => item.channel === 'playlist:create'), false);
-});
-
-test('Apple authorization is offered only when the host reports it and uses the explicit IPC', async () => {
-  const apple = {status: 'authorization-required', capabilities: {configure: true, configureKey: true, importToken: true, authorize: true, library: false, playback: false}};
-  const sources = {local: {available: true}, apple};
-  const {elements, calls} = await setup({library: {tracks: [], playlists: []}, player: offline, selectedSource: 'apple', sources, settings: defaultSettings}, async channel => channel === 'apple:authorize'
-    ? {status: {id: 'apple', status: 'configured', message: '连接仍待验证。', capabilities: {...apple.capabilities, authorize: false}}} : null);
-  assert.equal(elements.appleConfigure.hidden, true); assert.equal(elements.appleConfigure.disabled, true);
-  assert.equal(elements.appleAuthorize.disabled, false); assert.equal(elements.appleAuthorize.hidden, false);
-  elements.appleAuthorize.click(); await flush();
-  assert.equal(calls.filter(item => item.channel === 'apple:authorize').length, 1);
-  assert.equal(elements.appleStateTitle.textContent, '凭据已配置，连接尚未验证');
-  assert.equal(elements.appleAuthorize.disabled, true);
-  assert.match(elements.appleCapabilities.textContent, /播放 · 未就绪/);
-  assert.equal(calls.some(item => /apple:(?:configure|import-token)/.test(item.channel)), false);
-});
-
-test('Cider pairing is identified as pairing and does not claim subscription playback', async () => {
-  const apple = {id: 'apple', provider: 'cider', status: 'not-paired', message: '请在 Cider 中批准配对。', capabilities: {authorize: true, library: false, playback: false}};
-  const sources = {local: {available: true}, apple};
-  const {elements, calls} = await setup({library: {tracks: [], playlists: []}, player: offline, selectedSource: 'apple', sources, settings: defaultSettings}, async channel => channel === 'apple:authorize'
-    ? {status: {...apple, status: 'paired-unverified', capabilities: {...apple.capabilities, authorize: false}}} : null);
-  assert.equal(elements.appleAuthorize.textContent, '连接 Cider');
-  assert.equal(elements.ciderPrerequisite.hidden, false);
-  assert.match(fs.readFileSync(path.join(renderer, 'index.html'), 'utf8'), /安装并打开正版 Cider/);
-  assert.match(elements.appleCapabilities.textContent, /配对授权/);
-  assert.equal(elements.appleConfigure.hidden, true);
-  elements.appleAuthorize.click(); await flush();
-  assert.equal(calls.filter(item => item.channel === 'apple:authorize').length, 1);
-  assert.equal(elements.appleStateTitle.textContent, '已配对，服务能力尚未验证');
-  assert.match(elements.appleCapabilities.textContent, /播放 · 未就绪/);
-});
-
-test('official Apple session does not advertise Cider or developer credentials', async () => {
-  const sources = {local: {available: true}, apple: {provider: 'officialWeb', status: 'not-connected', message: '官方会话尚未连接。', capabilities: {authorize: true, library: false, playback: false}}};
-  const {elements, calls} = await setup({library: {tracks: [], playlists: []}, player: offline, selectedSource: 'apple', sources, settings: defaultSettings});
-  assert.equal(elements.ciderPrerequisite.hidden, true);
-  assert.equal(elements.appleConfigure.hidden, true);
-  assert.equal(elements.appleDeveloperNote.hidden, true);
-  assert.equal(elements.appleAuthorize.textContent, '登录 Apple Music');
-  assert.equal(calls.some(item => item.channel.startsWith('apple:')), false);
-});
-
-test('Apple collection renders only returned items, pages them, and plays only on an explicit selection', async () => {
-  const local = {id: 'local', title: 'Local'};
-  const apple = {id: 'apple', provider: 'cider', status: 'ready', capabilities: {library: true, search: true, playback: true, playableTypes: ['songs', 'albums']}};
-  const sources = {local: {available: true}, apple};
-  const {elements, appleNav, calls} = await setup({library: {tracks: [local], playlists: []}, player: player(local, {source: 'local'}), selectedSource: 'apple', sources, settings: defaultSettings}, async (channel, payload) => {
-    if (channel === 'apple:library' && payload.kind === 'songs') return payload.offset === 0
-      ? {kind: 'songs', items: [{id: 'a.1', type: 'songs', title: 'Real song', artist: 'Singer'}], nextOffset: 1, hasMore: true, total: 2}
-      : {kind: 'songs', items: [{id: 'a.2', type: 'songs', title: 'Second song', artist: 'Singer'}], hasMore: false, total: 2};
-    if (channel === 'apple:library' && payload.kind === 'albums') return {kind: 'albums', items: [{id: 'album.1', type: 'albums', title: 'Real album', artist: 'Singer'}]};
-    if (channel === 'player:play') return {available: true, state: 'playing', source: 'apple', currentTrack: {title: 'Real album'}, position: 0, duration: 0, volume: null};
-    return null;
-  });
-  assert.ok(findText(elements.appleViewContent, 'Real song'));
-  assert.equal(elements.nowSource.textContent, '本地音乐');
-  assert.equal(calls.some(item => item.channel === 'player:play'), false);
-  elements.appleShowStatus.click(); assert.equal(elements.appleStateCard.hidden, false);
-  elements.appleBackCollection.click(); assert.equal(elements.appleCollection.hidden, false);
-  walk(elements.appleViewContent).find(item => item.tagName === 'BUTTON' && item.textContent === '显示更多').click(); await flush();
-  assert.ok(findText(elements.appleViewContent, 'Second song'));
-  appleNav[1].click(); await flush();
-  assert.ok(findText(elements.appleViewContent, 'Real album'));
-  walk(elements.appleViewContent).find(item => item.tagName === 'BUTTON' && item.textContent === '播放专辑').click(); await flush();
-  const command = calls.find(item => item.channel === 'player:play');
-  assert.equal(command.payload.source, 'apple'); assert.equal(command.payload.id, 'album.1'); assert.equal(command.payload.kind, 'albums');
-  assert.equal(Object.hasOwn(command.payload, 'url'), false);
-  assert.equal(elements.nowSource.textContent, 'Apple Music');
-});
-
-test('Apple search results from an older query cannot replace the newest real response', async () => {
-  const first = deferred(), second = deferred();
-  const sources = {local: {available: true}, apple: {provider: 'cider', status: 'ready', capabilities: {library: true, search: true, playback: false}}};
-  const {elements, calls} = await setup({library: {tracks: [], playlists: []}, player: offline, selectedSource: 'apple', sources, settings: defaultSettings}, async (channel, payload) => {
-    if (channel === 'apple:library') return {kind: 'songs', items: []};
-    if (channel === 'apple:search') return payload.term === 'old' ? first.promise : second.promise;
-    return null;
-  });
-  elements.appleSearch.value = 'old'; elements.appleSearchSubmit.click();
-  elements.appleSearch.value = 'new'; elements.appleSearchSubmit.click();
-  second.resolve({items: [{id: 'new.1', type: 'songs', title: 'New result'}]}); await flush();
-  first.resolve({items: [{id: 'old.1', type: 'songs', title: 'Old result'}]}); await flush();
-  assert.ok(findText(elements.appleViewContent, 'New result'));
-  assert.equal(findText(elements.appleViewContent, 'Old result'), undefined);
-  assert.equal(calls.filter(item => item.channel === 'apple:search').length, 2);
-});
-
-test('Apple entries with unsafe identifiers are not offered for playback', async () => {
-  const sources = {local: {available: true}, apple: {status: 'ready', capabilities: {library: true, playback: true, playableTypes: ['songs']}}};
-  const {elements, calls} = await setup({library: {tracks: [], playlists: []}, player: offline, selectedSource: 'apple', sources, settings: defaultSettings}, async channel => channel === 'apple:library'
-    ? {items: [{id: 'https://example.invalid/song', type: 'songs', title: 'Unsafe'}, {id: 'safe.1', type: 'songs', title: 'Safe'}]} : null);
-  assert.equal(findText(elements.appleViewContent, 'Unsafe'), undefined);
-  assert.ok(findText(elements.appleViewContent, 'Safe'));
-  assert.match(elements.appleViewContent.textContent, /1 项标识或类型无效/);
-  assert.equal(calls.some(call => call.channel === 'player:play'), false);
-});
-
-test('Apple library album and playlist details request their real IDs and preserve the parent view', async () => {
-  const sources = {local: {available: true}, apple: {provider: 'cider', status: 'ready', capabilities: {library: true, search: false, playback: true, detailKinds: ['album-songs', 'playlist-songs'], playableTypes: ['library-songs', 'library-albums', 'library-playlists']}}};
-  const {elements, appleNav, calls} = await setup({library: {tracks: [], playlists: []}, player: offline, selectedSource: 'apple', sources, settings: defaultSettings}, async (channel, payload) => {
-    if (channel !== 'apple:library') return null;
-    if (payload.kind === 'albums') return {items: [{id: 'album.1', type: 'library-albums', title: 'Saved album'}]};
-    if (payload.kind === 'album-songs') return {items: [{id: 'song.1', type: 'library-songs', title: 'Saved song', playable: true}]};
-    if (payload.kind === 'playlists') return {items: [{id: 'p.1', type: 'library-playlists', title: 'Saved playlist'}]};
-    if (payload.kind === 'playlist-songs') return {items: [{id: 'song.2', type: 'library-songs', title: 'Playlist song', playable: true}]};
-    return {items: []};
-  });
-  appleNav[1].click(); await flush();
-  elements.appleContent.scrollTop = 200;
-  findClass(elements.appleViewContent, 'album-open').click(); await flush();
-  assert.ok(findText(elements.appleViewContent, 'Saved song'));
-  assert.equal(calls.find(item => item.channel === 'apple:library' && item.payload.kind === 'album-songs').payload.id, 'album.1');
-  walk(elements.appleViewContent).find(item => item.tagName === 'BUTTON' && item.textContent === '返回').click();
-  assert.ok(findText(elements.appleViewContent, 'Saved album'));
-  assert.equal(elements.appleContent.scrollTop, 200);
-  appleNav[3].click(); await flush();
-  walk(elements.appleViewContent).find(item => item.tagName === 'BUTTON' && item.textContent === '查看曲目').click(); await flush();
-  assert.ok(findText(elements.appleViewContent, 'Playlist song'));
-  assert.equal(calls.find(item => item.channel === 'apple:library' && item.payload.kind === 'playlist-songs').payload.id, 'p.1');
-});
-
-test('official album selections retain the real page occurrence through recovery and reject stale rows', async () => {
-  const apple = {provider: 'officialWeb', available: true, status: 'ready', capabilities: {library: true, playback: true, albumPlayback: true, detailKinds: ['album-songs'], playableTypes: ['songs']}};
-  const f = await setup({library: {tracks: [], playlists: []}, player: offline, selectedSource: 'apple', sources: {local: {}, apple}, settings: defaultSettings}, async (channel, payload) => {
-    if (channel !== 'apple:library') return null;
-    if (payload.kind === 'albums') return {items: [{id: 'album.1', type: 'library-albums', title: 'Album'}]};
-    if (payload.kind === 'album-songs') return payload.offset === 0
-      ? {items: [{id: 'repeat', type: 'songs', title: 'First', playable: true}], nextOffset: 20, albumPlayback: true}
-      : {items: [{id: 'repeat', type: 'songs', title: 'Repeat', playable: true}, {id: 'explicit', type: 'songs', index: 23, title: 'Explicit', playable: true}], albumPlayback: true};
-    return {items: []};
-  });
-  f.appleNav[1].click(); await flush(); findClass(f.elements.appleViewContent, 'album-open').click(); await flush();
-  const stale = findClass(f.elements.appleViewContent, 'track-play');
-  findClass(f.elements.appleViewContent, 'apple-load-more').click(); await flush(); stale.click();
-  assert.equal(f.calls.some(call => call.channel === 'player:play'), false);
-  findText(f.elements.appleViewContent, 'Repeat').click(); await flush();
-  findText(f.elements.appleViewContent, 'Explicit').click(); await flush();
-  let plays = f.calls.filter(call => call.channel === 'player:play').map(call => JSON.parse(JSON.stringify(call.payload)));
-  assert.deepEqual(plays, [{source: 'apple', id: 'repeat', kind: 'songs', album: {id: 'album.1', index: 20}}, {source: 'apple', id: 'explicit', kind: 'songs', album: {id: 'album.1', index: 23}}]);
-  f.events.source({sources: {apple: {...apple, available: false, capabilities: {...apple.capabilities, library: false, playback: false, canSubmitPlayIntent: true, playIntentTypes: ['songs']}}}}); await flush();
-  const recovery = findText(f.elements.appleViewContent, 'Repeat'); assert.equal(recovery.disabled, false); recovery.click(); await flush();
-  plays = f.calls.filter(call => call.channel === 'player:play').map(call => JSON.parse(JSON.stringify(call.payload)));
-  assert.deepEqual(plays.at(-1), {source: 'apple', id: 'repeat', kind: 'songs', album: {id: 'album.1', index: 20}});
-  assert.equal(findClass(f.elements.appleViewContent, 'track-header'), undefined);
-  assert.equal(findClass(f.elements.appleViewContent, 'track-number'), undefined);
-});
-
-test('official album capability or explicit unmapped response disables album selections while other providers keep their path', async () => {
-  for (const sample of [{capability: false}, {capability: true, mapped: false, mixed: true}, {capability: true}, {mapped: false}, {}, {legacy: true}]) {
-    const capabilities = {library: true, playback: true, detailKinds: ['album-songs'], playableTypes: ['songs']};
-    if (sample.capability !== undefined) capabilities.albumPlayback = sample.capability;
-    const apple = {provider: sample.legacy ? 'cider' : 'officialWeb', available: true, capabilities};
-    const f = await setup({library: {tracks: [], playlists: []}, player: offline, selectedSource: 'apple', sources: {local: {}, apple}, settings: defaultSettings}, async (channel, payload) => {
-      if (channel !== 'apple:library') return null;
-      if (payload.kind === 'albums') return {items: [{id: 'album', type: 'library-albums', title: 'Album'}]};
-      if (payload.kind === 'album-songs') return {items: [{id: 'song', type: 'songs', title: 'Song', playable: true},
-        ...(sample.mixed ? [{id: 'video', type: 'music-videos', title: 'Video', playable: false}] : [])], albumPlayback: sample.mapped};
-      return {items: []};
-    });
-    f.appleNav[1].click(); await flush(); findClass(f.elements.appleViewContent, 'album-open').click(); await flush();
-    const song = findText(f.elements.appleViewContent, 'Song'); assert.equal(song.disabled, !sample.legacy); song.click(); await flush();
-    const play = f.calls.find(call => call.channel === 'player:play');
-    if (sample.legacy) assert.deepEqual(JSON.parse(JSON.stringify(play.payload)), {source: 'apple', id: 'song', kind: 'songs'});
-    else { assert.equal(play, undefined); assert.match(f.elements.appleViewContent.textContent, /专辑.*(?:不可用|无法完整播放)/); }
-    if (sample.mixed) assert.equal(findText(f.elements.appleViewContent, 'Video').disabled, true);
-  }
-});
-
-test('an Apple identity never resolves to a similarly named local track or its lyrics', async () => {
-  const track = {id: 'same-id', title: 'Local only'};
-  const active = {available: true, state: 'playing', source: 'apple', currentTrackId: 'same-id', currentTrack: null, position: 0, duration: 20, volume: 0.5};
-  const {elements, calls} = await setup({library: {tracks: [track], playlists: []}, player: active, sources: {local: {available: true}, apple: {status: 'ready'}}, settings: defaultSettings});
-  assert.equal(elements.nowSource.textContent, 'Apple Music');
-  assert.equal(elements.nowTitle.textContent, '没有正在播放的音乐');
-  const row = findClass(elements.viewContent, 'track-row');
-  assert.equal(row.classList.contains('current'), false);
-  elements.miniCover.click(); await flush();
-  assert.equal(calls.some(call => call.channel === 'lyrics:resolve'), false);
-});
-
-test('Apple playback controls follow reported capabilities and never use local-only order', async () => {
-  const active = {available: true, state: 'playing', source: 'apple', currentTrack: {title: 'Apple track'}, position: 0, duration: 20, volume: 0.5, playbackOrders: [{id: 3, name: 'Repeat'}], playbackOrder: {id: 3, name: 'Repeat'}};
-  const {elements, calls, events} = await setup({library: {tracks: [], playlists: []}, player: active, sources: {local: {available: true}, apple: {status: 'ready'}}, settings: defaultSettings});
-  assert.equal(elements.nowSource.textContent, 'Apple Music');
-  assert.equal(elements.seek.disabled, true);
-  assert.equal(elements.volume.disabled, true);
-  assert.equal(elements.playbackOrder.disabled, true);
-  assert.equal(elements.toggle.disabled, true);
-  assert.equal(elements.previous.disabled, true);
-  assert.equal(elements.next.disabled, true);
-  elements.seek.dispatch('change'); elements.volume.dispatch('change'); elements.playbackOrder.dispatch('change'); await flush();
-  assert.equal(calls.some(item => ['player:seek', 'player:volume', 'player:order'].includes(item.channel)), false);
-  events.source({sources: {apple: {status: 'ready', capabilities: {seek: true, volume: true, controls: {toggle: true, previous: true, next: false}}}}});
-  assert.equal(elements.seek.disabled, false);
-  assert.equal(elements.toggle.disabled, false);
-  assert.equal(elements.previous.disabled, false);
-  assert.equal(elements.next.disabled, true);
-  assert.equal(elements.volume.disabled, false);
-  assert.equal(elements.playbackOrder.disabled, true);
 });
 
 test('older player generations and revisions cannot restore stale playback state', async () => {
@@ -645,7 +355,7 @@ test('metadata remains text and unavailable tracks cannot start playback', async
   const item = findText(elements.viewContent, title);
   assert.equal(item.tagName, 'BUTTON'); assert.equal(item.disabled, true); assert.equal(item.children.length, 0);
   assert.ok(findText(elements.viewContent, '文件不可用'));
-  assert.deepEqual(calls.map(call => call.channel), ['backend:setupStatus', 'app:bootstrap']);
+  assert.deepEqual(calls.map(call => call.channel), ['desktop:status', 'app:bootstrap']);
 });
 
 test('library events replace the empty state and album navigation uses real metadata', async () => {
@@ -672,63 +382,40 @@ test('playback order uses IDs supplied by the backend and import warnings remain
 test('footer order follows the active player, its readiness and backend readback independently of browsing', async () => {
   const track = {id: 'a', title: 'A'}, orders = [{id: 4, name: 'Repeat'}, {id: 7, name: 'Shuffle'}];
   const local = player(track, {source: 'local', generation: 1, revision: 1, playbackOrders: orders, playbackOrder: orders[0]});
-  const sources = {local: {available: true, capabilities: {playback: true}}, apple: {available: true, capabilities: {library: false, order: false}}};
-  const f = await setup({library: {tracks: [track], playlists: []}, player: local, sources, selectedSource: 'local', settings: defaultSettings}, async (channel, payload) => {
-    if (channel === 'source:select') return {selectedSource: payload.source, sources};
+  const sources = {local: {available: true, capabilities: {playback: true}}};
+  const f = await setup({library: {tracks: [track], playlists: []}, player: local, sources, selectedSource: 'local', settings: defaultSettings}, async channel => {
     if (channel === 'player:order') return {...local, revision: 2, playbackOrder: orders[0]};
     return null;
   });
   assert.equal(f.elements.playbackOrder.disabled, false); assert.match(f.elements.playbackOrder.title, /Repeat/);
-  f.elements.sourceApple.click(); await flush(); assert.equal(f.elements.playbackOrder.disabled, false);
-  f.elements.playbackOrder.focus(); assert.equal(f.context.document.activeElement, f.elements.playbackOrder);
-  f.elements.playbackOrder.value = '7'; f.elements.playbackOrder.dispatch('change'); await flush();
-  assert.equal(f.calls.find(call => call.channel === 'player:order').payload.id, 7); assert.equal(f.elements.playbackOrder.value, '4');
-  f.events.player({...local, source: 'apple', generation: 2, revision: 1}); assert.equal(f.elements.playbackOrder.disabled, true);
+  f.nav[2].click(); await flush(); assert.equal(f.elements.playbackOrder.disabled, false);
+  f.elements.orderTrigger.click();
+  f.elements.orderMenu.children.find(item => item.dataset.orderId === '7').click(); await flush();
+  assert.equal(f.calls.find(call => call.channel === 'player:order').payload.id, 7); assert.equal(f.context.StillApp.state.player.playbackOrder.id, 4);
+  f.events.player({...local, state: 'unavailable', available: false, generation: 2, revision: 1}); assert.equal(f.elements.playbackOrder.disabled, true);
   f.elements.playbackOrder.value = '7'; f.elements.playbackOrder.dispatch('change'); await flush();
   assert.equal(f.calls.filter(call => call.channel === 'player:order').length, 1);
   f.events.player({...local, generation: 3, revision: 1, playbackOrder: orders[1]}); assert.equal(f.elements.playbackOrder.value, '7'); assert.equal(f.elements.playbackOrder.disabled, false);
   f.events.source({sources: {...sources, local: {available: false, capabilities: {playback: false}}}}); assert.equal(f.elements.playbackOrder.disabled, true);
 });
 
-test('Apple order requires a ready active player and capability and reflects actual readback while browsing local', async () => {
-  const track = {id: 'apple', title: 'Apple'}, orders = [{id: 0, name: '顺序'}, {id: 1, name: '随机'}];
-  const apple = player(track, {source: 'apple', generation: 3, revision: 1, controlsReady: true, playbackOrders: orders, playbackOrder: orders[0]});
-  const sources = {local: {available: true}, apple: {available: true, capabilities: {order: true}}};
-  const f = await setup({library: {tracks: [], playlists: []}, player: apple, sources, selectedSource: 'local', settings: defaultSettings}, async channel =>
-    channel === 'player:order' ? {...apple, revision: 2, playbackOrder: orders[1]} : null);
-  assert.equal(f.context.StillApp.state.browseSource, 'local'); assert.equal(f.elements.playbackOrder.disabled, false);
-  f.elements.playbackOrder.value = '1'; f.elements.playbackOrder.dispatch('change'); await flush();
-  assert.deepEqual(JSON.parse(JSON.stringify(f.calls.find(call => call.channel === 'player:order').payload)), {id: 1, source: 'apple', generation: 3});
-  assert.equal(f.elements.playbackOrder.value, '1');
-  assert.match(f.elements.playbackOrder.title, /随机/);
-  f.events.player({...apple, revision: 3, controlsReady: false}); assert.equal(f.elements.playbackOrder.disabled, true);
-  f.events.player({...apple, revision: 4, controlsReady: true}); assert.equal(f.elements.playbackOrder.disabled, false);
-  f.events.source({sources: {...sources, apple: {...sources.apple, capabilities: {order: false}}}}); assert.equal(f.elements.playbackOrder.disabled, true);
-});
-
-test('late Apple order readback cannot overwrite a newer local player', async () => {
-  const track = {id: 'track', title: 'Track'}, pending = deferred(), orders = [{id: 0, name: '顺序'}, {id: 1, name: '随机'}];
-  const apple = player(track, {source: 'apple', generation: 3, revision: 1, controlsReady: true, playbackOrders: orders, playbackOrder: orders[0]});
-  const f = await setup({library: {tracks: [track], playlists: []}, player: apple, sources: {local: {available: true}, apple: {capabilities: {order: true}}}, settings: defaultSettings}, async channel => channel === 'player:order' ? pending.promise : null);
-  f.elements.playbackOrder.value = '1'; f.elements.playbackOrder.dispatch('change');
-  f.events.player(player(track, {source: 'local', generation: 4, revision: 1, playbackOrders: orders, playbackOrder: orders[0]}));
-  pending.resolve({...apple, revision: 2, playbackOrder: orders[1]}); await flush();
-  assert.equal(f.context.StillApp.state.player.source, 'local'); assert.equal(f.elements.playbackOrder.value, '0');
-  assert.deepEqual(JSON.parse(JSON.stringify(f.calls.find(call => call.channel === 'player:order').payload)), {id: 1, source: 'apple', generation: 3});
-});
-
-test('a footer mode menu opened for one source cannot change the other source', async () => {
+test('a footer mode selection from an older local generation never dispatches', async () => {
   const track = {id: 'track', title: 'Track'}, orders = [{id: 0, name: '顺序'}, {id: 1, name: '循环'}];
   const local = player(track, {source: 'local', generation: 1, revision: 1, playbackOrders: orders, playbackOrder: orders[0]});
   const f = await setup({library: {tracks: [track], playlists: []}, player: local,
-    sources: {local: {available: true}, apple: {capabilities: {order: true}}}, settings: defaultSettings});
+    sources: {local: {available: true}}, settings: defaultSettings});
   const select = f.elements.playbackOrder;
-  select.dispatch('pointerdown');
-  f.events.player({...local, source: 'apple', generation: 2, controlsReady: true});
+  f.elements.orderTrigger.click();
+  assert.equal(f.elements.orderMenu.hidden, false);
+  f.events.player({...local, generation: 2, controlsReady: true});
   assert.equal(select.disabled, false);
+  assert.equal(f.elements.orderMenu.hidden, true);
+  select.dispatch('pointerdown');
+  f.events.player({...local, generation: 3, controlsReady: true});
   select.value = '1'; select.dispatch('change'); await flush();
   assert.equal(f.calls.some(call => call.channel === 'player:order'), false);
-  assert.equal(select.value, '0');
+  assert.equal(f.context.StillApp.state.player.playbackOrder.id, 0);
+  assert.equal(f.elements.orderMenu.children.find(item => item.dataset.orderId === '0').attributes['aria-selected'], 'true');
 });
 
 test('custom playback order trigger and popover render semantic icons, commit selection, and handle keyboard navigation', async () => {
@@ -903,7 +590,7 @@ test('custom sort menu, volume mute toggle, seek readout, search clear, quick pl
 
   // Seek hover readout shows timestamp and hides on leave
   f.elements.seek.getBoundingClientRect = () => ({left: 0, width: 200, top: 0});
-  f.elements.seek.dispatch('pointermove', {clientX: 100});
+  f.elements.seek.dispatch('pointermove', {clientX: 100}); f.advance(16);
   assert.equal(f.elements.waveSeek.classList.contains('is-previewing'), true);
   assert.equal(f.elements.seekReadout.textContent, '1:30');
   f.elements.seek.dispatch('pointerleave');
@@ -963,28 +650,6 @@ test('a newer playback request is sent immediately and an older completion canno
   assert.equal(elements.nowTitle.textContent, 'B');
 });
 
-test('an explicit Apple play can supersede a pending local request without source browsing stopping playback', async () => {
-  const local = {id: 'a', title: 'Local A'}, pendingLocal = deferred(), pendingApple = deferred();
-  const sources = {local: {available: true}, apple: {provider: 'cider', status: 'ready', capabilities: {library: true, playback: true, playableTypes: ['songs']}}};
-  const {elements, calls} = await setup({library: {tracks: [local], playlists: []}, player: {available: true, state: 'stopped', volume: 0.5}, sources, settings: defaultSettings}, async (channel, payload) => {
-    if (channel === 'source:select') return {selectedSource: payload.source, sources};
-    if (channel === 'apple:library') return {items: [{id: 'apple.1', type: 'songs', title: 'Apple B', playable: true}]};
-    if (channel === 'player:play') return payload.source === 'local' ? pendingLocal.promise : pendingApple.promise;
-    return null;
-  });
-  walk(elements.viewContent).find(item => item.tagName === 'BUTTON' && item.textContent === 'Local A').click();
-  elements.sourceApple.click(); await flush();
-  assert.equal(calls.filter(item => item.channel === 'player:play').length, 1);
-  const appleRow = findClass(elements.appleViewContent, 'track-row');
-  walk(appleRow).find(item => item.tagName === 'BUTTON' && item.textContent === 'Apple B').click();
-  assert.equal(calls.filter(item => item.channel === 'player:play').length, 2);
-  pendingLocal.resolve(player(local, {source: 'local'})); await flush();
-  assert.equal(appleRow.classList.contains('preparing'), true);
-  pendingApple.resolve({available: true, state: 'playing', source: 'apple', currentTrack: {title: 'Apple B'}, position: 0, duration: 0, volume: null}); await flush();
-  assert.equal(elements.nowSource.textContent, 'Apple Music');
-  assert.equal(elements.nowTitle.textContent, 'Apple B');
-});
-
 test('a superseded playback request is treated as normal cancellation', async () => {
   const track = {id: 'a', title: 'A'};
   const {elements} = await setup({library: {tracks: [track], playlists: []}, player: {available: true, state: 'stopped', volume: 0.5}, settings: defaultSettings}, async channel => {
@@ -1023,7 +688,7 @@ test('a searched playlist opens all entries and moves a duplicate by its real oc
   const rows = walk(elements.viewContent).filter(item => item.classList.contains('track-row'));
   const menu = walk(rows[1]).find(item => item.classList.contains('row-action'));
   menu.click();
-  const move = walk(elements.dialogBody).find(item => item.tagName === 'BUTTON' && item.textContent === '在原列表中上移');
+  const move = findText(elements.stillContextMenu, '在原列表中上移');
   move.click(); await flush();
   const call = calls.find(item => item.channel === 'playlist:moveItem');
   assert.equal(call.payload.id, 'list'); assert.equal(call.payload.fromIndex, 2); assert.equal(call.payload.toIndex, 1);
@@ -1067,7 +732,7 @@ test('a stale playlist menu cannot move a changed occurrence', async () => {
   nav[3].click(); walk(elements.viewContent).find(item => item.classList.contains('list-open')).click();
   const rows = walk(elements.viewContent).filter(item => item.classList.contains('track-row'));
   walk(rows[2]).find(item => item.classList.contains('row-action')).click();
-  const move = walk(elements.dialogBody).find(item => item.tagName === 'BUTTON' && item.textContent === '在原列表中上移');
+  const move = findText(elements.stillContextMenu, '在原列表中上移');
   events.library(changed); move.click(); await flush();
   assert.equal(calls.some(call => call.channel === 'playlist:moveItem'), false);
   assert.match(elements.toast.textContent, /播放列表已改变/);
@@ -1113,21 +778,6 @@ test('returning from lyrics restores library scroll after track and library upda
   elements.leaveImmersive.click();
   assert.equal(elements.content.scrollTop, 420);
   assert.equal(elements.immersive.hidden, true);
-});
-
-test('returning from lyrics also restores Apple collection scroll', async () => {
-  const track = {id: 'a', title: 'Local'};
-  const sources = {local: {available: true}, apple: {provider: 'cider', status: 'ready', capabilities: {library: true, playback: false}}};
-  const {elements, events} = await setup({library: {tracks: [track], playlists: []}, player: player(track, {source: 'local'}), selectedSource: 'apple', sources, settings: defaultSettings}, async (channel, payload) => {
-    if (channel === 'apple:library') return {items: [{id: 'a.1', type: 'songs', title: 'Song'}]};
-    if (channel === 'lyrics:resolve') return {trackId: payload.trackId, status: 'not-found', kind: 'none', lines: []};
-    return null;
-  });
-  elements.appleContent.scrollTop = 240; elements.miniCover.click(); await flush();
-  events.source({selectedSource: 'apple', sources}); elements.appleContent.scrollTop = 0;
-  elements.leaveImmersive.click();
-  assert.equal(elements.appleContent.scrollTop, 240);
-  assert.equal(elements.appleContent.hidden, false);
 });
 
 test('word timing freezes on pause, lyric seek includes offset, and manual scrolling pauses follow', async () => {
@@ -1264,21 +914,6 @@ test('thin progress and volume rails represent readback values and local drag pr
   assert.equal(calls.some(call => call.channel === 'player:seek'), false);
 });
 
-test('official web session states use the reported opening action and never expose developer configuration', async () => {
-  const sources = {local: {available: false}, apple: {provider: 'officialWeb', status: 'session-closed', actionLabel: '打开 Apple Music 会话', capabilities: {authorize: true, configureKey: true, library: false, playback: false}}};
-  const {elements, events, calls} = await setup({library: {tracks: [], playlists: []}, player: offline, selectedSource: 'apple', sources, settings: defaultSettings});
-  assert.equal(elements.appleStateTitle.textContent, '打开 Apple Music 官方会话');
-  assert.equal(elements.connectionText.textContent, '官方会话尚未打开');
-  assert.equal(elements.appleAuthorize.textContent, '打开 Apple Music 会话');
-  assert.equal(elements.appleConfigure.hidden, true);
-  assert.equal(elements.appleDeveloperNote.hidden, true);
-  assert.equal(elements.ciderPrerequisite.hidden, true);
-  events.source({sources: {apple: {...sources.apple, status: 'session-unverified'}}});
-  assert.equal(elements.appleStateTitle.textContent, '官方会话已登录');
-  assert.equal(elements.appleCollection.hidden, true);
-  assert.equal(calls.some(call => /^(?:player:|queue:|audio:)/.test(call.channel)), false);
-});
-
 test('startup opens the real record shelf and places missing artwork and unclassified albums last', async () => {
   const tracks = [
     {id: 'unknown', title: 'Loose recording', album: '', coverUrl: 'data:image/png;base64,AA=='},
@@ -1293,7 +928,7 @@ test('startup opens the real record shelf and places missing artwork and unclass
   assert.deepEqual(tiles.map(tile => findClass(tile, 'tile-title').textContent), ['Z with artwork', 'A without artwork', '未知专辑']);
   assert.equal(findClass(tiles[0], 'tile-count').textContent, '2 首');
   assert.equal(findClass(tiles[0], 'tile-cover').children[0].tagName, 'IMG');
-  assert.deepEqual(calls.map(call => call.channel), ['backend:setupStatus', 'app:bootstrap']);
+  assert.deepEqual(calls.map(call => call.channel), ['desktop:status', 'app:bootstrap']);
 });
 
 test('record detail browsing is silent and its explicit play action keeps the actual album order', async () => {
@@ -1304,7 +939,7 @@ test('record detail browsing is silent and its explicit play action keeps the ac
   const {elements, calls} = await setup({library: {tracks, playlists: []}, sources: {local: {available: true}}, player: offline, settings: defaultSettings}, async () => null, {keepStartupView: true});
   findClass(elements.viewContent, 'tile').click();
   assert.ok(findClass(elements.viewContent, 'detail-layout'));
-  assert.deepEqual(calls.map(call => call.channel), ['backend:setupStatus', 'app:bootstrap']);
+  assert.deepEqual(calls.map(call => call.channel), ['desktop:status', 'app:bootstrap']);
   findClass(elements.viewContent, 'detail-play').click(); await flush();
   const command = calls.find(call => call.channel === 'player:play');
   assert.equal(command.payload.source, 'local');
@@ -1317,7 +952,7 @@ test('the saved local view is restored without writes and only explicit permitte
   const settings = {...defaultSettings, appearance: {reducedMotion: true, localView: 'artists'}};
   const {context, nav, calls} = await setup({library: {tracks: [], playlists: []}, player: offline, settings, capabilities: {persistUIState: true}}, async () => null, {keepStartupView: true});
   assert.equal(context.StillApp.state.view, 'artists');
-  assert.deepEqual(calls.map(call => call.channel), ['backend:setupStatus', 'app:bootstrap']);
+  assert.deepEqual(calls.map(call => call.channel), ['desktop:status', 'app:bootstrap']);
   nav[3].click(); await flush();
   const saved = calls.filter(call => call.channel === 'settings:update');
   assert.equal(saved.length, 1);
@@ -1331,7 +966,7 @@ test('read-only smoke can navigate the shelf without persisting a preference', a
   const {context, nav, calls} = await setup({library: {tracks: [], playlists: []}, player: offline, settings: defaultSettings, capabilities: {persistUIState: false}}, async () => null, {keepStartupView: true});
   nav[0].click(); nav[1].click(); await flush();
   assert.equal(context.StillApp.state.view, 'albums');
-  assert.deepEqual(calls.map(call => call.channel), ['backend:setupStatus', 'app:bootstrap']);
+  assert.deepEqual(calls.map(call => call.channel), ['desktop:status', 'app:bootstrap']);
 });
 
 test('cover continuity is purely visual and both user and OS motion preferences suppress it', async () => {
@@ -1373,7 +1008,7 @@ test('album grid opens real records directly without starting playback or showin
   cards[2].click(); await flush();
   assert.ok(findClass(elements.viewContent, 'collection-detail'));
   assert.ok(findText(elements.viewContent, 'Track 2'));
-  assert.deepEqual(calls.map(call => call.channel), ['backend:setupStatus', 'app:bootstrap']);
+  assert.deepEqual(calls.map(call => call.channel), ['desktop:status', 'app:bootstrap']);
 });
 
 test('album detail explicit playback preserves actual disc order and skips unsupported start candidates', async () => {
@@ -1390,7 +1025,7 @@ test('glass surface tracks accepted actual playback state and ignores a stale pl
   const track = {id: 'one', title: 'Song'};
   const {context, elements, events} = await setup({library: {tracks: [track], playlists: []}, player: player(track, {generation: 2, revision: 1, position: 5, duration: 20}), settings: defaultSettings});
   assert.equal(context.document.body.classList.contains('is-playing'), true);
-  assert.equal(context.document.body.style.values['--playback-fraction'], '0.25');
+  assert.equal(elements.waveSeek.style.values['--seek-progress'], '25%');
   events.player(player(track, {generation: 2, revision: 3, state: 'paused', position: 5, duration: 20}));
   assert.equal(context.document.body.classList.contains('is-playing'), false); assert.match(elements.listeningState.textContent, /已暂停/);
   events.player(player(track, {generation: 2, revision: 2, state: 'playing'}));
@@ -1437,7 +1072,7 @@ test('read-only appearance controls never dispatch writes or preview mutating ev
   for (const swatch of walk(elements.dialogBody).filter(element => element.classList.contains('accent-swatch'))) swatch.click();
   await flush();
   assert.equal(context.document.body.style.values['--accent'], '#A8B9FF');
-  assert.deepEqual(calls.map(call => call.channel), ['backend:setupStatus', 'app:bootstrap', 'audio:outputs', 'audio:details', 'app:restoreInfo', 'desktop:status']);
+  assert.deepEqual(calls.map(call => call.channel), ['desktop:status', 'app:bootstrap', 'audio:outputs', 'audio:details', 'app:restoreInfo', 'desktop:status']);
 });
 
 test('current playback list uses the actual source and occurrence, stays read-only, and ignores late hidden results', async () => {
@@ -1482,17 +1117,6 @@ test('local current list selects duplicate occurrences by token and generation a
   f.elements.cabinLyrics.click(); rows[0].click(); await flush(); assert.equal(f.calls.filter(call => call.channel === 'player:play').length, 1);
 });
 
-test('Apple current list is unnumbered and display-only', async () => {
-  const track = {id: 'apple-song', title: 'Song'};
-  const f = await setup({library: {tracks: [], playlists: []}, player: player(track, {source: 'apple', generation: 1}), settings: defaultSettings}, async channel => channel === 'player:context'
-    ? {source: 'apple', status: 'ready', contextId: 'apple-list', generation: 1, currentIndex: 1, capabilities: {select: true}, items: [0, 1].map(index => ({key: `apple:${index}`, index, title: 'Song', playable: true}))} : null);
-  f.elements.miniCover.click(); await flush(); f.elements.cabinQueue.click(); await flush();
-  const rows = walk(f.elements.cabinQueueBody).filter(row => row.classList.contains('context-row'));
-  assert.equal(rows.length, 2); assert.ok(rows.every(row => row.tagName === 'DIV')); assert.equal(rows[1].attributes['aria-current'], 'true');
-  assert.equal(findClass(f.elements.cabinQueueBody, 'context-index'), undefined); rows[0].click(); await flush();
-  assert.equal(f.calls.some(call => call.channel === 'player:play'), false);
-});
-
 test('song lists and details omit numbered columns and headers at every layout breakpoint', async () => {
   const track = {id: 'a', title: 'Song', artist: 'Artist', album: 'Album', duration: 123};
   const f = await setup({library: {tracks: [track], playlists: []}, player: player(track, {source: 'local'}), settings: defaultSettings});
@@ -1509,13 +1133,13 @@ test('song lists and details omit numbered columns and headers at every layout b
 
 test('lyric refresh frames stop on pause, cabin switch, and leaving the listening scene', async () => {
   const track = {id: 'a', title: 'Song'};
-  const {elements, events, hasAnimationFrame} = await setup({library: {tracks: [track], playlists: []}, player: player(track), settings: defaultSettings}, async channel => channel === 'lyrics:resolve' ? {trackId: 'a', status: 'ready', kind: 'line', lines: [{startMs: 1000, text: 'Line'}]} : {items: []});
-  elements.miniCover.click(); await flush(); assert.equal(hasAnimationFrame(), true);
-  events.player(player(track, {state: 'paused'})); assert.equal(hasAnimationFrame(), false);
-  events.player(player(track)); assert.equal(hasAnimationFrame(), true);
-  elements.cabinQueue.click(); await flush(); assert.equal(hasAnimationFrame(), false);
-  elements.cabinLyrics.click(); assert.equal(hasAnimationFrame(), true);
-  elements.leaveImmersive.click(); assert.equal(hasAnimationFrame(), false);
+  const {elements, events, hasAnimationFrame} = await setup({library: {tracks: [track], playlists: []}, player: player(track), settings: defaultSettings}, async channel => channel === 'lyrics:resolve' ? {trackId: 'a', status: 'ready', kind: 'word', lines: [{startMs: 1000, endMs: 2000, text: 'Line', words: [{startMs: 1000, endMs: 2000, text: 'Line'}]}]} : {items: []});
+  elements.miniCover.click(); await flush(); assert.equal(hasAnimationFrame('tick'), true);
+  events.player(player(track, {state: 'paused'})); assert.equal(hasAnimationFrame('tick'), false);
+  events.player(player(track)); assert.equal(hasAnimationFrame('tick'), true);
+  elements.cabinQueue.click(); await flush(); assert.equal(hasAnimationFrame('tick'), false);
+  elements.cabinLyrics.click(); assert.equal(hasAnimationFrame('tick'), true);
+  elements.leaveImmersive.click(); assert.equal(hasAnimationFrame('tick'), false);
 });
 
 test('portrait resizing preserves long lyric content, text preferences, follow state and playback ownership', async () => {
@@ -1591,7 +1215,7 @@ for (const reduced of ['app', 'system', 'neither']) test(`paused lyric follow re
   assert.equal(scroll.scrollTop, 810);
   assert.equal(scroll.scrollCalls.at(-1).behavior, reduced === 'neither' ? 'smooth' : 'auto');
   assert.equal(findClass(elements.lyricsBody, 'lyric-line'), line);
-  assert.equal(hasAnimationFrame(), false);
+  assert.equal(hasAnimationFrame('tick'), false);
 });
 
 test('resize alignment does not override manual follow, a newly scrolled pane, queue view or the hidden scene', async () => {
@@ -1657,10 +1281,10 @@ test('listening sleeves use real playback-context neighbors and native next with
 });
 
 test('one native wave-seek remains in the footer and polling never steals a drag or duplicates its commit', async () => {
-  const track = {id: 'song', title: 'Song'}, {elements, calls, resize, events} = await setup({library: {tracks: [track], playlists: []}, player: player(track, {source: 'local'}), settings: defaultSettings});
+  const track = {id: 'song', title: 'Song'}, {elements, calls, resize, events, advance} = await setup({library: {tracks: [track], playlists: []}, player: player(track, {source: 'local'}), settings: defaultSettings});
   const original = elements.transport, handlers = elements.seek.listeners.change.length;
   elements.nowTitle.click(); await flush(); assert.equal(original.parentElement, elements.playerCenter);
-  elements.seek.getBoundingClientRect = () => ({left: 20, width: 400}); elements.seek.dispatch('pointermove', {clientX: 220});
+  elements.seek.getBoundingClientRect = () => ({left: 20, width: 400}); elements.seek.dispatch('pointermove', {clientX: 220}); advance(16);
   assert.equal(elements.seek.title, '0:10'); assert.equal(calls.some(call => call.channel === 'player:seek'), false);
   elements.seek.value = '12.3'; elements.seek.dispatch('input');
   assert.equal(elements.waveSeek.style.values['--seek-progress'], '61.5%');
@@ -1693,57 +1317,29 @@ test('lyric failure exposes a small recovery state and force retry, with raw err
 });
 
 test('no-spectrum seek stays static and usable without manufactured band motion or audio calls', async () => {
-  const track = {id: 'a', title: 'Song'}, {elements, events, calls, hasAnimationFrame} = await setup({library: {tracks: [track], playlists: []}, player: player(track, {source: 'local'}), settings: defaultSettings});
+  const track = {id: 'a', title: 'Song'}, {elements, events, calls, advance, hasAnimationFrame} = await setup({library: {tracks: [track], playlists: []}, player: player(track, {source: 'local'}), settings: defaultSettings});
   assert.equal(elements.footerWave.children.length, 0); assert.equal(elements.footerWave.classList.contains('spectrum-empty'), true);
   assert.equal(elements.cabinWave, undefined); assert.equal(elements.seek.disabled, false);
   events.player(player(track, {source: 'local', state: 'paused'})); assert.equal(elements.footerWave.children.length, 0);
+  advance(16);
+  assert.equal(findClass(elements.waveSeek, 'spectrum-canvas'), undefined);
   assert.equal(hasAnimationFrame(), false); assert.equal(calls.some(call => /^(player:|audio:)/.test(call.channel)), false);
 });
 
-test('Apple art accepts only the registered protocol and stale image errors cannot clear a newer cover', async () => {
+test('online art accepts only the registered protocol and stale image errors cannot clear a newer cover', async () => {
   const {context, elements} = await setup({library: {tracks: [], playlists: []}, player: offline, settings: defaultSettings});
-  const first = 'still-apple-art://art/' + 'a'.repeat(64), second = 'still-apple-art://art/' + 'b'.repeat(64);
+  const first = 'still-online-art://art/' + 'a'.repeat(64), second = 'still-online-art://art/' + 'b'.repeat(64);
   context.StillApp.cover(elements.largeCover, first); const old = elements.largeCover.children[0];
   assert.equal(old.src, first);
   context.StillApp.cover(elements.largeCover, second); old.dispatch('error');
   assert.equal(elements.largeCover.children[0].src, second);
-  for (const value of ['https://example.com/cover.jpg', 'still-apple-art://art/'+'a'.repeat(63), first+'?url=https://example.com', 'still-apple-art://art/'+'A'.repeat(64)]) {
+  for (const value of ['https://example.com/cover.jpg', 'still-online-art://art/'+'a'.repeat(63), first+'?url=https://example.com', 'still-online-art://art/'+'A'.repeat(64)]) {
     context.StillApp.cover(elements.largeCover, value); assert.equal(elements.largeCover.children[0].tagName, 'SVG');
   }
 });
 
-test('Apple external lyrics use namespaced public metadata keys and reject late results after a fast song switch', async () => {
-  const first = {id: '123', title: 'First Apple', artist: 'Artist', type: 'songs'}, second = {id: 'i.second', title: 'Second Apple', artist: 'Artist', type: 'library-songs'};
-  const pending = deferred();
-  const {elements, events, calls} = await setup({library: {tracks: [{id: '123', title: 'Unrelated local'}], playlists: []}, player: player(first, {source: 'apple'}), settings: defaultSettings, capabilities: {externalLyrics: true}}, async (channel, payload) => {
-    if (channel === 'lyrics:resolve') return payload.trackId === 'apple:songs:123' ? pending.promise : {trackId: payload.trackId, status: 'ready', kind: 'line', lines: [{startMs: 0, text: 'Second Apple lyrics'}]};
-    if (channel === 'lyrics:search') return {status: 'not-found', results: []};
-    return null;
-  });
-  elements.nowTitle.click(); await flush();
-  assert.equal(calls.find(call => call.channel === 'lyrics:resolve').payload.trackId, 'apple:songs:123');
-  events.player(player(second, {source: 'apple'})); await flush();
-  assert.ok(findText(elements.lyricsBody, 'Second Apple lyrics'));
-  pending.resolve({trackId: 'apple:songs:123', status: 'ready', kind: 'line', lines: [{startMs: 0, text: 'Old Apple lyrics'}]}); await flush();
-  assert.equal(findText(elements.lyricsBody, 'Old Apple lyrics'), undefined);
-  elements.findLyrics.click(); await flush();
-  assert.equal(calls.find(call => call.channel === 'lyrics:search').payload.trackId, 'apple:library-songs:i.second');
-  assert.equal(calls.some(call => call.channel === 'lyrics:resolve' && call.payload.trackId === '123'), false);
-});
-
-test('Apple external lyrics remain off without the application capability, independent of SDK claims', async () => {
-  const track = {id: '123', title: 'Apple', artist: 'Artist'};
-  const {elements, calls} = await setup({library: {tracks: [], playlists: []}, player: player(track, {source: 'apple'}), settings: defaultSettings, sources: {apple: {capabilities: {lyrics: true}}}});
-  elements.nowTitle.click(); await flush();
-  assert.equal(elements.findLyrics.disabled, true);
-  assert.equal(calls.some(call => call.channel.startsWith('lyrics:')), false);
-});
-
-
-
-
 test('existing refresh can retry a failed visible cover at the identical safe URL', async () => {
-  const url = 'still-apple-art://art/' + 'a'.repeat(64);
+  const url = 'still-online-art://art/' + 'a'.repeat(64);
   const {context, elements, calls} = await setup({library: {tracks: [], playlists: []}, player: offline, settings: defaultSettings});
   context.StillApp.cover(elements.largeCover, url, 'album'); elements.largeCover.children[0].dispatch('error');
   assert.equal(elements.largeCover.dataset.coverFailed, url);
@@ -1801,19 +1397,16 @@ test('lyric settings opened from the library load the actual current offset and 
   assert.equal(calls.some(call => call.channel === 'lyrics:offset'), false); assert.equal(elements.dialog.open, false);
 });
 
-test('connection and backend setup stay in audio settings across pending reads and dialog changes', async () => {
+test('the connection strip stays in audio settings across pending reads and dialog changes', async () => {
   const outputs = deferred();
   const {elements, context} = await setup({library: {tracks: [], playlists: []}, player: offline, settings: defaultSettings},
-    async channel => channel === 'audio:outputs' ? outputs.promise : channel === 'backend:setupStatus' ?
-      {public: true, automatic: true, busy: true, state: 'extracting-core'} : null);
-  const backend = context.document.getElementById('backendSetupControls');
-  const controls = [elements.connectionStrip, backend];
+    async channel => channel === 'audio:outputs' ? outputs.promise : null);
+  const controls = [elements.connectionStrip];
   assert.equal(elements.settingsControlsHome.hidden, true);
   for (const control of controls) assert.equal(control.parentElement, elements.settingsControlsHome);
   elements.audioButton.click();
   for (const control of controls) assert.ok(elements.dialogBody.contains(control));
   assert.ok(findText(elements.dialogBody, '正在读取播放器与输出信息…'));
-  assert.ok(findText(backend, '正在校验并准备原版内核；不会自动播放。'));
 
   // The native close event can arrive after the dialog has already reopened.
   elements.dialog.open = false;
@@ -1848,6 +1441,7 @@ test('none-mode persistence keeps original image URLs and remembers the previous
 test('the live backdrop adapter commits decoded current artwork and a late image cannot cover a newer track', async () => {
   const a = {id: 'a', title: 'A', coverUrl: 'data:image/png;base64,AA=='}, b = {id: 'b', title: 'B', coverUrl: 'data:image/png;base64,BB=='}, c = {id: 'c', title: 'C', coverUrl: 'data:image/png;base64,CC=='};
   const {images, elements, context, events} = await setup({library: {tracks: [a, b, c], playlists: []}, player: player(a, {source: 'local', generation: 1, revision: 1}), settings: defaultSettings});
+  elements.miniCover.click(); await flush();
   const first = images.find(image => image.classList.contains('backdrop-image') && image.src === a.coverUrl); first.decode = () => Promise.resolve(); first.dispatch('load'); await flush();
   assert.equal(context.document.body.classList.contains('has-cover-backdrop'), true); assert.equal(elements.coverBackdropB.children[0], first);
   const late = deferred(); events.player(player(b, {source: 'local', generation: 2, revision: 1})); await flush();
@@ -1860,6 +1454,7 @@ test('the live backdrop adapter commits decoded current artwork and a late image
 test('interrupted backdrop fades retain visible older artwork while the newest decoded track arrives', async () => {
   const tracks = ['a', 'b', 'c', 'd'].map((id, index) => ({id, title: id, coverUrl: `data:image/png;base64,${index}A==`}));
   const {images, elements, context, events} = await setup({library: {tracks, playlists: []}, player: player(tracks[0], {source: 'local', generation: 1, revision: 1}), settings: defaultSettings});
+  elements.miniCover.click(); await flush();
   const show = async (track, generation) => {
     if (generation > 1) {events.player(player(track, {source: 'local', generation, revision: 1})); await flush();}
     const image = images.find(item => item.classList.contains('backdrop-image') && item.src === track.coverUrl);
@@ -1927,14 +1522,12 @@ test('system reduced motion immediately cancels an in-flight listening cover tra
   assert.equal(elements.immersiveTitle.textContent, 'B');
 });
 
-test('audio settings separate official Apple shared output from local device selection', async () => {
+test('audio settings expose one local output selector and ignore retired shared-output metadata', async () => {
   const apple = {provider: 'officialWeb', audioOutput: {path: 'webview2-system', mode: 'shared', exclusiveSupported: false, bitPerfectVerified: false}};
   const outputs = {outputs: [{id: 'local-output', typeName: 'Local', name: 'Device'}], selected: {id: 'local-output'}};
   const {elements} = await setup({library: {tracks: [], playlists: []}, player: offline, sources: {local: {available: false}, apple}, settings: defaultSettings}, async channel => channel === 'audio:outputs' ? outputs : null);
   elements.audioButton.click(); await flush();
-  assert.ok(findText(elements.dialogBody, 'Apple Music 输出'));
-  assert.ok(findText(elements.dialogBody, '系统共享输出 · 跟随 Windows 为网页播放器分配的输出；使用 USB 设备需在 Windows 中设置。下方本地输出选择不会改变 Apple Music。'));
-  assert.ok(findText(elements.dialogBody, '官方网页适配器不支持 WASAPI 独占，不能据此确认无损或 bit-perfect。'));
+  assert.doesNotMatch(elements.dialogBody.textContent, /Apple Music|网页适配器/);
   assert.ok(findText(elements.dialogBody, '本地音乐输出设备'));
   assert.equal(walk(elements.dialogBody).filter(element => element.tagName === 'SELECT' && element.id === 'outputSelect').length, 1);
   assert.equal(elements.outputSelect, undefined); // This select is created when the dialog opens.
@@ -1976,13 +1569,14 @@ test('verified local standby enables only an explicit known target, without enab
 });
 
 test('an unknown current context clears both the list and neighbor previews instead of retaining an old playlist', async () => {
-  const track = {id: 'a', title: 'A'}; let reads = 0;
+  const track = {id: 'a', title: 'A'}; let contextKnown = true;
   const ready = {source: 'local', status: 'ready', contextId: 'real', generation: 1, currentIndex: 0, playlist: null, capabilities: {select: false, predictNeighbors: true}, items: [{key: 'real:0', index: 0, trackId: 'a', title: 'A', playable: true}, {key: 'real:1', index: 1, trackId: 'b', title: 'B', playable: true}]};
-  const {elements, events, advance} = await setup({library: {tracks: [track], playlists: []}, player: player(track, {source: 'local', generation: 1, revision: 1}), settings: defaultSettings}, async channel => channel === 'player:context' ? (++reads <= 2 ? ready : {source: 'local', status: 'unknown', currentIndex: null, items: [], capabilities: {select: false}}) : null);
+  const {elements, events, advance} = await setup({library: {tracks: [track], playlists: []}, player: player(track, {source: 'local', generation: 1, revision: 1}), settings: defaultSettings}, async channel => channel === 'player:context' ? (contextKnown ? ready : {source: 'local', status: 'unknown', currentIndex: null, items: [], capabilities: {select: false}}) : null);
   elements.miniCover.click(); await flush(); elements.cabinQueue.click(); await flush();
   assert.equal(findClass(elements.cabinQueueBody, 'context-heading'), undefined); assert.ok(findText(elements.cabinQueueBody, 'B'));
   assert.equal(elements.sleeveNeighbors.children.length, 1);
-  advance(2100); events.player(player(track, {source: 'local', generation: 1, revision: 2, position: 4})); await flush();
+  contextKnown = false; advance(2100);
+  events.player(player(track, {source: 'local', generation: 1, revision: 2, position: 4, playbackOccurrence: 'real:1'})); await flush();
   assert.equal(findText(elements.cabinQueueBody, 'B'), undefined); assert.ok(findText(elements.cabinQueueBody, '暂无播放列表'));
   assert.equal(elements.sleeveNeighbors.children.length, 0);
 });
@@ -1998,15 +1592,15 @@ test('a new generation of the same track cancels the old seek and realigns lyric
 
 test('a duplicate-track occurrence change cancels a seek without confusing identical track IDs', async () => {
   const track = {id: 'a', title: 'Repeated'}; let index = 0;
-  const {elements, events, calls, advance} = await setup({library: {tracks: [track], playlists: []}, player: player(track, {source: 'local', generation: 1, revision: 1}), settings: defaultSettings}, async channel => channel === 'player:context' ? {source: 'local', status: 'ready', contextId: 'playlist', generation: 1, currentIndex: index, capabilities: {select: false, predictNeighbors: true}, items: [0, 1].map(i => ({key: 'playlist:'+i, index: i, trackId: 'a', title: 'Repeated', playable: true}))} : null);
+  const {elements, events, calls, advance} = await setup({library: {tracks: [track], playlists: []}, player: player(track, {source: 'local', generation: 1, revision: 1, playbackOccurrence: 'playlist:0'}), settings: defaultSettings}, async channel => channel === 'player:context' ? {source: 'local', status: 'ready', contextId: 'playlist', generation: 1, currentIndex: index, capabilities: {select: false, predictNeighbors: true}, items: [0, 1].map(i => ({key: 'playlist:'+i, index: i, trackId: 'a', title: 'Repeated', playable: true}))} : null);
   elements.miniCover.click(); await flush();
   elements.seek.dispatch('pointerdown'); elements.seek.value = '12'; elements.seek.dispatch('input'); index = 1;
-  advance(2100); events.player(player(track, {source: 'local', generation: 1, revision: 2, position: .4})); await flush();
+  advance(2100); events.player(player(track, {source: 'local', generation: 1, revision: 2, position: .4, playbackOccurrence: 'playlist:1'})); await flush();
   assert.equal(elements.seek.value, '0.4'); elements.seek.dispatch('change'); await flush();
   assert.equal(calls.some(call => call.channel === 'player:seek'), false);
 });
 
-test('spectrum polling is capability-gated, single-flight, and stops flat on hidden, Apple or paused state', async () => {
+test('spectrum polling is capability-gated, single-flight, and stops flat on hidden, unavailable or paused state', async () => {
   const packet = require('./renderer-spectrum.fixture.json'), track = {id: 'fft-track', title: 'FFT fixture'}, first = deferred(), late = deferred(); let reads = 0;
   const f = await setup({library: {tracks: [track], playlists: []}, player: player(track, {source: 'local', generation: 7, revision: 1}), settings: defaultSettings, capabilities: {spectrum: true}}, async channel => {
     if (channel !== 'player:spectrum') return null;
@@ -2016,17 +1610,19 @@ test('spectrum polling is capability-gated, single-flight, and stops flat on hid
   f.runTimers(); await flush(); assert.equal(reads, 1);
   f.advance(120); f.runTimers(); await flush(); assert.equal(reads, 1, 'no overlapping request');
   first.resolve({...packet, ageMs: 10}); await flush(); f.advance(16);
-  assert.equal(f.elements.footerWave.children.length, 48); assert.equal(f.elements.footerWavePlayed.children.length, 48);
-  const bars = [...f.elements.footerWave.children];
+  const canvas = findClass(f.elements.waveSeek, 'spectrum-canvas');
+  assert.ok(canvas);
+  assert.equal(canvas.classList.contains('spectrum-empty'), false);
   f.runTimers(); await flush(); assert.equal(reads, 2);
-  f.context.document.hidden = true; f.dispatchDocument('visibilitychange'); assert.deepEqual(f.elements.footerWave.children, bars);
-  assert.ok(bars.every(bar => Number(bar.style.values['--band-level']) === 0));
+  f.context.document.hidden = true; f.dispatchDocument('visibilitychange'); assert.equal(findClass(f.elements.waveSeek, 'spectrum-canvas'), canvas);
+  assert.equal(canvas.classList.contains('spectrum-empty'), true);
   f.advance(500); f.runTimers(); await flush(); assert.equal(reads, 2);
-  f.events.player(player(track, {source: 'apple', generation: 8, revision: 1})); f.context.document.hidden = false; f.dispatchDocument('visibilitychange'); f.runTimers(); await flush(); assert.equal(reads, 2);
+  f.events.player(player(track, {source: null, available: false, state: 'unavailable', generation: 8, revision: 1})); f.context.document.hidden = false; f.dispatchDocument('visibilitychange'); f.runTimers(); await flush(); assert.equal(reads, 2);
   f.events.player(player(track, {source: 'local', generation: 9, revision: 1})); f.runTimers(); await flush(); assert.equal(reads, 3);
   f.events.player(player(track, {source: 'local', state: 'paused', generation: 9, revision: 2}));
   late.resolve({...packet, generation: 9, streamId: 'b'.repeat(64), sequence: 2, ageMs: 0}); await flush();
-  assert.deepEqual(f.elements.footerWave.children, bars); assert.ok(bars.every(bar => Number(bar.style.values['--band-level']) === 0));
+  assert.equal(findClass(f.elements.waveSeek, 'spectrum-canvas'), canvas);
+  assert.equal(canvas.classList.contains('spectrum-empty'), true);
   assert.equal(f.elements.seek.disabled, false, 'paused seek still works');
   assert.ok(f.calls.filter(call => call.channel === 'player:spectrum').every(call => Object.keys(call.payload).length === 0));
   assert.equal(f.calls.some(call => /^player:(play|toggle|seek|next|previous)$/.test(call.channel)), false);
@@ -2078,78 +1674,18 @@ test('unknown cursor still displays real list neighbors without false selection,
   assert.equal(calls.some(call => call.channel === 'player:play' || call.channel.startsWith('queue:')), false);
 });
 
-test('Apple rebuild permit keeps only already-loaded song intents usable without reopening reads or transport', async () => {
-  const pendingB = deferred(), tracks = [{id: 'catalog.B', type: 'songs', title: 'B', playable: true}, {id: 'i.C', type: 'library-songs', title: 'C', playable: true}];
-  const initial = {provider: 'officialWeb', status: 'ready', available: true, capabilities: {library: true, search: true, playback: true, playableTypes: ['songs', 'library-songs']}};
-  let plays = 0;
-  const f = await setup({library: {tracks: [], playlists: []}, selectedSource: 'apple', player: {...offline, source: 'apple'}, sources: {apple: initial}, settings: defaultSettings}, async channel => {
-    if (channel === 'apple:library') return {items: tracks, nextOffset: 2, total: 4};
-    if (channel === 'player:play') return ++plays === 1 ? pendingB.promise : player(tracks[1], {source: 'apple', generation: 2, revision: 1});
-    return null;
-  });
-  const gap = {provider: 'officialWeb', status: 'session-closed', available: false, capabilities: {library: false, search: false, playback: false, canSubmitPlayIntent: true, playIntentTypes: ['songs', 'library-songs'], toggle: false, previous: false, next: false, seek: false, volume: false}};
-  f.events.source({sources: {apple: gap}}); await flush();
-  assert.equal(f.elements.appleCollection.hidden, false); assert.equal(f.elements.connection.classList.contains('online'), false);
-  assert.equal(f.elements.appleCollectionRefresh.disabled, true); assert.equal(f.elements.appleSearchSubmit.disabled, true);
-  for (const id of ['toggle', 'previous', 'next', 'seek', 'volume']) assert.equal(f.elements[id].disabled, true, id);
-  const more = findText(f.elements.appleViewContent, '显示更多'); assert.equal(more.disabled, true); more.click(); f.elements.appleCollectionRefresh.click();
-  const buttons = walk(f.elements.appleViewContent).filter(item => item.classList.contains('track-play'));
-  assert.equal(buttons.length, 2); assert.ok(buttons.every(button => !button.disabled));
-  buttons[0].click(); await flush(); buttons[1].click(); await flush();
-  const commands = f.calls.filter(call => call.channel === 'player:play'); assert.equal(commands.length, 2);
-  assert.deepEqual(commands.map(call => JSON.parse(JSON.stringify(call.payload))), [{source: 'apple', id: 'catalog.B', kind: 'songs'}, {source: 'apple', id: 'i.C', kind: 'library-songs'}]);
-  assert.equal(f.elements.nowTitle.textContent, 'C'); pendingB.resolve(player(tracks[0], {source: 'apple', generation: 1, revision: 1})); await flush(); assert.equal(f.elements.nowTitle.textContent, 'C');
-  assert.equal(f.calls.filter(call => call.channel === 'apple:library').length, 1); assert.equal(f.calls.some(call => call.channel === 'apple:search'), false);
-  f.events.source({sources: {apple: {...gap, capabilities: {...gap.capabilities, canSubmitPlayIntent: false, playIntentTypes: []}}}}); await flush();
-  assert.equal(f.elements.appleCollection.hidden, true); buttons[1].click(); await flush(); assert.equal(f.calls.filter(call => call.channel === 'player:play').length, 2, 'manual close/default false never reopens');
-});
-
-for (const kind of ['albums', 'playlists']) test(`Apple song-intent permit never authorizes a ${kind} container`, async () => {
-  const initial = {status: 'ready', available: true, capabilities: {library: true, playback: true, playableTypes: [kind]}};
-  const f = await setup({library: {tracks: [], playlists: []}, selectedSource: 'apple', player: offline, sources: {apple: initial}, settings: defaultSettings}, async (channel, payload) => channel === 'apple:library' ? {items: payload.kind === kind ? [{id: 'container.1', type: kind, title: 'Container', playable: true}] : []} : null);
-  f.appleNav[kind === 'albums' ? 1 : 3].click(); await flush();
-  const button = findText(f.elements.appleViewContent, kind === 'albums' ? '播放专辑' : '播放'); assert.ok(button);
-  f.events.source({sources: {apple: {status: 'session-closed', available: false, capabilities: {library: false, playback: true, canSubmitPlayIntent: true, playIntentTypes: ['songs', 'library-songs', kind], playableTypes: [kind]}}}}); await flush();
-  button.click(); await flush(); assert.equal(f.calls.some(call => call.channel === 'player:play'), false);
-});
-
-test('Apple song-intent helper rejects missing/false permission, unlisted types and unconfirmed playability', async () => {
-  for (const sample of [{flag: undefined, types: ['songs'], type: 'songs', playable: true}, {flag: false, types: ['songs'], type: 'songs', playable: true}, {flag: true, types: [], type: 'songs', playable: true}, {flag: true, types: ['library-songs'], type: 'songs', playable: true}, {flag: true, types: ['songs'], type: 'song', playable: true}, {flag: true, types: ['songs'], type: 'songs', playable: undefined}]) {
-    const apple = {status: 'session-unverified', available: false, capabilities: {library: true, playback: false, canSubmitPlayIntent: sample.flag, playIntentTypes: sample.types}};
-    const f = await setup({library: {tracks: [], playlists: []}, selectedSource: 'apple', player: offline, sources: {apple}, settings: defaultSettings}, async channel => channel === 'apple:library' ? {items: [{id: 'known.1', type: sample.type, title: 'Known', playable: sample.playable}]} : null);
-    const button = findClass(f.elements.appleViewContent, 'track-play'); assert.equal(button.disabled, true, JSON.stringify(sample)); button.click(); await flush();
-    assert.equal(f.calls.some(call => call.channel === 'player:play'), false);
-  }
-});
-
 test('renderer factories initialize independently of module declaration order and start once', async () => {
-  for (const moduleOrder of [['backend-setup.js', 'features.js', 'app.js', 'desktop-controls.js', 'dac-authorization.js', 'timeline.js', 'glass.js', 'library-state.js'], ['app.js', 'desktop-controls.js', 'backend-setup.js', 'library-state.js', 'glass.js', 'features.js', 'timeline.js', 'dac-authorization.js'], ['glass.js', 'features.js', 'timeline.js', 'library-state.js', 'app.js', 'backend-setup.js', 'dac-authorization.js', 'desktop-controls.js']]) {
+  const declared = [...fs.readFileSync(path.join(renderer, 'index.html'), 'utf8').matchAll(/<script src="([^"]+)" defer><\/script>/g)].map(match => match[1]).filter(file => file !== 'bootstrap.js');
+  for (const moduleOrder of [declared, [...declared].reverse(), [...declared.slice(1), declared[0]]]) {
     const f = await setup({library: {tracks: [], playlists: []}, player: offline, settings: defaultSettings}, undefined, {moduleOrder});
     assert.equal(f.context.StillApp.state.ready, true); assert.equal(f.context.StillRuntime.app, f.context.StillApp);
     f.context.StillRuntime.start(); await f.context.StillApp.start();
-    assert.deepEqual(f.calls.map(call => call.channel), ['backend:setupStatus', 'app:bootstrap']);
-    assert.equal(f.calls[0].payload, undefined);
+    assert.deepEqual(f.calls.map(call => call.channel), ['desktop:status', 'app:bootstrap']);
+    assert.deepEqual(Object.keys(f.calls[0].payload), []);
     assert.equal(f.calls.filter(call => /^backend:setup(?:Begin|Complete|Cancel)$/.test(call.channel)).length, 0);
     assert.equal(f.calls.filter(call => call.channel === 'app:bootstrap').length, 1);
     assert.equal(f.elements.toggle.listeners.click.length, 1);
   }
-});
-
-test('backend setup polling follows virtual time, skips missed interval ticks and honors clearInterval', async () => {
-  const track = {id: 'a', title: 'A'}, f = await setup({library: {tracks: [track], playlists: []}, player: offline, settings: defaultSettings}, async channel =>
-    channel === 'backend:setupStatus' ? {automatic: true, ready: false, state: 'extracting-core'} : null);
-  const setupReads = () => f.calls.filter(call => call.channel === 'backend:setupStatus').length;
-  assert.equal(setupReads(), 1);
-  f.advance(749); assert.equal(f.runTimers(), 0); await flush(); assert.equal(setupReads(), 1);
-  f.advance(1); assert.equal(f.runTimers(), 1); await flush(); assert.equal(setupReads(), 2);
-
-  let intervalTicks = 0;
-  const interval = f.context.setInterval(() => intervalTicks++, 100);
-  f.advance(450); assert.equal(f.runTimers(), 1); assert.equal(intervalTicks, 1);
-  f.context.clearInterval(interval);
-  f.advance(2000); assert.equal(f.runTimers(), 1); await flush(); assert.equal(setupReads(), 3);
-  assert.equal(f.runTimers(), 0); assert.equal(setupReads(), 3);
-  f.advance(100); assert.equal(f.runTimers(), 0); assert.equal(intervalTicks, 1);
 });
 
 test('public renderer state is deeply read-only without cloning unchanged DTOs', async () => {
@@ -2193,7 +1729,6 @@ for (const kind of ['files', 'folder']) {
     const {elements, events, calls, nav} = f;
     const importButton = kind === 'folder' ? elements.importFolder : elements.importFiles;
     importButton.click();
-    if (kind === 'folder') { elements.sourceApple.click(); await flush(); }
     events.library(delta);
     pending.resolve({...delta, importReport: {indexedCount: 2, backendPrepared: !warnings.length, warnings,
       playlist: {id: playlist.id, name: playlist.name, created: true, trackCount: 2, addedTrackCount: 2}}});
@@ -2201,7 +1736,7 @@ for (const kind of ['files', 'folder']) {
     assert.equal(elements.dialog.open, true);
     assert.ok(findText(elements.dialogBody, `已创建播放列表「${playlist.name}」，共 2 首。`));
     for (const warning of warnings) assert.ok(findText(elements.dialogBody, warning));
-    assert.equal(f.context.StillApp.state.browseSource, kind === 'folder' ? 'apple' : 'local');
+    assert.equal(f.context.StillApp.state.browseSource, 'local');
 
     const openPlaylist = walk(elements.dialogBody).find(item => item.tagName === 'BUTTON' && item.textContent === '打开播放列表');
     assert.ok(openPlaylist);
@@ -2224,19 +1759,19 @@ for (const kind of ['files', 'folder']) {
   });
 }
 
-test('large-library typing is one delayed search, composition waits, and a source switch cancels the old timer', async () => {
+test('large-library typing is one delayed search, composition waits, and only applies the composed query after admission', async () => {
   let reads = 0; const tracks = Array.from({length: 1500}, (_, index) => ({id: 'large-'+index, get title() { reads++; return 'Track '+index; }, album: 'Album '+Math.floor(index / 20), artist: 'Artist'}));
-  const sources = {local: {available: true}, apple: {status: 'unconfigured', capabilities: {library: false, playback: false}}};
-  const f = await setup({library: {tracks, playlists: []}, player: offline, sources, settings: defaultSettings}, async (channel, payload) => channel === 'source:select' ? {selectedSource: payload.source, sources} : null);
+  const sources = {local: {available: true}};
+  const f = await setup({library: {tracks, playlists: []}, player: offline, sources, settings: defaultSettings});
   const original = f.elements.viewContent.children[0]; reads = 0;
   for (const value of ['T', 'Tr', 'Tra', 'Track', 'Track 1499']) { f.elements.search.value = value; f.elements.search.dispatch('input'); }
   assert.equal(reads, 0); assert.equal(f.elements.viewContent.children[0], original);
   f.advance(149); f.runTimers(); await flush(); assert.equal(f.elements.viewContent.children[0], original);
   f.advance(1); f.runTimers(); await flush(); assert.equal(f.elements.itemCount.textContent, '1 首');
   f.elements.search.dispatch('compositionstart'); f.elements.search.value = 'Artist'; f.elements.search.dispatch('input'); f.advance(300); f.runTimers(); assert.equal(f.elements.itemCount.textContent, '1 首');
-  f.elements.search.dispatch('compositionend'); f.elements.sourceApple.click(); await flush();
-  const hiddenRows = f.elements.viewContent.children[0]; f.advance(300); f.runTimers(); await flush(); assert.equal(f.elements.viewContent.children[0], hiddenRows);
-  f.elements.sourceLocal.click(); await flush(); assert.equal(f.elements.itemCount.textContent, '1500 首');
+  f.elements.search.dispatch('compositionend');
+  f.advance(149); f.runTimers(); assert.equal(f.elements.itemCount.textContent, '1 首');
+  f.advance(1); f.runTimers(); await flush(); assert.equal(f.elements.itemCount.textContent, '1500 首');
 });
 
 test('same URL keeps per-position image ownership and only detached decoded images are pooled', async () => {
@@ -2293,11 +1828,10 @@ test('roving keeps only the active row controls tabbable and consumes arrows wit
   repeated[0].focus(); f.elements.viewContent.dispatch('keydown', {target: repeated[0], key: 'ArrowDown'}); assert.equal(f.context.document.activeElement, repeated[1]);
 });
 
-test('settings contact uses only its field and safe exit requires a fresh verified opaque token', async () => {
-  const exits = [], f = await setup({library: {tracks: [], playlists: []}, player: offline, settings: {...defaultSettings, onlineCovers: {musicBrainzContact: ''}}, capabilities: {persistUIState: true}}, async (channel, payload) => {
+test('settings contact writes only its validated field', async () => {
+  const f = await setup({library: {tracks: [], playlists: []}, player: offline, settings: {...defaultSettings, onlineCovers: {musicBrainzContact: ''}}, capabilities: {persistUIState: true}}, async (channel, payload) => {
     if (channel === 'settings:update') return {...defaultSettings, onlineCovers: payload.patch.onlineCovers};
-    if (channel === 'app:safeOwnedExitStatus') return {available: true, refused: false, selectionToken: '77777777-7777-4777-8777-777777777777', target: {pid: 123, startTime: 'known', executable: 'private-app', profilePath: 'private-profile'}};
-    if (channel === 'app:safeOwnedExit') { exits.push(payload); return {exited: true, refused: false}; } return null;
+    return null;
   });
   f.elements.audioButton.click(); await flush();
   assert.equal(f.calls.some(call => call.channel.startsWith('app:safeOwnedExit')), false);
@@ -2305,27 +1839,7 @@ test('settings contact uses only its field and safe exit requires a fresh verifi
   contact.value = 'http://invalid.example/contact'; contact.dispatch('keydown', {key: 'Enter'}); await flush(); assert.equal(f.calls.some(call => call.channel === 'settings:update'), false);
   contact.value = 'https://example.com/contact'; contact.dispatch('keydown', {key: 'Enter'}); await flush();
   const saved = f.calls.find(call => call.channel === 'settings:update'); assert.deepEqual(JSON.parse(JSON.stringify(saved.payload)), {patch: {onlineCovers: {musicBrainzContact: 'https://example.com/contact'}}});
-  const exit = findText(f.elements.dialogBody, '安全退出遗留后台'); assert.equal(exit.disabled, true); findText(f.elements.dialogBody, '检查后台').click(); await flush(); assert.equal(exit.disabled, false);
-  exit.click(); await flush(); assert.deepEqual(JSON.parse(JSON.stringify(exits)), [{selectionToken: '77777777-7777-4777-8777-777777777777'}]); assert.equal(exit.disabled, true);
-});
-
-test('settings rejects malformed confirmations and a late or incomplete safe-exit selection', async () => {
-  const pending = deferred(); let checks = 0;
-  const f = await setup({library: {tracks: [], playlists: []}, player: offline, settings: {...defaultSettings, onlineCovers: {musicBrainzContact: 'saved@example.com'}}, capabilities: {persistUIState: true}}, async channel => {
-    if (channel === 'settings:update') return {onlineCovers: {musicBrainzContact: 'http://invalid.example'}};
-    if (channel === 'app:safeOwnedExitStatus') return ++checks === 1 ? {available: true, refused: false, selectionToken: '77777777-7777-4777-8777-777777777777', target: {}} : pending.promise;
-    return null;
-  });
-  f.elements.audioButton.click(); await flush();
-  const contact = walk(f.elements.dialogBody).find(item => item.attributes['aria-label'] === 'MusicBrainz 联系信息');
-  contact.value = 'https://example.com/contact'; contact.dispatch('keydown', {key: 'Enter'}); await flush();
-  assert.equal(contact.value, 'saved@example.com'); assert.ok(findText(f.elements.dialogBody, '未保存，已保留原设置')); assert.equal(findText(f.elements.dialogBody, '已保存'), undefined);
-  const exit = findText(f.elements.dialogBody, '安全退出遗留后台'), check = findText(f.elements.dialogBody, '检查后台');
-  check.click(); await flush(); assert.equal(exit.disabled, true); exit.click(); assert.equal(f.calls.some(call => call.channel === 'app:safeOwnedExit'), false);
-  check.click(); await flush(); f.elements.dialog.close(); f.elements.audioButton.click(); await flush();
-  const freshExit = findText(f.elements.dialogBody, '安全退出遗留后台');
-  pending.resolve({available: true, refused: false, selectionToken: '77777777-7777-4777-8777-777777777777', target: {pid: 123, startTime: 'known', executable: 'private-app', profilePath: 'private-profile'}}); await flush();
-  assert.equal(freshExit.disabled, true); assert.equal(exit.disabled, true); assert.equal(f.calls.some(call => call.channel === 'app:safeOwnedExit'), false);
+  assert.equal(findText(f.elements.dialogBody, '安全退出遗留后台'), undefined);
 });
 
 test('grid roving follows actual column count, keeps focus through rerender and leaves native activation untouched', async () => {
@@ -2363,38 +1877,22 @@ test('tryInvoke checks structured error codes before message heuristics and dial
   assert.equal(f.calls.length, callCountBefore);
 });
 
-test('Apple library load-more appends incrementally without rebuilding existing rows and keeps page-1 rows clickable', async () => {
-  const apple = {provider: 'officialWeb', available: true, status: 'ready', capabilities: {library: true, playback: true, playableTypes: ['songs']}};
-  const f = await setup({library: {tracks: [], playlists: []}, player: offline, selectedSource: 'apple', sources: {local: {}, apple}, settings: defaultSettings}, async (channel, payload) => {
-    if (channel === 'apple:library') return payload.offset === 0
-      ? {items: [{id: 's.1', type: 'songs', title: 'Page One', artist: 'A', playable: true}], nextOffset: 1, total: 2}
-      : {items: [{id: 's.2', type: 'songs', title: 'Page Two', artist: 'B', playable: true}], nextOffset: null, total: 2};
-    return null;
-  });
-  await flush();
-  const firstRowBefore = walk(f.elements.appleViewContent).find(item => item.classList.contains('track-row'));
-  assert.ok(firstRowBefore);
-  findClass(f.elements.appleViewContent, 'apple-load-more').click(); await flush();
-  const rowsAfter = walk(f.elements.appleViewContent).filter(item => item.classList.contains('track-row'));
-  assert.equal(rowsAfter.length, 2);
-  assert.equal(rowsAfter[0], firstRowBefore);
-  assert.equal(findClass(f.elements.appleViewContent, 'apple-load-more'), undefined);
-  findText(rowsAfter[0], 'Page One').click(); await flush();
-  assert.equal(f.calls.some(call => call.channel === 'player:play' && call.payload.id === 's.1'), true);
-});
-
-test('large local track lists render the initial chunk immediately, finish on animation frames, and cancel stale chunks on switch', async () => {
-  const tracks = Array.from({length: 620}, (_, index) => ({id: `bulk-${index}`, title: `Bulk ${index}`, artist: 'Artist', album: 'Album', duration: 180}));
+test('large local track lists mount a bounded visible window and discard pending scroll work on navigation', async () => {
+  const tracks = Array.from({length: 620}, (_, index) => ({id: 'bulk-' + index, title: 'Bulk ' + index, artist: 'Artist', album: 'Album', duration: 180}));
   const f = await setup({library: {tracks, playlists: []}, player: offline, settings: defaultSettings});
-  f.context.StillApp.setView('library');
-  assert.equal(walk(f.elements.viewContent).filter(item => item.classList.contains('track-row')).length, 250);
+  const visibleRows = () => walk(f.elements.viewContent).filter(item => item.classList.contains('track-row'));
+  assert.equal(visibleRows().length, 18);
+  assert.equal(visibleRows()[0].dataset.trackIndex, '0');
+  f.elements.content.scrollTop = 56 * 200;
+  f.elements.content.dispatch('scroll');
   f.advance(16);
-  assert.equal(walk(f.elements.viewContent).filter(item => item.classList.contains('track-row')).length, 550);
-  f.advance(16);
-  assert.equal(walk(f.elements.viewContent).filter(item => item.classList.contains('track-row')).length, 620);
-  f.context.StillApp.setView('library');
-  assert.equal(walk(f.elements.viewContent).filter(item => item.classList.contains('track-row')).length, 250);
+  const scrolled = visibleRows().map(row => Number(row.dataset.trackIndex));
+  assert.ok(scrolled.includes(200));
+  assert.ok(scrolled.length < 40);
+  assert.ok(!scrolled.includes(0));
+  f.elements.content.scrollTop = 56 * 300;
+  f.elements.content.dispatch('scroll');
   f.context.StillApp.setView('albums');
   f.advance(16);
-  assert.equal(walk(f.elements.viewContent).filter(item => item.classList.contains('track-row')).length, 0);
+  assert.equal(visibleRows().length, 0);
 });

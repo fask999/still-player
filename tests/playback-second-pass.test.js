@@ -5,14 +5,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const {createFoobarService} = require('../src/main/foobar');
-const {createHandlers, createAppleAdapter, invokeSafely} = require('../src/main/ipc-handlers');
+const {createHandlers, invokeSafely} = require('../src/main/ipc-handlers');
 const {createPlaybackCoordinator} = require('../src/main/playback-coordinator');
 const {createDesktopIntegration} = require('../src/main/desktop-integration');
 const {createDesktopPlaybackCallbacks} = require('../src/main/main');
 const {DEFAULTS} = require('../src/main/settings');
 const {createCanonicalTemp} = require('./helpers/canonical-temp.cjs');
 const {createFakeBeefwebHttp} = require('./helpers/fake-beefweb-http');
-const {syntheticOfficialAppleHost} = require('./helpers/synthetic-official-apple-host');
 
 const files = ['repeat.flac', 'other.flac', 'repeat.flac', 'last.flac'];
 const location = name => ({path: `C:\\Music\\${name}`, subsong: 0});
@@ -297,25 +296,4 @@ test('Windows media seek retains the displayed local occurrence through the fina
   media.send('seek', {position: 19});
   await waitUntil(() => seeks.length);
   assert.deepEqual(seeks, [{index: 2, position: 19}]);
-});
-
-test('verified Apple playback exposes Windows media Stop and verifies one native stop', async t => {
-  const {service: apple, wire} = syntheticOfficialAppleHost(t);
-  await apple.initialize(); await apple.authorize();
-  const local = {getState: () => ({available: true, state: 'stopped'})};
-  const coordinator = createPlaybackCoordinator({engines: {local, apple: createAppleAdapter(apple)}, defaultSource: 'apple'});
-  const handlers = createHandlers({foobar: local, apple, coordinator, library: {list: () => ({tracks: []})}});
-  t.after(async () => {handlers.closePlaybackContext(); await coordinator.close();});
-  const media = desktopFixture(t, {handlers, coordinator});
-  const played = await handlers['player:play']({source: 'apple', id: 'fixture-apple'});
-  assert.equal(played.state, 'playing');
-  media.desktop.observePlayer(played);
-  media.desktop.observeSources(await handlers['source:status']({}));
-  await waitUntil(() => media.snapshots.at(-1)?.capabilities.pause);
-  assert.equal(media.snapshots.at(-1).capabilities.stop, true);
-  media.send('stop');
-  await waitUntil(() => media.snapshots.at(-1)?.state === 'stopped');
-  assert.deepEqual(media.errors, []);
-  assert.equal(wire.filter(method => method === 'stop').length, 1);
-  assert.equal((await handlers['player:state']({})).state, 'stopped');
 });

@@ -5,11 +5,18 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const {closest, query} = require('./helpers/renderer-selectors.cjs');
 const renderer = path.join(__dirname, '../src/renderer');
 
 class Element {
+  #parentElement;
+  #ownerDocument;
+  get parentElement() { return this.#parentElement; }
+  set parentElement(value) { this.#parentElement = value; }
+  get ownerDocument() { return this.#ownerDocument; }
+  set ownerDocument(value) { this.#ownerDocument = value; }
   constructor(tag = 'div') {
-    this.tagName = tag.toUpperCase(); this.children = []; this.listeners = {}; this.dataset = {}; this.attributes = {};
+    this.nodeType = 1; this.tagName = tag.toUpperCase(); this.children = []; this.listeners = {}; this.dataset = {}; this.attributes = {};
     this._text = ''; this.value = ''; this.disabled = false; this.hidden = false; this.className = ''; this.open = false;
     this.scrollTop = 0; this.clientHeight = 300; this.scrollCalls = [];
     this.style = {values: {}, setProperty: (key, value) => { this.style.values[key] = value; }};
@@ -21,6 +28,8 @@ class Element {
       contains: name => tokens().has(name)
     };
   }
+  get isConnected() { return this === this.ownerDocument?.root || this.parentElement?.isConnected === true; }
+  get options() { return this.children.filter(child => child.tagName === 'OPTION'); }
   get parentNode() { return this.parentElement || null; }
   get nextSibling() { if (!this.parentElement) return null; const index = this.parentElement.children.indexOf(this); return this.parentElement.children[index + 1] || null; }
   get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
@@ -39,16 +48,34 @@ class Element {
   contains(node) { return this === node || this.children.some(child => child.contains(node)); }
   addEventListener(name, fn) { (this.listeners[name] ||= []).push(fn); }
   setAttribute(name, value) { this.attributes[name] = String(value); if (name === 'class') this.className = String(value); }
+  getAttribute(name) { return this.attributes[name] ?? null; }
+  hasAttribute(name) { return Object.hasOwn(this.attributes, name); }
   removeAttribute(name) { delete this.attributes[name]; }
-  closest(selector = '') { const selectors = selector.split(',').map(value => value.trim()); for (let node = this; node; node = node.parentElement) if (selectors.some(value => value === node.tagName.toLowerCase() || value === '[contenteditable="true"]' && node.attributes.contenteditable === 'true')) return node; return null; }
+  dispatchEvent(event) { return !this.dispatch(event.type, {bubbles: event.bubbles}).defaultPrevented; }
+  querySelectorAll(selector) { return query(this, selector); }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  closest(selector) { return closest(this, selector); }
   focus() { this.focused = true; if (this.ownerDocument) this.ownerDocument.activeElement = this; for (let node = this; node; node = node.parentElement) for (const listener of node.listeners.focusin || []) listener({target: this}); }
   showModal() { this.open = true; }
   close() { this.open = false; this.dispatch('close'); }
-  getBoundingClientRect() { return {top: 0}; }
+  getBoundingClientRect() { return {left: 0, top: 0, right: 100, bottom: 30, width: 100, height: 30}; }
   scrollTo(value) { this.scrollCalls.push(value); this.scrollTop = value.top; }
   dispatch(name, extra = {}) {
-    const event = {target: this, preventDefault() { this.defaultPrevented = true; }, stopImmediatePropagation() { this.stopped = true; }, ...extra};
-    for (const fn of this.listeners[name] || []) { fn(event); if (event.stopped) break; } return event;
+    const event = {type: name, target: this, bubbles: !['blur', 'focus', 'load', 'error', 'close', 'scroll'].includes(name),
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this.propagationStopped = true; },
+      stopImmediatePropagation() { this.stopped = this.propagationStopped = true; }, ...extra};
+    const ancestors = [this];
+    for (let parent = this.parentElement; event.bubbles && parent; parent = parent.parentElement) ancestors.push(parent);
+    for (const node of ancestors) {
+      event.currentTarget = node;
+      for (const listener of [...(node.listeners[name] || [])]) {
+        listener(event);
+        if (event.stopped) break;
+      }
+      if (event.propagationStopped) break;
+    }
+    return event;
   }
   click() { if (!this.disabled) this.dispatch('click'); }
 }
@@ -56,7 +83,7 @@ const defaultSettings = {lyrics: {fontSize: 30, lineHeight: 1.75, translationSiz
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => { let resolve, reject; const promise = new Promise((done, fail) => { resolve = done; reject = fail; }); return {promise, resolve, reject}; };
 function walk(element) { return [element, ...element.children.flatMap(walk)]; }
-function findText(element, value) { return walk(element).find(item => item.textContent === value); }
+function findText(element, value) { return walk(element).find(item => item.textContent === value && item.children.every(child => child.textContent !== value)); }
 function findClass(element, name) { return walk(element).find(item => item.classList.contains(name)); }
 function parseShell(html) {
   const root = new Element('document'), stack = [root], elements = {};
@@ -85,18 +112,24 @@ async function setup(data, handler = async () => null, options = {}) {
   const appleNav = ['library', 'albums', 'artists', 'playlists'].map(view => walk(documentRoot).find(el => el.dataset.appleView === view));
   const documentListeners = {}, windowListeners = {}, calls = [], events = {}, images = [];
   const document = {
+    root: documentRoot,
     body: walk(documentRoot).find(element => element.tagName === 'BODY'),
     documentElement: walk(documentRoot).find(element => element.tagName === 'HTML'),
     getElementById: id => walk(documentRoot).find(element => element.id === id) || null,
-    createElement: tag => { const element = new Element(tag); element.ownerDocument = document; if (tag === 'img') images.push(element); return element; },
+    createElement: tag => { const element = new Element(tag); element.ownerDocument = document; if (tag === 'img') {
+      element.complete = options.deferCovers !== true;
+      element.naturalWidth = element.naturalHeight = element.complete ? 32 : 0;
+      images.push(element);
+    } return element; },
     createElementNS: (_ns, tag) => { const element = new Element(tag); element.ownerDocument = document; return element; },
-    querySelectorAll: selector => selector === '.nav-item[data-view]' ? nav : selector === '.nav-item[data-apple-view]' ? appleNav : selector === '[data-cover-failed]' ? walk(documentRoot).filter(element => element.dataset.coverFailed) : [],
+    querySelectorAll: selector => documentRoot.querySelectorAll(selector),
+    querySelector: selector => documentRoot.querySelector(selector),
     addEventListener(name, fn) { (documentListeners[name] ||= []).push(fn); }
   };
   for (const element of walk(documentRoot)) element.ownerDocument = document;
   let clock = 0, animationSequence = 0, timerSequence = 0; const animations = new Map(), timers = new Map(), intervals = new Map();
   const context = {
-    document, console, Map, Set, Number, String, Math, Date, URL,
+    document, console, Map, Set, Number, String, Math, Date, URL, Event, AbortController,
     innerWidth: options.width || 1280, innerHeight: options.height || 720,
     devicePixelRatio: options.devicePixelRatio || 1,
     addEventListener(name, fn) { (windowListeners[name] ||= []).push(fn); },
@@ -147,9 +180,19 @@ function player(track, overrides = {}) {
   return {available: true, state: 'playing', position: 1.2, duration: 20, volume: 0.5, currentTrackId: track.id, currentTrack: track, ...overrides};
 }
 
-const sampleTrack = {id: 'a', title: 'A', artist: 'Artist', coverUrl: 'still-cover://art/original', coverThumbnailUrl: 'still-cover://art/thumb', coverLargeUrl: 'still-cover://art/large'};
+const sampleTrack = {id: 'a', title: 'A', artist: 'Artist', coverUrl: 'still-cover://art/0682c5f2076f099c34cfdd15a9e063849ed437a49677e6fcc5b4198c76575be5.png', coverThumbnailUrl: 'still-cover://art/05eeec2d70845694d3ba89ad9e1c34b6b4d806275c3c63b84241a40ae4591ca4.png', coverLargeUrl: 'still-cover://art/d35c416a85b807e9b5384915d6ebb4a9f7352713efd89857b45a242f473728a9.png'};
 const doc = (id, offsetMs = 0) => ({trackId: id, status: 'ready', kind: 'line', source: 'LRCLIB', offsetMs, lines: [{startMs: 1000, text: 'first'}, {startMs: 1200, text: 'second'}]});
 const dataFor = track => ({library: {tracks: [track], playlists: []}, player: player(track, {source: 'local', state: 'paused', position: 1.15}), settings: defaultSettings});
+
+async function showTiming(ui) {
+  ui.elements.lyricsTools.click();
+  await flush(); await flush();
+  const body = ui.elements.dialogBody;
+  const value = walk(body).find(element => element.id === 'lyricOffset');
+  const minus = findText(body, '-100 ms'), plus = findText(body, '+100 ms'), reset = findText(body, '重置');
+  assert.ok(value && minus && plus && reset);
+  return {value, minus, plus, reset};
+}
 
 test('offset controls immediately repaint, serialize rapid edits and recover a failed save', async () => {
   const saves = [], first = deferred(), second = deferred();
@@ -159,17 +202,16 @@ test('offset controls immediately repaint, serialize rapid edits and recover a f
     return null;
   });
   ui.elements.nowTitle.click(); await flush(); await flush();
-  const control = findClass(ui.elements.lyricsColumn, 'lyric-timing-controls');
-  const [minus, value, plus, reset] = control.children;
-  assert.equal(value.textContent, '偏移 0 ms');
+  const {minus, value, plus, reset} = await showTiming(ui);
+  assert.equal(value.value, '0');
   assert.ok(findClass(ui.elements.lyricsBody, 'active'));
-  plus.click(); assert.equal(value.textContent, '偏移 +100 ms');
-  plus.click(); assert.equal(value.textContent, '偏移 +200 ms');
+  plus.click(); assert.equal(value.value, '100'); await flush();
+  plus.click(); assert.equal(value.value, '200');
   assert.equal(findClass(ui.elements.lyricsBody, 'active'), undefined, 'the new offset immediately changes the active lyric');
   assert.deepEqual(saves.map(item => item.offsetMs), [100]);
   first.resolve(doc('a', 100)); await flush(); assert.deepEqual(saves.map(item => item.offsetMs), [100, 200]);
   second.reject(new Error('disk failure')); await flush();
-  assert.equal(value.textContent, '偏移 +100 ms'); assert.match(ui.elements.toast.textContent, /保存失败/);
+  assert.equal(value.value, '100'); assert.match(ui.elements.dialogAlert.textContent, /保存失败/);
   assert.equal(reset.disabled, false); assert.equal(minus.disabled, false);
 });
 
@@ -183,13 +225,15 @@ test('switching tracks isolates pending saves and preserves pending intent acros
     return null;
   });
   ui.elements.nowTitle.click(); await flush(); await flush();
-  const control = findClass(ui.elements.lyricsColumn, 'lyric-timing-controls'), value = control.children[1];
-  control.children[2].click();
+  const initial = await showTiming(ui);
+  initial.plus.click();
   ui.events.player(player(b, {source: 'local', state: 'paused', position: 1.15})); await flush();
-  assert.equal(value.textContent, '偏移 0 ms');
+  assert.equal(ui.elements.dialog.open, false);
+  const other = await showTiming(ui);
+  assert.equal(other.value.value, '0');
   ui.events.player(player(a, {source: 'local', state: 'paused', position: 1.15})); await flush();
   first.resolve(doc('a', 100)); await flush(); reload.resolve(doc('a', 0)); await flush();
-  assert.equal(value.textContent, '偏移 +100 ms');
+  assert.equal((await showTiming(ui)).value.value, '100');
 });
 
 test('search source carries provider identity through preview and binding and reports unavailable sources', async () => {
@@ -226,7 +270,7 @@ test('thumbnail and large cover tiers update independently through library delta
   assert.equal(findClass(ui.elements.viewContent, 'tile-cover').dataset.coverUrl, sampleTrack.coverLargeUrl);
   ui.elements.nowTitle.click(); await flush();
   assert.equal(ui.elements.largeCover.dataset.coverUrl, sampleTrack.coverLargeUrl);
-  const changed = {...sampleTrack, coverThumbnailUrl: 'still-cover://art/thumb2', coverLargeUrl: 'still-cover://art/large2'};
+  const changed = {...sampleTrack, coverThumbnailUrl: 'still-cover://art/6bff5ed15db220c7728a1f1e9cbe58bd232f4e7e1aea510c93bdd54523ce74ee.png', coverLargeUrl: 'still-cover://art/91fe7b9977c5e634bd29209092890f75f19116a0f2d156c503784fc010442331.png'};
   ui.events.library({kind: 'library-delta', eventId: 'metadata:metadata:1', baseRevision: 0, revision: 0, tracks: [changed], removedTrackIds: []}); await flush();
   assert.equal(ui.elements.miniCover.dataset.coverUrl, changed.coverThumbnailUrl);
   assert.equal(ui.elements.largeCover.dataset.coverUrl, changed.coverLargeUrl);
@@ -257,11 +301,13 @@ for (const operation of ['bind', 'import', 'unbind']) {
     if (operation === 'import') ui.elements.importLyrics.click();
     if (operation === 'unbind') { ui.elements.lyricsTools.click(); await flush(); findText(ui.elements.dialogBody, '解除此曲目绑定').click(); }
     await flush();
-    const controls = findClass(ui.elements.lyricsColumn, 'lyric-timing-controls');
-    controls.children[2].click(); await flush();
-    assert.equal(controls.children[1].textContent, '偏移 +100 ms');
+    const {value, plus} = operation === 'unbind'
+      ? {value: walk(ui.elements.dialogBody).find(element => element.id === 'lyricOffset'), plus: findText(ui.elements.dialogBody, '+100 ms')}
+      : await showTiming(ui);
+    plus.click(); await flush();
+    assert.equal(value.value, '100');
     command.resolve(doc('a', 0)); await flush();
-    assert.equal(controls.children[1].textContent, '偏移 +100 ms');
+    assert.equal((await showTiming(ui)).value.value, '100');
   });
 }
 test('numeric settings outside listening view rolls back on failed persistence', async () => {
@@ -285,9 +331,9 @@ test('reset saves zero and immediately restores the original highlighting', asyn
   });
   ui.elements.nowTitle.click(); await flush();
   assert.equal(findClass(ui.elements.lyricsBody, 'active'), undefined);
-  const controls = findClass(ui.elements.lyricsColumn, 'lyric-timing-controls');
-  controls.children[3].click();
-  assert.equal(controls.children[1].textContent, '偏移 0 ms');
+  const {value, reset} = await showTiming(ui);
+  reset.click();
+  assert.equal(value.value, '0');
   assert.ok(findClass(ui.elements.lyricsBody, 'active')); await flush();
   assert.equal(ui.calls.filter(call => call.channel === 'lyrics:offset').at(-1).payload.offsetMs, 0);
 });
@@ -311,9 +357,10 @@ test('superseded document after a successful offset commit retains the confirmed
     return null;
   });
   ui.elements.nowTitle.click(); await flush();
-  const controls = findClass(ui.elements.lyricsColumn, 'lyric-timing-controls'); controls.children[2].click(); await flush();
-  assert.equal(controls.children[1].textContent, '偏移 +100 ms');
-  assert.doesNotMatch(ui.elements.toast.textContent, /保存失败/);
+  const {value, plus} = await showTiming(ui);
+  plus.click(); await flush();
+  assert.equal(value.value, '100');
+  assert.doesNotMatch(ui.elements.dialogAlert.textContent, /保存失败/);
 });
 test('a committed offset with a postcommit read warning keeps existing lyric content', async () => {
   const ui = await setup(dataFor(sampleTrack), async (channel, payload) => {
@@ -322,8 +369,9 @@ test('a committed offset with a postcommit read warning keeps existing lyric con
     return null;
   });
   ui.elements.nowTitle.click(); await flush();
-  const controls = findClass(ui.elements.lyricsColumn, 'lyric-timing-controls'); controls.children[2].click(); await flush();
-  assert.equal(controls.children[1].textContent, '偏移 +100 ms');
+  const {value, plus} = await showTiming(ui);
+  plus.click(); await flush();
+  assert.equal(value.value, '100');
   assert.match(ui.elements.lyricsBody.textContent, /first/);
-  assert.match(ui.elements.toast.textContent, /已保存.*暂未刷新/);
+  assert.match(ui.elements.dialogAlert.textContent, /已保存.*暂未刷新/);
 });

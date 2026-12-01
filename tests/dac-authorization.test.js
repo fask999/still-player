@@ -10,7 +10,6 @@ const {createCanonicalTemp} = require('./helpers/canonical-temp.cjs');
 const {createDacAuthorizationService} = require('../src/main/dac-authorization');
 const {createDacAuthorizationStore} = require('../src/main/dac-authorization-store');
 const {createDacIdentityReader, parseDacIdentityReport, isVerifiedDacIdentity, stockDacOutput, DAC_IDENTITY_PROBE_SHA256} = require('../src/main/dac-identity');
-const renderer = require('../src/renderer/dac-authorization');
 
 const guid = 'AAAABBBB-1111-2222-3333-444455556666';
 const endpoint = `{0.0.0.00000000}.{${guid}}`;
@@ -352,34 +351,4 @@ test('identity helper path reads only metadata and emits no raw device identity 
   assert.match(block, /Arrival\(endpointNode\), Arrival\(functionNode\), Arrival\(physicalNode\)/);
   assert.match(block, /observation\.Digest == second\.Digest/);
   assert.match(block, /DriverVersion = new PropertyKey\("A8B865DD-2E3D-4094-AD97-E593A70C75D6", 3\)/);
-});
-
-class FakeNode {
-  constructor(tag) {this.tag = tag; this.children = []; this.events = new Map(); this.attributes = new Map(); this.value = '';}
-  append(...nodes) {this.children.push(...nodes);}
-  replaceChildren(...nodes) {this.children = nodes;}
-  setAttribute(name, value) {this.attributes.set(name, value);}
-  addEventListener(name, listener) {this.events.set(name, listener);}
-  fire(name) {return this.events.get(name)?.();}
-  all() {return [this, ...this.children.flatMap(child => child.all())];}
-}
-
-test('renderer requests only chosen scope and format, and closes stale challenges before confirmation', async () => {
-  const calls = []; let current = true, finish;
-  const document = {createElement: tag => new FakeNode(tag)};
-  const panel = renderer.createModule({document, app: {async invoke(route, value) {
-    calls.push({route, value});
-    if (route === 'dac:list') return [];
-    if (route === 'dac:prepare') return new Promise(resolve => {finish = resolve;});
-    assert.fail('stale UI must not confirm');
-  }}}).render({current: () => current});
-  const all = panel.all(), review = all.find(node => node.tag === 'button');
-  assert.equal(review.disabled, true);
-  all.find(node => node.tag === 'input').checked = true;
-  all.find(node => node.tag === 'select' && !node.attributes.has('data-dac-scope')).value = '24';
-  all.find(node => node.tag === 'fieldset').fire('change'); assert.equal(review.disabled, true);
-  all.find(node => node.attributes.has('data-dac-scope')).value = windowsScope;
-  all.find(node => node.tag === 'fieldset').fire('change'); assert.equal(review.disabled, false);
-  const action = review.fire('click'); current = false; finish({token: 'a'.repeat(43)}); await action;
-  assert.deepEqual(calls, [{route: 'dac:list', value: {}}, {route: 'dac:prepare', value: {scope: windowsScope, capabilities: ['exclusive-check'], validationFormat}}]);
 });

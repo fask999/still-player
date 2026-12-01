@@ -1,5 +1,10 @@
 # STILL · 静室
 
+> **STILL 1.1.3（Windows x64）** 使用随包的 GStreamer 播放本地音乐。安装和升级见 [1.1.3 发布说明](https://github.com/fask999/still-player/releases/tag/v1.1.3)，播放和音频功能见 [GStreamer 指南](docs/gstreamer-playback.md)。
+> 历史 DX5 II 实机记录覆盖 WASAPI Event／Push 双向各 20/20，以及 DSF／DFF 的 Event DoP 驱动提交和释放。DX5 II 缺少匹配的原生 ASIO 驱动。DAC 锁态、USB 电气和模拟回采没有测量。
+> 1.1.3 候选的验证范围是软件回归与发行闭包。正式发布以同一提交的官方 Setup 完成离线安装、正常入口播放和换曲、歌词偏移读回及卸载回滚为前提。此候选未重测 DX5 II 的物理链路。
+> 下文是 1.1.2 及更早公开版的 foobar2000／Apple Music 说明。
+
 STILL 是一款独立的 Windows 桌面音乐播放器。把自己的音乐收进安静的唱片库，在歌词与封面之间聆听；也可以通过 Apple Music 官方网页会话浏览和播放订阅内容。STILL 并非 foobar2000 官方产品，也未获得其作者背书。
 
 ![STILL 本地唱片库界面](docs/images/library.png)

@@ -14,10 +14,6 @@ const HANDOFF_CODES = new Set(['STILL_HANDOFF_BUSY', 'STILL_HANDOFF_DRAIN_UNVERI
   'STILL_HANDOFF_SESSION_UNVERIFIED', 'STILL_HANDOFF_OUTPUT_SCOPE_UNVERIFIED', 'STILL_HANDOFF_QUIET_RESTART_UNVERIFIED', 'STILL_HANDOFF_NOT_STOPPED', 'STILL_HANDOFF_EXIT_UNVERIFIED',
   'STILL_HANDOFF_RESTORE_REQUIRED', 'STILL_HANDOFF_RESTORE_CONFLICT', 'STILL_HANDOFF_RESTORE_UNVERIFIED',
   'STILL_OUTPUT_RELEASE_UNVERIFIED', 'STILL_OUTPUT_RELEASE_BUSY', 'STILL_OUTPUT_RELEASE_UNKNOWN', 'STILL_CANCELLED']);
-const HANDOFF_PHASES = new Set(['snapshot', 'shared-probe', 'released', 'probe-failed', 'owned-exit', 'standby', 'blocked', 'restored']);
-const PROBE_STAGES = new Set(['CreateDeviceEnumerator', 'GetDevice', 'GetId', 'GetState', 'Activate', 'CastAudioClient', 'GetMixFormat', 'ReadMixFormat', 'Initialize', 'Complete']);
-const PROBE_HRESULT_SOURCES = new Set(['native-return', 'managed-exception', 'not-called', 'legacy-native-return-inferred']);
-const PROBE_RESOURCES = new Set(['MixFormat', 'AudioClient', 'Device', 'Enumerator']);
 const SAFE_CODES = new Set([
   ...HANDOFF_CODES,
   'STILL_CANCELLED', 'STILL_BACKEND_EXITED', 'STILL_HTTP_TIMEOUT', 'STILL_TRANSPORT_UNCERTAIN',
@@ -27,14 +23,7 @@ const SAFE_CODES = new Set([
   'STILL_BACKEND_IDENTITY_MISMATCH', 'STILL_BACKEND_INVALID_RESPONSE', 'STILL_BACKEND_ACCESS_DENIED',
   'STILL_BACKEND_REDIRECT_REJECTED', 'STILL_HTTP_READ_FAILED', 'STILL_HTTP_READ_TIMEOUT',
   'STILL_OUTPUT_UNKNOWN', 'STILL_OUTPUT_CHANGED', 'STILL_OUTPUT_DISCONNECTED', 'STILL_BACKEND_COMPONENT_INSTALL_INCOMPLETE',
-  'official-host-missing', 'webview2-runtime-missing', 'session-closed', 'needs-auth', 'needs-user-interaction',
-  'official-player-not-ready', 'official-origin-required', 'official-operation-failed', 'official-api-unavailable',
-  'official-invalid-response', 'official-control-unavailable', 'official-queue-unavailable', 'unsupported-item',
-  'official-track-unconfirmed', 'official-stop-unconfirmed', 'official-audio-cleanup-unverified',
-  'host-timeout', 'host-exited', 'host-busy', 'host-initialization-failed', 'official-navigation-failed',
-  'official-bridge-unavailable', 'official-process-failed', 'invalid-input', 'invalid-item', 'closed',
-  'protected-playback-unverified', 'subscription-full-song-unverified', 'owned-browser-exit-unverified',
-  'playback-control-maintenance', 'cancelled', 'unsupported-method'
+  'cancelled', 'unsupported-method'
 ]);
 const STATES = new Set(['playing', 'paused', 'stopped', 'muted', 'loading', 'unknown', 'unavailable']);
 const STATUSES = new Set(['ready', 'offline', 'degraded', 'standby', 'unavailable', 'unknown', 'checking', 'starting', 'restarting', 'closed', 'failed',
@@ -42,19 +31,7 @@ const STATUSES = new Set(['ready', 'offline', 'degraded', 'standby', 'unavailabl
   'connected', 'disconnected', 'device-disconnected', 'device-unknown', 'device-reconnected', 'output-changed', 'control-unconfirmed']);
 const TYPES = new Set(['songs', 'albums', 'artists', 'playlists', 'library-songs', 'library-albums', 'library-artists', 'library-playlists']);
 const KINDS = new Set(['search', 'songs', 'albums', 'artists', 'playlists', 'album-songs', 'playlist-songs', 'artist-albums']);
-const SOURCES = new Set(['local', 'apple']);
-const APPLE_OPERATION_METHODS = new Set(['play', 'resume', 'library', 'search', 'pause', 'stop', 'seek', 'volume', 'order', 'next', 'previous']);
-const APPLE_OPERATION_STAGES = new Set(['authorization-check', 'dispatch', 'readback', 'complete', 'failed']);
-const APPLE_ERROR_ORIGINS = new Set(['node-startup-timeout', 'node-page-not-ready', 'native-ready-guard', 'native-origin-guard', 'native-sdk-ready-timeout', 'bridge-instance']);
-const APPLE_AUTOPLAY_DECISIONS = new Set(['not-seen', 'awaiting-request', 'revoked', 'allow-pending', 'allow-session', 'deny-kind', 'deny-core',
-  'deny-origin', 'deny-navigation', 'deny-revoked', 'deny-nonce', 'deny-expired', 'temporary-policy-unavailable', 'handler-unavailable']);
-const APPLE_OPERATION_CODES = new Set([
-  'STILL_CANCELLED', 'official-host-missing', 'webview2-runtime-missing', 'session-closed', 'needs-auth', 'needs-user-interaction',
-  'official-player-not-ready', 'official-origin-required', 'official-operation-failed', 'official-api-unavailable',
-  'official-invalid-response', 'official-control-unavailable', 'official-queue-unavailable', 'unsupported-item',
-  'official-track-unconfirmed', 'official-stop-unconfirmed', 'official-audio-cleanup-unverified', 'host-timeout', 'host-exited', 'host-busy',
-  'host-initialization-failed', 'official-navigation-failed', 'official-bridge-unavailable', 'official-process-failed', 'invalid-input', 'invalid-item', 'closed'
-]);
+const SOURCES = new Set(['local']);
 
 // Read only own data properties: never invoke a getter or toJSON on supplied data.
 function own(value, key) {
@@ -159,44 +136,10 @@ function capabilities(raw) {
   result.queueActions = safeArray(own(raw, 'queueActions'), 3, v => enumValue(v, new Set(['add', 'remove', 'clear'])));
   return compact(result);
 }
-function methodSupport(raw) {
-  if (!raw || typeof raw !== 'object') return undefined;
-  const result = {};
-  for (const key of ['play', 'pause', 'stop', 'next', 'previous', 'seek', 'setQueue', 'apiMusic', 'queue', 'volume', 'albumPlayback', 'order']) {
-    const value = own(raw, key); if (typeof value === 'boolean') result[key] = value;
-  }
-  return result;
-}
-function lastOperation(raw) {
-  if (raw === null) return null;
-  const method = enumValue(own(raw, 'method'), APPLE_OPERATION_METHODS), stage = enumValue(own(raw, 'stage'), APPLE_OPERATION_STAGES);
-  if (!method || !stage) return undefined;
-  const inputCode = own(raw, 'code'), code = inputCode === null ? null : enumValue(inputCode, APPLE_OPERATION_CODES);
-  if (code === undefined) return undefined;
-  const kind = enumValue(own(raw, 'kind'), new Set(['songs', 'library-songs'])), itemId = id(own(raw, 'id'));
-  return compact({method, stage, code, ...(method === 'play' && kind && itemId ? {kind, id: itemId} : {}),
-    failedFromStage: enumValue(own(raw, 'failedFromStage'), APPLE_OPERATION_STAGES), origin: enumValue(own(raw, 'origin'), APPLE_ERROR_ORIGINS)});
-}
-function operationHistory(raw) {
-  const length = Array.isArray(raw) ? integer(own(raw, 'length'), 1000000) : undefined;
-  if (length === undefined) return undefined;
-  const result = [];
-  for (let index = Math.max(0, length - 16); index < length; index++) {
-    const row = own(raw, String(index)), operation = lastOperation(row), operationId = integer(own(row, 'operationId')), generation = integer(own(row, 'generation'));
-    if (operation && operationId !== undefined && generation !== undefined) result.push({...operation, operationId, generation});
-  }
-  return result;
-}
-function autoplayPolicy(raw) {
-  if (!raw || typeof raw !== 'object') return undefined;
-  const configured = own(raw, 'configured'), seen = own(raw, 'seen');
-  return compact({configured: typeof configured === 'boolean' ? configured : undefined,
-    seen: typeof seen === 'boolean' ? seen : undefined, decision: enumValue(own(raw, 'decision'), APPLE_AUTOPLAY_DECISIONS)});
-}
 function source(raw, sourceId) {
   if (!raw || typeof raw !== 'object') return undefined;
   const runtime = own(raw, 'runtime');
-  return compact({id: sourceId, provider: enumValue(own(raw, 'provider'), new Set(['officialWeb', 'foobar2000'])),
+  return compact({id: sourceId, provider: enumValue(own(raw, 'provider'), new Set(['foobar2000'])),
     status: enumValue(own(raw, 'status'), STATUSES), available: bool(own(raw, 'available')), connected: bool(own(raw, 'connected')), configured: bool(own(raw, 'configured')),
     controlled: bool(own(raw, 'controlled')), audioReleaseUnverified: bool(own(raw, 'audioReleaseUnverified')),
     pending: bool(own(raw, 'pending')), controlsReady: bool(own(raw, 'controlsReady')),
@@ -204,29 +147,13 @@ function source(raw, sourceId) {
     backendReachable: bool(own(raw, 'backendReachable')), controlUncertain: bool(own(raw, 'controlUncertain')), ...readHealth(raw),
     reasonCodes: safeArray(own(raw, 'reasonCodes'), 8, v => enumValue(v, SAFE_CODES)), capabilities: capabilities(own(raw, 'capabilities')),
     outputConnection: connection(own(raw, 'outputConnection')), verification: verification(own(raw, 'verification')),
-    ...(sourceId === 'apple' ? {audioOutput: appleAudioOutput(own(raw, 'audioOutput'))} : {}),
-    ...(sourceId === 'apple' ? {methodSupport: methodSupport(own(raw, 'methodSupport')), lastOperation: lastOperation(own(raw, 'lastOperation')),
-      operationHistory: operationHistory(own(raw, 'operationHistory')), autoplayPolicy: autoplayPolicy(own(raw, 'autoplayPolicy'))} : {}),
     errorCode: errorCode(raw), runtime: runtime && compact({available: bool(own(runtime, 'available')), version: version(own(runtime, 'version')),
       hostBuilt: bool(own(runtime, 'hostBuilt')), sessionOpen: bool(own(runtime, 'sessionOpen'))})});
-}
-function appleAudioOutput(raw) {
-  if (!raw || typeof raw !== 'object') return undefined;
-  return compact({path: enumValue(own(raw, 'path'), new Set(['webview2-system'])),
-    mode: enumValue(own(raw, 'mode'), new Set(['shared'])), exclusiveSupported: bool(own(raw, 'exclusiveSupported')),
-    bitPerfectVerified: bool(own(raw, 'bitPerfectVerified')),
-    reasonCode: enumValue(own(raw, 'reasonCode'), new Set(['official-web-no-pcm-output']))});
 }
 function sources(raw) {
   if (!raw || typeof raw !== 'object') return undefined;
   const collection = own(raw, 'sources') || raw;
-  return compact({selectedSource: enumValue(own(raw, 'selectedSource'), SOURCES), sources: compact({local: source(own(collection, 'local'), 'local'), apple: source(own(collection, 'apple'), 'apple')})});
-}
-function queue(raw) {
-  if (!raw || typeof raw !== 'object') return undefined;
-  return compact({items: safeArray(own(raw, 'items'), 5, value => metadata(value)), offset: integer(own(raw, 'offset'), 1000000),
-    limit: integer(own(raw, 'limit'), 1000000), total: integer(own(raw, 'total'), 1000000), position: integer(own(raw, 'position'), 1000000),
-    hasMore: bool(own(raw, 'hasMore')), errorCode: errorCode(raw)});
+  return compact({selectedSource: enumValue(own(raw, 'selectedSource'), SOURCES), sources: compact({local: source(own(collection, 'local'), 'local')})});
 }
 function backend(raw) {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -270,60 +197,14 @@ function build(raw) {
     electronVersion: version(own(raw, 'electronVersion')), platform: enumValue(own(raw, 'platform'), new Set(['win32'])),
     arch: enumValue(own(raw, 'arch'), new Set(['x64', 'arm64'])), builtAt: date(own(raw, 'builtAt')), buildId: hash(own(raw, 'buildId')) || uuid(own(raw, 'buildId')),
     sourceFrozenSnapshot: hash(own(raw, 'sourceFrozenSnapshot')), manifestSha256: hash(own(raw, 'manifestSha256')),
-    stillExecutableSha256: hash(own(raw, 'stillExecutableSha256')), nativeAppleHostSha256: hash(own(raw, 'nativeAppleHostSha256')),
-    appleAdapterSha256: hash(own(raw, 'appleAdapterSha256')), mainSha256: hash(own(raw, 'mainSha256'))});
-}
-function handoffProbe(raw) {
-  if (raw === null) return null;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const nullableEnum = (value, values) => value === null ? null : enumValue(value, values);
-  const hr = value => value === null ? null : typeof value === 'string' && /^0x[a-f0-9]{8}$/i.test(value) ? value : undefined;
-  const endpoint = own(raw, 'endpoint'), observedEndpoint = own(raw, 'observedEndpoint'), exitCode = own(raw, 'probeExitCode');
-  const endpointId = value => value === null ? null : typeof value === 'string' && /^\{0\.0\.0\.00000000\}\.\{[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\}$/i.test(value) ? value : undefined;
-  const endpointState = own(raw, 'endpointState');
-  return compact({classification: enumValue(own(raw, 'classification'), new Set(['released', 'busy', 'unknown', 'disconnected', 'mismatch', 'invalid'])),
-    trustedEndpoint: bool(own(raw, 'trustedEndpoint')), endpoint: endpointId(endpoint), observedEndpoint: endpointId(observedEndpoint),
-    endpointStatus: enumValue(own(raw, 'endpointStatus'), new Set(['missing', 'inactive', 'active', 'unknown'])),
-    endpointStatusVerified: bool(own(raw, 'endpointStatusVerified')),
-    endpointState: endpointState === null ? null : [1, 2, 4, 8].includes(endpointState) ? endpointState : undefined,
-    hresult: hr(own(raw, 'hresult')), operation: nullableEnum(own(raw, 'operation'), new Set(['Initialize'])),
-    mode: nullableEnum(own(raw, 'mode'), new Set(['shared', 'exclusive-check'])), startCalled: bool(own(raw, 'startCalled')),
-    stage: nullableEnum(own(raw, 'stage'), PROBE_STAGES), failureStage: nullableEnum(own(raw, 'failureStage'), PROBE_STAGES),
-    hresultSource: nullableEnum(own(raw, 'hresultSource'), PROBE_HRESULT_SOURCES),
-    nativeResults: safeArray(own(raw, 'nativeResults'), 12, row => row && typeof row === 'object' ? compact({stage: nullableEnum(own(row, 'stage'), PROBE_STAGES), hresult: hr(own(row, 'hresult'))}) : undefined),
-    cleanupComplete: bool(own(raw, 'cleanupComplete')),
-    cleanupFailures: safeArray(own(raw, 'cleanupFailures'), 12, row => row && typeof row === 'object' ? compact({resource: nullableEnum(own(row, 'resource'), PROBE_RESOURCES), hresult: hr(own(row, 'hresult'))}) : undefined),
-    initializeCalled: bool(own(raw, 'initializeCalled')), initializeBoundaryVerified: bool(own(raw, 'initializeBoundaryVerified')),
-    clientActivated: bool(own(raw, 'clientActivated')),
-    initialized: bool(own(raw, 'initialized')), probeChildExited: bool(own(raw, 'probeChildExited')),
-    probeExitCode: exitCode === null ? null : Number.isSafeInteger(exitCode) && exitCode >= -0x80000000 && exitCode <= 0xffffffff ? exitCode : undefined,
-    actualDacRate: null});
-}
-function handoffRecord(raw) {
-  if (raw === null) return null;
-  const phase = enumValue(own(raw, 'phase'), HANDOFF_PHASES);
-  if (!phase || own(raw, 'from') !== 'local' || own(raw, 'to') !== 'apple') return undefined;
-  const code = own(raw, 'code'), cleanupCode = own(raw, 'cleanupCode');
-  return compact({phase, code: code === null ? null : enumValue(code, HANDOFF_CODES), cleanupCode: cleanupCode === null ? null : enumValue(cleanupCode, HANDOFF_CODES),
-    from: 'local', to: 'apple', sourceExited: bool(own(raw, 'sourceExited')), sequence: integer(own(raw, 'sequence')),
-    releaseEvidence: handoffProbe(own(raw, 'releaseEvidence'))});
+    stillExecutableSha256: hash(own(raw, 'stillExecutableSha256')), mainSha256: hash(own(raw, 'mainSha256'))});
 }
 function handoff(raw) {
   if (!raw || typeof raw !== 'object') return undefined;
-  const history = own(raw, 'history'), length = Array.isArray(history) ? integer(own(history, 'length'), 1000000) : undefined;
-  const retained = length === undefined ? undefined : [];
-  if (retained) for (let index = Math.max(0, length - 16); index < length; index++) {
-    const record = handoffRecord(own(history, String(index))); if (record) retained.push(record);
-  }
-  return compact({current: handoffRecord(own(raw, 'current')), history: retained,
-    pendingRestore: bool(own(raw, 'pendingRestore')), exitUnverified: bool(own(raw, 'exitUnverified'))});
+  return compact({pendingRestore: bool(own(raw, 'pendingRestore')), exitUnverified: bool(own(raw, 'exitUnverified'))});
 }
-function snapshot(raw, scope) {
-  const apple = own(raw, 'apple');
-  const appleSnapshot = apple && compact({status: source(own(apple, 'status'), 'apple'), state: player(own(apple, 'state'), false), queue: queue(own(apple, 'queue'))});
-  if (scope === 'apple') return compact({apple: appleSnapshot, build: build(own(raw, 'build')), handoff: handoff(own(raw, 'handoff'))});
+function snapshot(raw) {
   return compact({player: player(own(raw, 'player')), sources: sources(own(raw, 'sources')), backend: backend(own(raw, 'backend')),
-    apple: appleSnapshot,
     audio: audio(own(raw, 'audio')), build: build(own(raw, 'build')), handoff: handoff(own(raw, 'handoff'))});
 }
 function layout(raw) {
@@ -370,25 +251,16 @@ function createDiagnosticsService({dataDir, getSnapshot, getRuntimeLog, getSpect
     trace.push({recordedAt: timestamp(), event, value});
     if (trace.length > TRACE_LIMIT) {trace.shift(); dropped++;}
   }
-  function appleTrace(row) {
-    if (row.event === 'apple-read' || row.event === 'layout') return row;
-    if (row.event === 'player' && own(row.value, 'source') === 'apple') return {...row, value: player(row.value, false)};
-    if (row.event === 'sources') {
-      const apple = own(own(row.value, 'sources'), 'apple');
-      if (apple) return {...row, value: {sources: {apple: source(apple, 'apple')}}};
-    }
-    return null;
-  }
   async function exportOne(request) {
     if (closed) throw failure('DIAGNOSTICS_CLOSED');
     let raw;
-    try {raw = await getSnapshot(request.scope === 'apple' ? {scope: 'apple'} : {});} catch {throw failure('DIAGNOSTICS_SNAPSHOT_FAILED');}
+    try {raw = await getSnapshot({});} catch {throw failure('DIAGNOSTICS_SNAPSHOT_FAILED');}
     if (closed) throw failure('DIAGNOSTICS_CLOSED');
-    const recordedAt = timestamp(), retained = request.scope === 'apple' ? trace.map(appleTrace).filter(Boolean) : trace.slice();
-    const artifact = {schemaVersion: 1, recordedAt, ...(request.scope === 'apple' ? {scope: 'apple'} : {}), snapshot: snapshot(raw, request.scope), traceLimit: TRACE_LIMIT,
-      traceDropped: dropped + trace.length - retained.length, trace: retained};
+    const recordedAt = timestamp(), retained = trace.slice();
+    const artifact = {schemaVersion: 1, recordedAt, snapshot: snapshot(raw), traceLimit: TRACE_LIMIT,
+      traceDropped: dropped, trace: retained};
     if (typeof getRuntimeLog === 'function') artifact.runtimeLog = sanitizeRuntimeLog(getRuntimeLog());
-    if (request.scope !== 'apple' && typeof getSpectrumDiagnostics === 'function') artifact.spectrumTransport = spectrumTransport(getSpectrumDiagnostics());
+    if (typeof getSpectrumDiagnostics === 'function') artifact.spectrumTransport = spectrumTransport(getSpectrumDiagnostics());
     if (request.layout !== undefined) artifact.snapshot.layout = request.layout;
     let serialized = `${JSON.stringify(artifact, null, 2)}\n`;
     while (Buffer.byteLength(serialized) > MAX_BYTES && retained.length) {retained.shift(); artifact.traceDropped++; serialized = `${JSON.stringify(artifact, null, 2)}\n`;}
@@ -409,23 +281,13 @@ function createDiagnosticsService({dataDir, getSnapshot, getRuntimeLog, getSpect
     observePlayer(value) {const safe = player(value); if (safe) record('player', safe, comparablePlayer(safe));},
     observeSources(value) {const safe = sources(value); if (safe) record('sources', safe, comparableSources(safe));},
     observeLayout(value) {if (closed) return; latestLayout = layout(value); record('layout', latestLayout);},
-    observeAppleRead(value) {
-      const operation = enumValue(own(value, 'operation'), new Set(['search', 'library'])); if (!operation || closed) return;
-      const input = own(value, 'input'), result = own(value, 'result'), items = own(result, 'items');
-      record('apple-read', compact({operation, kind: enumValue(own(result, 'kind'), KINDS) || enumValue(own(input, 'kind'), KINDS) || (operation === 'search' ? 'search' : undefined),
-        count: Array.isArray(items) ? integer(own(items, 'length'), 1000000) : undefined,
-        limit: integer(own(result, 'limit'), 1000000) ?? integer(own(input, 'limit'), 1000000),
-        offset: integer(own(result, 'offset'), 1000000) ?? integer(own(input, 'offset'), 1000000),
-        hasMore: bool(own(result, 'hasMore')), samples: safeArray(items, 5, row => metadata(row))}), false);
-    },
     exportSnapshot(options) {
       let request;
       try {
         if (arguments.length > 1 || (arguments.length && (!options || typeof options !== 'object' || Array.isArray(options))) ||
-            (options && Reflect.ownKeys(options).some(key => key !== 'scope' && key !== 'layout')) ||
-            (options && Object.hasOwn(options, 'scope') && own(options, 'scope') !== 'apple') ||
+            (options && Reflect.ownKeys(options).some(key => key !== 'layout')) ||
             (options && Object.hasOwn(options, 'layout') && !own(options, 'layout'))) throw failure('DIAGNOSTICS_WRITE_FAILED');
-        request = {scope: own(options, 'scope'), layout: options && Object.hasOwn(options, 'layout') ? layout(own(options, 'layout')) : latestLayout};
+        request = {layout: options && Object.hasOwn(options, 'layout') ? layout(own(options, 'layout')) : latestLayout};
       } catch {return Promise.reject(failure('DIAGNOSTICS_WRITE_FAILED'));}
       const work = exports.then(() => exportOne(request)); exports = work.catch(() => {}); return work;
     },

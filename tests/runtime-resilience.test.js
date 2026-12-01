@@ -187,7 +187,7 @@ test('read-only recovery is explicit in player/source results and late dialog co
   const player = await h['player:state']({}), sources = await h['source:status']({});
   assert.equal(player.controlsReady, false); assert.equal(player.errorCode, 'STILL_SHUTDOWN_FAILED');
   assert.match(player.error, /只读/); assert.equal(sources.sources.local.capabilities.playback, false);
-  assert.equal(sources.sources.apple.capabilities.authorize, false); assert.match(sources.sources.local.message, /只读/);
+  assert.deepEqual(Object.keys(sources.sources), ['local']); assert.match(sources.sources.local.message, /只读/);
   h.closePlaybackContext();
 });
 

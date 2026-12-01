@@ -1805,8 +1805,8 @@
     }
   ],
   "source": {
-    "packageSha256": "b138b79653e8e6021c11c0e4da83f28f10d9c37e83a01d03a67904ac461881e9",
-    "lockfileSha256": "79cc3feea3cd0622fa9e46a8169fa252162938f766e311bbbe554ab79c840f59",
+    "packageSha256": "1587169afe17bb97821f1fb6016b109b9c9f2f8eb944f040f22acebd638b251a",
+    "lockfileSha256": "db87eca151ff59ae66b287a37864040eb1c59b976a9f755c8870ae1db078161e",
     "directDependencies": {
       "music-metadata": "12.3.2",
       "strtok3": "10.6.3"

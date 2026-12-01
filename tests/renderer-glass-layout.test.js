@@ -17,16 +17,16 @@ test('portrait composition uses client dimensions and covers all requested tall 
   assert.equal(layoutMode(NaN, 1000), 'wide');
 });
 
-test('portrait rules allocate dedicated reading, source, navigation and two-row transport regions', () => {
+test('portrait rules allocate dedicated reading, navigation and two-row transport regions', () => {
   function rule(selector) {
     const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const found = [...css.matchAll(new RegExp(escaped + '\\s*\\{([^}]+)\\}', 'g'))];
     assert.ok(found.length, selector); return found.map(match => match[1]).join(' ');
   }
-  assert.match(rule('body[data-layout=portrait] .app-shell'), /grid-template-columns:52px minmax\(0,1fr\)/);
+  assert.match(rule('body[data-layout=portrait] .app-shell'), /grid-template-columns:minmax\(0,1fr\)/);
   assert.match(rule('body[data-layout=portrait] .topbar'), /grid-template-rows:35px 38px/);
   assert.match(rule('body[data-layout=portrait] .navigation'), /overflow-x:auto/);
-  assert.match(rule('body[data-layout=portrait] .immersive-art'), /minmax\(0,1fr\)/);
+  assert.match(rule('body[data-layout=portrait] .immersive-art'), /align-self:stretch/);
   assert.match(rule('body[data-layout=portrait] .immersive-body'), /flex-direction:column/);
   for (const selector of ['.listening-cabin', '.lyrics-column', '.lyrics-scroll', '.cabin-queue-body']) assert.match(rule('body[data-layout=portrait] ' + selector), /min-height:0/);
   for (const selector of ['.lyrics-scroll', '.cabin-queue-body', '.dialog-body']) assert.match(rule('body[data-layout=portrait] ' + selector), /overflow:auto/);
@@ -35,7 +35,9 @@ test('portrait rules allocate dedicated reading, source, navigation and two-row 
   assert.match(rule('body[data-layout=portrait] .custom-accent'), /flex-wrap:wrap/);
   assert.match(css, /@media\(prefers-reduced-motion:reduce\)/);
   const looping = [...css.matchAll(/animation:([^;}]*infinite[^;}]*)/g)].map(match => match[1]);
-  assert.equal(looping.length, 0);
+  assert.deepEqual(looping.map(rule => rule.trim().split(/\s+/)[0]), ['still-eq', 'still-shimmer']);
+  assert.match(css, /body\.is-playing \.eq-bar\s*\{[^}]*still-eq/);
+  assert.match(css, /\.skeleton-box::after\s*\{[^}]*still-shimmer/);
 });
 
 test('static portrait width budgets leave room for one seek group and persistent volume at 464 to 1440 CSS pixels', () => {
@@ -62,8 +64,8 @@ test('static portrait width budgets leave room for one seek group and persistent
 test('listening tabs, all transport controls, and original semantic content IDs stay unique', () => {
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
   assert.equal(ids.length, new Set(ids).size);
-  for (const id of ['sourceLocal', 'sourceApple', 'sleeveNeighbors', 'listeningDeck', 'cabinLyrics', 'cabinQueue', 'lyricsColumn', 'lyricsScroll', 'cabinQueueBody', 'toggle', 'seek', 'volume', 'playbackOrder', 'audioButton', 'transport', 'playerCenter', 'waveSeek', 'settingsPlaybackControls']) assert.ok(ids.includes(id), id);
-  for (const id of ['appearanceButton', 'recordStage', 'playerLyrics', 'playerQueue', 'playerAudio', 'immersiveTransport', 'cabinWave']) assert.ok(!ids.includes(id), id);
+  for (const id of ['localNavigation', 'sleeveNeighbors', 'listeningDeck', 'cabinLyrics', 'cabinQueue', 'lyricsColumn', 'lyricsScroll', 'cabinQueueBody', 'toggle', 'seek', 'volume', 'playbackOrder', 'audioButton', 'transport', 'playerCenter', 'waveSeek', 'settingsPlaybackControls']) assert.ok(ids.includes(id), id);
+  for (const id of ['sourceLocal', 'sourceApple', 'appearanceButton', 'recordStage', 'playerLyrics', 'playerQueue', 'playerAudio', 'immersiveTransport', 'cabinWave']) assert.ok(!ids.includes(id), id);
   assert.match(html, /id="cabinLyrics"[^>]+aria-pressed="true"/);
   assert.match(html, /id="cabinQueue"[^>]+aria-pressed="false"/);
   assert.doesNotMatch(html, /screen\.orientation|traffic-light|window-close|window-minimize|<audio\b/);
@@ -72,7 +74,7 @@ test('listening tabs, all transport controls, and original semantic content IDs 
 test('full-size portrait uses larger artwork and controls with a centered bounded reading cabin', () => {
   const large = css.slice(css.indexOf('@media(min-width:981px)'));
   assert.ok(large.startsWith('@media(min-width:981px)'));
-  assert.match(large, /body\[data-layout=portrait\] \.app-shell\s*\{[^}]*grid-template-columns:76px minmax\(0,1fr\)/);
+  assert.match(large, /body\[data-layout=portrait\] \.app-shell\s*\{[^}]*grid-template-rows:minmax\(0,1fr\) 128px/);
   assert.match(large, /body\[data-layout=portrait\] \.listening-sculpture\s*\{[^}]*width:clamp\(220px,46vw,330px\); aspect-ratio:1\.1/);
   assert.match(large, /body\[data-layout=portrait\] \.listening-cabin\s*\{[^}]*max-width:900px; align-self:center/);
   assert.match(large, /body\[data-layout=portrait\] \.immersive-art\s*\{ display:block;/);

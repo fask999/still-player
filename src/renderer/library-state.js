@@ -22,7 +22,16 @@
     function install(snapshot, authoritative = false) {
       installFailure = 'invalid';
       if (!record(snapshot) || !Array.isArray(snapshot.tracks) || !Array.isArray(snapshot.playlists)) return false;
-      if (!snapshot.tracks.every(track => record(track) && validId(track.id)) || new Set(snapshot.tracks.map(track => track.id)).size !== snapshot.tracks.length) return false;
+      const nextTracks = [], nextById = new Map(), nextPositions = new Map(), allIds = [];
+      for (let i = 0; i < snapshot.tracks.length; i++) {
+        const rawTrack = snapshot.tracks[i];
+        if (!record(rawTrack) || !validId(rawTrack.id) || nextById.has(rawTrack.id)) return false;
+        const owned = {...rawTrack};
+        nextTracks.push(owned);
+        nextById.set(owned.id, owned);
+        nextPositions.set(owned.id, i);
+        allIds.push(owned.id);
+      }
       const nextRevision = integer(snapshot.revision) ? snapshot.revision : null;
       if (revision() !== null && (nextRevision === null || nextRevision < revision())) { installFailure = 'stale'; return false; }
       const nextCursors = Object.fromEntries(sources.map(source => [source, cursor(snapshot.eventCursors?.[source])]));
@@ -32,12 +41,11 @@
         if (prior && next && prior.streamId === next.streamId && next.sequence < prior.sequence) { installFailure = 'stale'; return false; }
       }
       if (initialized && !authoritative && sources.some(source => cursors[source] && nextCursors[source] && cursors[source].streamId !== nextCursors[source].streamId)) { installFailure = 'stream'; return false; }
-      const tracks = snapshot.tracks.map(track => ({...track}));
-      byId = new Map(tracks.map(track => [track.id, track])); positions = new Map(tracks.map((track, index) => [track.id, index]));
-      value = {...snapshot, tracks, playlists: copyLists(snapshot.playlists), folders: Array.isArray(snapshot.folders) ? [...snapshot.folders] : [], ...(record(snapshot.status) ? {status: {...snapshot.status}} : {})};
+      byId = nextById; positions = nextPositions;
+      value = {...snapshot, tracks: nextTracks, playlists: copyLists(snapshot.playlists), folders: Array.isArray(snapshot.folders) ? [...snapshot.folders] : [], ...(record(snapshot.status) ? {status: {...snapshot.status}} : {})};
       cursors = nextCursors; value.eventCursors = Object.fromEntries(sources.filter(source => cursors[source]).map(source => [source, {...cursors[source]}]));
       initialized = true; installFailure = null;
-      publish({full: true, structural: true, changedTrackIds: tracks.map(track => track.id), coverTrackIds: tracks.map(track => track.id), playlistsChanged: true, statusChanged: true});
+      publish({full: true, structural: true, changedTrackIds: allIds, coverTrackIds: allIds, playlistsChanged: true, statusChanged: true});
       return true;
     }
     function buffered(event) {
@@ -106,11 +114,15 @@
         if (!before || ['coverUrl', 'coverThumbnailUrl', 'coverLargeUrl'].some(field => before[field] !== track[field])) coverTrackIds.push(track.id);
         if (!before || visibleFields.some(field => before[field] !== track[field])) structural = true;
       }
-      if (ordered) { byId = nextMap; positions = new Map(ordered.map((track, index) => [track.id, index])); }
-      else for (const track of upserts) { const owned = {...track}; byId.set(track.id, owned); value.tracks[positions.get(track.id)] = owned; }
+      let nextTracks = value.tracks;
+      if (ordered) { byId = nextMap; positions = new Map(ordered.map((track, index) => [track.id, index])); nextTracks = ordered; }
+      else if (upserts.length) {
+        nextTracks = [...value.tracks];
+        for (const track of upserts) { const owned = {...track}; byId.set(track.id, owned); nextTracks[positions.get(track.id)] = owned; }
+      }
       current.sequence = sequence;
       const statusChanged = delta.status !== undefined && ['status', 'readOnly', 'recovered', 'backupPath', 'message'].some(field => value.status?.[field] !== delta.status[field]);
-      value = {...value, tracks: ordered || value.tracks, revision: delta.revision, eventCursors: {...value.eventCursors, [source]: {...current}},
+      value = {...value, tracks: nextTracks, revision: delta.revision, eventCursors: {...value.eventCursors, [source]: {...current}},
         ...(delta.playlists !== undefined ? {playlists: copyLists(delta.playlists)} : {}), ...(delta.folders !== undefined ? {folders: [...delta.folders]} : {}), ...(delta.status !== undefined ? {status: {...delta.status}} : {})};
       publish({full: false, structural, changedTrackIds, coverTrackIds, playlistsChanged: delta.playlists !== undefined, foldersChanged: delta.folders !== undefined, statusChanged});
       return true;

@@ -36,7 +36,9 @@
     }
     for (const name of ['timeline', 'libraryState', 'app', 'glass', 'features']) if (!registry.has(name)) throw new Error(`Missing renderer module: ${name}`);
     const extensions = {}, readonly = createReadonlyView(), timeline = registry.get('timeline')(), libraryState = registry.get('libraryState')();
-    const app = registry.get('app')({readonly, extensions, libraryState});
+    const coverPool = registry.has('coverPool') ? registry.get('coverPool')() : null;
+    const popover = registry.has('popover') ? registry.get('popover')() : null;
+    const app = registry.get('app')({readonly, extensions, libraryState, coverPool, popover});
     const glass = registry.get('glass')({app, extensions});
     extensions.glass = glass;
     const features = registry.get('features')({app, timeline, glass});
@@ -46,8 +48,16 @@
     const dacModule = dacAuthorization?.createModule({app});
     if (dacModule) features.registerSettingsSection('dac-authorization', ctx => app.state.capabilities?.dacAuthorization === true &&
       app.state.capabilities.persistUIState === true && app.state.player?.readOnly !== true ? dacModule.render(ctx) : null);
-    let initialized = false;
-    return Object.freeze({app, glass, features, timeline, dispose() {desktopModule?.dispose();}, start() { if (initialized) return; initialized = true; glass.init(); return app.start(); }});
+    let initialized = false, disposed = false;
+    function dispose() {
+      if (disposed) return;
+      disposed = true;
+      desktopModule?.dispose?.();
+      features.dispose?.();
+      glass.dispose?.();
+      app.dispose?.();
+    }
+    return Object.freeze({app, glass, features, timeline, dispose, start() { if (initialized) return; initialized = true; glass.init(); return app.start(); }});
   }
 
   if (typeof module === 'object' && module.exports) module.exports = {createReadonlyView, createRuntime};
@@ -55,12 +65,16 @@
   let runtime;
   function boot() {
     if (runtime) return runtime;
-    runtime = createRuntime(window.StillModules || []);
+    const definitions = Array.isArray(window.StillModules) ? [...window.StillModules] : [];
+    if (Array.isArray(window.StillModules)) window.StillModules.length = 0;
+    runtime = createRuntime(definitions);
     window.StillRuntime = runtime;
     // Compatibility for existing read-only diagnostics/smoke hooks. Modules do
     // not read these aliases and are constructed exclusively through factories.
     window.StillApp = runtime.app; window.StillGlass = runtime.glass; window.StillFeatures = runtime.features; window.StillTimeline = runtime.timeline;
-    window.addEventListener('unload', () => runtime.dispose(), {once: true});
+    const onTeardown = () => runtime.dispose();
+    window.addEventListener('pagehide', onTeardown, {once: true});
+    window.addEventListener('beforeunload', onTeardown, {once: true});
     void runtime.start(); return runtime;
   }
   document.addEventListener('DOMContentLoaded', boot, {once: true});

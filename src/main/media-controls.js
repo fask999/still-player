@@ -17,21 +17,20 @@ const seconds = value => typeof value === 'number' && Number.isFinite(value) ? M
 function mediaCapabilities(player, sources) {
   const source = player?.source;
   const descriptor = sources?.sources?.[source] || sources?.[source];
-  if (!['local', 'apple'].includes(source) || !['playing', 'paused'].includes(player?.state) || player?.available !== true ||
+  if (source !== 'local' || !['playing', 'paused'].includes(player?.state) || player?.available !== true ||
       player.readOnly === true || player.stale === true || player.controlUncertain === true || player.controlsReady === false ||
       player.connectionStatus === 'degraded' || Array.isArray(player.conflictingSources) || !descriptor || descriptor.available !== true ||
       descriptor.controlsReady === false || descriptor.stale === true || descriptor.controlUncertain === true || descriptor.capabilities?.playback !== true) return noCapabilities();
   const capabilities = descriptor.capabilities;
   // Local playback's generic capability is supplied by the verified adapter.
-  // Apple actions always need the adapter's explicit per-method permission.
-  const permits = action => source === 'local' ? capabilities[action] !== false : capabilities[action] === true;
+  const permits = action => capabilities[action] !== false;
   const toggle = permits('toggle');
-  return {play: toggle, pause: toggle, stop: source === 'local' ? permits('stop') : capabilities.stop === true,
+  return {play: toggle, pause: toggle, stop: permits('stop'),
     next: permits('next'), previous: permits('previous'), seek: seconds(player.duration) > 0 && permits('seek')};
 }
 
 function buildMediaSnapshot({player, sources, sessionId, sequence, artwork} = {}) {
-  const source = ['local', 'apple'].includes(player?.source) ? player.source : null;
+  const source = player?.source === 'local' ? 'local' : null;
   const state = source && player?.available === true && ['playing', 'paused'].includes(player.state) ? player.state :
     player?.state === 'unavailable' || player?.available === false ? 'unavailable' : 'stopped';
   const track = source ? player.currentTrack || {} : {};

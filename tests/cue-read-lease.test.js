@@ -147,10 +147,11 @@ test('distinct NTFS references merged by Unicode lowercasing cannot leave an unl
   const first = await fs.stat(path.join(f.media, names[0]), {bigint: true}), second = await fs.stat(path.join(f.media, names[1]), {bigint: true});
   assert.notEqual(first.ino, second.ino);
   await fs.writeFile(f.cue, `FILE "${names[0]}" WAVE\r\n TRACK 01 AUDIO\r\n INDEX 01 00:00:00\r\nFILE "${names[1]}" WAVE\r\n TRACK 02 AUDIO\r\n INDEX 01 00:00:00\r\n`);
-  const full = (await createCueReader()(f.cue, {authorizationRoot: f.media})).request;
-  const incomplete = {...full, references: [path.join(f.media, names[0])]};
-  await assert.rejects(createCueReadLease({runtimeRoot: f.runtimeRoot, request: incomplete}), {code: 'ERR_CUE_READ_LEASE_REQUEST'});
-  assert.equal(f.children[0].closeCommands, 1); assert.equal(f.children[0].exitCode, 0);
+  await assert.rejects(createCueReader()(f.cue, {authorizationRoot: f.media}), {code: 'ERR_CUE_IMPORT'});
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.children.length, 0);
+  const after = await Promise.all(names.map(name => fs.stat(path.join(f.media, name), {bigint: true})));
+  assert.deepEqual(after.map(item => item.ino), [first.ino, second.ino]);
 });
 
 test('verified lease binds full request and private child generation, checks live identities, and waits for actual closure', nativeOptions, async t => {

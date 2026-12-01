@@ -118,7 +118,7 @@ function validateArtwork(value) {
 
 function validateSnapshot(value) {
   keys(value, ['schemaVersion', 'sessionId', 'sequence', 'source', 'state', 'metadata', 'position', 'duration', 'capabilities']);
-  if (value.schemaVersion !== 1 || ![null, 'local', 'apple'].includes(value.source) || !['playing', 'paused', 'stopped', 'unavailable'].includes(value.state)) invalid('snapshot');
+  if (value.schemaVersion !== 1 || ![null, 'local'].includes(value.source) || !['playing', 'paused', 'stopped', 'unavailable'].includes(value.state)) invalid('snapshot');
   if (['playing', 'paused'].includes(value.state) && value.source === null) invalid('source state');
   const sessionId = text(value.sessionId, 128, true), sequence = number(value.sequence, Number.MAX_SAFE_INTEGER, true);
   const position = number(value.position, 31536000), duration = number(value.duration, 31536000); if (position > duration) invalid('timeline');

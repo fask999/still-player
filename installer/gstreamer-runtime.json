@@ -1,0 +1,2359 @@
+{
+  "schemaVersion": 1,
+  "platform": "win32",
+  "arch": "x64",
+  "abi": "MSVC",
+  "gstreamerVersion": "1.28.9",
+  "sdkInstaller": {
+    "file": "gstreamer-1.0-msvc-x86_64-1.28.9.exe",
+    "size": 541131503,
+    "sha256": "ce4008705e8c6fe92803535b82fb3d6551e183f438e6ef26682ac4d0aca61076",
+    "url": "https://origin.gstreamer.freedesktop.org/pkg/windows/1.28.9/msvc/gstreamer-1.0-msvc-x86_64-1.28.9.exe"
+  },
+  "microsoftRuntime": {
+    "delivery": "app-local",
+    "abi": "Microsoft Visual C++ v14 x64",
+    "version": "14.44.35211.0",
+    "installFile": "vc_redist.x64.exe",
+    "installUrl": "https://download.visualstudio.microsoft.com/download/pr/e9604e21-4b79-4096-a4b3-1b63d4b55b4d/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe",
+    "sha256": "cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b",
+    "size": 25635768,
+    "outerCab": {
+      "offset": 686152,
+      "size": 24939223,
+      "sha256": "468f1264d50b9e3b9d309ab9e13c02ff379fd95a2837383bf65c9616583013d6"
+    },
+    "minimumCab": {
+      "member": "a12",
+      "size": 987836,
+      "sha256": "640aa6c516c72444523b8fbe034db46ff4e118ed02705340e3ccb62d426ff040"
+    },
+    "libraries": [
+      "msvcp140.dll",
+      "vcruntime140.dll",
+      "vcruntime140_1.dll"
+    ],
+    "redistributionTerms": "https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution"
+  },
+  "patchedPlugin": {
+    "path": "lib/gstreamer-1.0/gstwasapi2.dll",
+    "component": "gst-plugins-bad",
+    "plugin": {
+      "name": "wasapi2",
+      "license": "LGPL-2.1-or-later"
+    },
+    "vendorInputSha256": "b1ac43dbcb13e02a3a569c733c5caaccf5fc328c1c9689d4eb593b587a9fcd91",
+    "buildScript": "scripts/build-gstreamer-windows.ps1"
+  },
+  "sourceIndexPath": "share/sources/gstreamer-source.json",
+  "windowsSystemDlls": [
+    "advapi32.dll",
+    "api-ms-win-crt-conio-l1-1-0.dll",
+    "api-ms-win-crt-convert-l1-1-0.dll",
+    "api-ms-win-crt-environment-l1-1-0.dll",
+    "api-ms-win-crt-filesystem-l1-1-0.dll",
+    "api-ms-win-crt-heap-l1-1-0.dll",
+    "api-ms-win-crt-locale-l1-1-0.dll",
+    "api-ms-win-crt-math-l1-1-0.dll",
+    "api-ms-win-crt-private-l1-1-0.dll",
+    "api-ms-win-crt-process-l1-1-0.dll",
+    "api-ms-win-crt-runtime-l1-1-0.dll",
+    "api-ms-win-crt-stdio-l1-1-0.dll",
+    "api-ms-win-crt-string-l1-1-0.dll",
+    "api-ms-win-crt-time-l1-1-0.dll",
+    "api-ms-win-crt-utility-l1-1-0.dll",
+    "avrt.dll",
+    "bcrypt.dll",
+    "cfgmgr32.dll",
+    "dnsapi.dll",
+    "iphlpapi.dll",
+    "kernel32.dll",
+    "mmdevapi.dll",
+    "ole32.dll",
+    "shell32.dll",
+    "shlwapi.dll",
+    "user32.dll",
+    "winmm.dll",
+    "ws2_32.dll"
+  ],
+  "files": [
+    {
+      "path": "bin/avcodec-61.dll",
+      "component": "ffmpeg",
+      "size": 15497216,
+      "source": "sdk",
+      "inputSha256": "333570defc094e5af84a7886eac6f906e74ad085d6e5c71c1847b20977ed1c92",
+      "sha256": "0baa618032e6fa919346935647b622a18cf5522a7bbad5042ba7326046e231df",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "avutil-59.dll",
+        "kernel32.dll",
+        "swresample-5.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/avfilter-10.dll",
+      "component": "ffmpeg",
+      "size": 225280,
+      "source": "sdk",
+      "inputSha256": "b14df5989a6dd80f0300c1ce6c42c1ada53189f4a47d123d667c6e76ca695390",
+      "sha256": "2271f1eea510e84c9a4a6d7e894162fb3c93ae9632520876e039e9bf3bb6a2ef",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "avutil-59.dll",
+        "kernel32.dll",
+        "swscale-8.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/avformat-61.dll",
+      "component": "ffmpeg",
+      "size": 2302464,
+      "source": "sdk",
+      "inputSha256": "cba1cea35a655361044fbbb10d8b686d62eac15e28e3bed47e6502e7ea678143",
+      "sha256": "0fefa8e5a9bba7f8ed272d2acf29c34db27c383f0440253ee26746f6389cdfac",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "avcodec-61.dll",
+        "avutil-59.dll",
+        "bz2.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/avutil-59.dll",
+      "component": "ffmpeg",
+      "size": 941056,
+      "source": "sdk",
+      "inputSha256": "ab9812715737d7d43c9d6a3ba1517caf46eceff2bb94b5076d996bfe5ceef236",
+      "sha256": "765c3301e91f59ee07ba52b2443a93075994620a66c4046e7bd6fda7f0e5a09b",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "bcrypt.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/bz2.dll",
+      "component": "bzip2",
+      "size": 80384,
+      "source": "sdk",
+      "inputSha256": "9e077a4168b07c007c3045f42d47fb26d68f8db97dff3ea3645fe37e31a2aa3d",
+      "sha256": "25563aea13ff10d06ee57c4001e624e39c684be796cd1b3066f3ee2859c4e420",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/ffi-7.dll",
+      "component": "libffi",
+      "size": 31744,
+      "source": "sdk",
+      "inputSha256": "4ecf5f88b179103206f5b49e8a425bd489124b46c90dbdf489b147119b96c558",
+      "sha256": "4ce1bc613127bac0c64dcb6bf7efb418e9bc8d8b35fb275450bc0588a29cb6a7",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/flac-8.dll",
+      "component": "flac",
+      "size": 327168,
+      "source": "sdk",
+      "inputSha256": "9d9bd618b854a3c8c676310eaee695fd98ff616db4bf37f50451bcc82794e481",
+      "sha256": "3ec20b95593e41ac9734d8dd170d81f3fb3fd0dc60d6d1363b7dd5c4c0e86c4c",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "kernel32.dll",
+        "ogg-0.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/gio-2.0-0.dll",
+      "component": "glib",
+      "size": 1909248,
+      "source": "sdk",
+      "inputSha256": "37c13fbe3516e5d8e7d9816550a2e313f86a4e161b06c6561312d060c9c6faf8",
+      "sha256": "59fcbf7130ff00f99ff66f3b103adaf7b2c6852eaa6876f850abce235c79c2a6",
+      "pe": true,
+      "imports": [
+        "advapi32.dll",
+        "api-ms-win-crt-conio-l1-1-0.dll",
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "dnsapi.dll",
+        "glib-2.0-0.dll",
+        "gmodule-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "intl-8.dll",
+        "iphlpapi.dll",
+        "kernel32.dll",
+        "ole32.dll",
+        "shell32.dll",
+        "shlwapi.dll",
+        "user32.dll",
+        "vcruntime140.dll",
+        "ws2_32.dll",
+        "z-1.dll"
+      ]
+    },
+    {
+      "path": "bin/glib-2.0-0.dll",
+      "component": "glib",
+      "size": 1438720,
+      "source": "sdk",
+      "inputSha256": "d0ac72ae4c3b204742c56b5d9c1b74428b04ec9445bc67a5db54c8800010ec10",
+      "sha256": "3b8547bab2e69ff5454bd24b85ab339dc825df2398d71332bae0228f2881d0d0",
+      "pe": true,
+      "imports": [
+        "advapi32.dll",
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-process-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "intl-8.dll",
+        "kernel32.dll",
+        "ole32.dll",
+        "pcre2-8-0.dll",
+        "shell32.dll",
+        "user32.dll",
+        "vcruntime140.dll",
+        "ws2_32.dll"
+      ]
+    },
+    {
+      "path": "bin/gmodule-2.0-0.dll",
+      "component": "glib",
+      "size": 26112,
+      "source": "sdk",
+      "inputSha256": "2178864cfe8de39e9a49db14cffdd2c7f776bd6b7f2e5f1c2bc2dc3e560d623b",
+      "sha256": "6b24ebf1d921bc3ca98039829f32c977a4b28b663ba82772eca02cf11f79172c",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/gobject-2.0-0.dll",
+      "component": "glib",
+      "size": 361472,
+      "source": "sdk",
+      "inputSha256": "b43379235ef702d08c80108a6171434c3792f1ecdf843226127be26e3bed0a65",
+      "sha256": "5d8299f6161cf84f9500bb5fd8c072201322e8d50d3fbfdd09c118408324f681",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "ffi-7.dll",
+        "glib-2.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/gspawn-win64-helper-console.exe",
+      "component": "glib",
+      "size": 17408,
+      "source": "sdk",
+      "inputSha256": "404d7d30088c61c11f1527f977f991a88f645014b3f127027b0928fd6be74cf6",
+      "sha256": "4cef15051d8e37a57964c6b6aae32f1a3e2622180c83ecaea934102fc6275c1e",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-process-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "kernel32.dll",
+        "shell32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/gspawn-win64-helper.exe",
+      "component": "glib",
+      "size": 17408,
+      "source": "sdk",
+      "inputSha256": "7833017986a0e7a1b7f7fb063a40b891b615e15af539753fb1b037f470eee320",
+      "sha256": "929f11c562e949a160faa5a3e440a4b3206cfcb97276b3a782910a6dd5a82948",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-process-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "kernel32.dll",
+        "shell32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/gstapp-1.0-0.dll",
+      "component": "gst-plugins-base",
+      "size": 91648,
+      "source": "sdk",
+      "inputSha256": "46c223bba1dfc54e49092622ede63f3a42b4f727c9f1eafee21701fbba049b92",
+      "sha256": "bdbe88777fd461c5d323d740a0a54558e0a7aaf6a38163c304d4378d9cb3dd0a",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/gstaudio-1.0-0.dll",
+      "component": "gst-plugins-base",
+      "size": 578560,
+      "source": "sdk",
+      "inputSha256": "337878a9a20873e3a20bb22660a20656b373807faa42557c4f3e1a55763e4505",
+      "sha256": "615828b6315c1965543bd3abe51961e0c7dd53b4c0c66923fbec106384765baf",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "intl-8.dll",
+        "kernel32.dll",
+        "orc-0.4-0.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/gstbase-1.0-0.dll",
+      "component": "gstreamer",
+      "size": 520192,
+      "source": "sdk",
+      "inputSha256": "040164d15e312d3b561fbf22eaffcf6830ee9f57c92b9517e6f9ed26f963db98",
+      "sha256": "b404af2bafddb059c371f9569884d36e2c1444cfd6097b022081f5d8eecfc0da",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/gstcodecparsers-1.0-0.dll",
+      "component": "gst-plugins-bad",
+      "size": 977920,
+      "source": "sdk",
+      "inputSha256": "d524bba987b7652814792b8df5976805df833521954693c672179a8b53b974eb",
+      "sha256": "18ea6f1ab30e2310f9b29d20e94ac4f874e57278901017618d16021aa3ac1955",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/gstfft-1.0-0.dll",
+      "component": "gst-plugins-base",
+      "size": 60928,
+      "source": "sdk",
+      "inputSha256": "3677bdd604742061b92e09835114ccfca425ba722b6388864b321814134ca9fa",
+      "sha256": "e18ab5d1753b212b3188e3ee9b6b9be20631048794b29580defcc94f137b2221",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/gstmpegts-1.0-0.dll",
+      "component": "gst-plugins-bad",
+      "size": 190976,
+      "source": "sdk",
+      "inputSha256": "8fb5d60fb7144cf38620ce9fd6cabc31b4e3b3bb3a62792e3fe5eeb0e8cc4f29",
+      "sha256": "31d7b17c5406c84ca656d0ecbebb21f7e755bd182966eb131316e9a102b1b9a8",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/gstpbutils-1.0-0.dll",
+      "component": "gst-plugins-base",
+      "size": 278528,
+      "source": "sdk",
+      "inputSha256": "59eaa002a9092a5033cfa0990a2133bc327e3e366d1cb2e3b191b1ea5231d57b",
+      "sha256": "9645de5ff2b222bb55c6d38b1dc93f3aa5678c800da9c2a461ff35504e204066",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "gstvideo-1.0-0.dll",
+        "intl-8.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/gstreamer-1.0-0.dll",
+      "component": "gstreamer",
+      "size": 1429504,
+      "source": "sdk",
+      "inputSha256": "87b7c83e8b32a8b7cf01cddf89050a31876282334f54880ab2f9c0452f498271",
+      "sha256": "5010cf28f6c4f2e6e6de0bea077d70b902416061ddde9b41e61b820adae4e25e",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gmodule-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "intl-8.dll",
+        "kernel32.dll",
+        "vcruntime140.dll",
+        "ws2_32.dll"
+      ]
+    },
+    {
+      "path": "bin/gstriff-1.0-0.dll",
+      "component": "gst-plugins-base",
+      "size": 59904,
+      "source": "sdk",
+      "inputSha256": "d4e2a8fbeadafbc5981c45cf33c158c1757526e8089b73e1f54704b88dd28fe7",
+      "sha256": "18ee7963797ec8034719866cedf8ee3d99a7a0cd65f507840f1f34e5790f9e22",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/gstrtp-1.0-0.dll",
+      "component": "gst-plugins-base",
+      "size": 160768,
+      "source": "sdk",
+      "inputSha256": "997bd0fb1d704209051ad3e5c94ca0732ba6f402d49d9af63f43362a8368ff97",
+      "sha256": "5d5a2849e05e5e1e45e089877b6150aadbd2dc978b0fa7f74b4acc83e787c41b",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/gstrtsp-1.0-0.dll",
+      "component": "gst-plugins-base",
+      "size": 139776,
+      "source": "sdk",
+      "inputSha256": "71cbd92580bcfefd3c6071878c54f5cd961c91fbae2419330b6785f02c09368b",
+      "sha256": "4909c169cbf13e71977985559d2abdc5bfdd00537b1db8fd55d431abdcc42bb4",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "gio-2.0-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll",
+        "ws2_32.dll"
+      ]
+    },
+    {
+      "path": "bin/gstsdp-1.0-0.dll",
+      "component": "gst-plugins-base",
+      "size": 120320,
+      "source": "sdk",
+      "inputSha256": "170428cec90d172893ec827ee988d972abed62bb8bad054bb0aaaeca4124120e",
+      "sha256": "83b7fd89290405caff5f5badfe8781c5cd883a6eef4dfe359be50b063dc2d2b0",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "gio-2.0-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gstrtp-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/gsttag-1.0-0.dll",
+      "component": "gst-plugins-base",
+      "size": 268800,
+      "source": "sdk",
+      "inputSha256": "e118d2560ca61fcd95faa95fb7dc96642cc1428f2f75aeff42a9b96cb3897172",
+      "sha256": "cc6cd360a20f56b2b6222d4675d5fb308c6ff6c5f1dd9f4c2b996369c11112f2",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "intl-8.dll",
+        "kernel32.dll",
+        "vcruntime140.dll",
+        "z-1.dll"
+      ]
+    },
+    {
+      "path": "bin/gstvideo-1.0-0.dll",
+      "component": "gst-plugins-base",
+      "size": 910336,
+      "source": "sdk",
+      "inputSha256": "4bbcec3ac18943685792e21910e1878bfc61ecc165b64daf5341b9fff9f216af",
+      "sha256": "d4f4feda5ea9697cb5e8276198751ee41fe856a28c938dd168de7fb9d2e53ced",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "orc-0.4-0.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/intl-8.dll",
+      "component": "proxy-libintl",
+      "size": 13824,
+      "source": "sdk",
+      "inputSha256": "1aff8185477a49b715e86e92b9d355f8b07b2050769f7093a2089af19cc0274c",
+      "sha256": "236256077bddd7ce8bb28fd2eb51d77b2e63650d4e6f77397a46616574d19ba3",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/libmpg123-1.dll",
+      "component": "mpg123",
+      "size": 428528,
+      "source": "sdk",
+      "inputSha256": "60e5d88dcb53d0321c417cb90ada3019ba572a518db2b17713f137e4c24a9d39",
+      "sha256": "60e5d88dcb53d0321c417cb90ada3019ba572a518db2b17713f137e4c24a9d39",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-private-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "kernel32.dll",
+        "shlwapi.dll"
+      ]
+    },
+    {
+      "path": "bin/msvcp140.dll",
+      "component": "microsoft-vc143-crt",
+      "size": 557728,
+      "source": "vc",
+      "inputSha256": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9",
+      "sha256": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll",
+        "vcruntime140_1.dll"
+      ],
+      "publicCodeView": "D:\\a\\_work\\1\\s\\binaries\\amd64ret\\bin\\amd64\\\\msvcp140.amd64.pdb",
+      "signer": "CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+      "authenticode": "Valid",
+      "certificateThumbprint": "667BBA1E1F478221AA65DE4F75187A751B03A453"
+    },
+    {
+      "path": "bin/ogg-0.dll",
+      "component": "libogg",
+      "size": 34304,
+      "source": "sdk",
+      "inputSha256": "b2cb71da37ee649206e2dc6dbcb7401a542f0dfa301521e03b84ecd8e0d30e09",
+      "sha256": "5fd57bdbaf963cc00ba91bcd0bd8edcbfce79a03ad130e726b3072404175683a",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/opus-0.dll",
+      "component": "opus",
+      "size": 490496,
+      "source": "sdk",
+      "inputSha256": "2ed3a99bd764ea239d1d05bc2426760cae4c0320cedf0ba5c4a83b0d3e476e90",
+      "sha256": "abc01fda0797372ccd8aecfe5a17605d4951555eb0279c2784ab70490cff3cfb",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/orc-0.4-0.dll",
+      "component": "orc",
+      "size": 492544,
+      "source": "sdk",
+      "inputSha256": "5ff631a8a3117c112f7a82ecc02b24670444761445f6076ca5c5eb96fdae4caf",
+      "sha256": "c12531597526f926885ce962a72a95f0269d084ad732c7cdd5c53ac80fc5b87e",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/pcre2-8-0.dll",
+      "component": "pcre2",
+      "size": 348672,
+      "source": "sdk",
+      "inputSha256": "a20dd98a455b5bd6600e2114bac68dd974540a0b29b107b39448d5a103df5866",
+      "sha256": "c3fae4245e99b2622db95f057a589f8fb611853bd56924fe2fe5f49052bf5790",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/speex-1.dll",
+      "component": "speex",
+      "size": 174080,
+      "source": "sdk",
+      "inputSha256": "16203d7daf1010a41f15dd83863f62e89656f10f95c0dbdc7489d43586d0d0b2",
+      "sha256": "458729e38e7bfcaff8b65d77805c083473fc39eade1fc40f589069322d26f356",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/swresample-5.dll",
+      "component": "ffmpeg",
+      "size": 133632,
+      "source": "sdk",
+      "inputSha256": "58f851717d486a54e1c5443d07d3488ee2a346a59bc8d917ca7b286278bae887",
+      "sha256": "aa541b70effb272317b792c3fd4c5fc317cd039c83722ccbe5c1b5be98710dea",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "avutil-59.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/swscale-8.dll",
+      "component": "ffmpeg",
+      "size": 705536,
+      "source": "sdk",
+      "inputSha256": "1f80a2c972a9f1322bdc71fd0cb8a5fd8a295db76c7e35fb74d1e83be3894957",
+      "sha256": "e0b7fe846d98cf803f36f27f4ee09ed49fb6fd136995b8a3b3df3176c128ca03",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "avutil-59.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/vcruntime140.dll",
+      "component": "microsoft-vc143-crt",
+      "size": 124544,
+      "source": "vc",
+      "inputSha256": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066",
+      "sha256": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "kernel32.dll"
+      ],
+      "publicCodeView": "D:\\a\\_work\\1\\s\\binaries\\amd64ret\\bin\\amd64\\\\vcruntime140.amd64.pdb",
+      "signer": "CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+      "authenticode": "Valid",
+      "certificateThumbprint": "667BBA1E1F478221AA65DE4F75187A751B03A453"
+    },
+    {
+      "path": "bin/vcruntime140_1.dll",
+      "component": "microsoft-vc143-crt",
+      "size": 49792,
+      "source": "vc",
+      "inputSha256": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f",
+      "sha256": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "publicCodeView": "D:\\a\\_work\\1\\s\\binaries\\amd64ret\\bin\\amd64\\\\vcruntime140_1.amd64.pdb",
+      "signer": "CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+      "authenticode": "Valid",
+      "certificateThumbprint": "667BBA1E1F478221AA65DE4F75187A751B03A453"
+    },
+    {
+      "path": "bin/vorbis-0.dll",
+      "component": "libvorbis",
+      "size": 212992,
+      "source": "sdk",
+      "inputSha256": "5bc42b5d2e571e59d213a034ae55ba6da99e021c5a140b11f8c09a26985771aa",
+      "sha256": "871da0f487fea9271495f237f91802324cca1f624873889e241f8dea1ed7f134",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "kernel32.dll",
+        "ogg-0.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/vorbisenc-2.dll",
+      "component": "libvorbis",
+      "size": 568832,
+      "source": "sdk",
+      "inputSha256": "4437ffeff28456696521b0af04a2fcd402ecc988fc81f2dd3d4759cc1ac51f56",
+      "sha256": "8c9f2248e1332a24c5ffe74831cfad7e4b8adcf0ca45673a1ad86265f4f96f5e",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll",
+        "vorbis-0.dll"
+      ]
+    },
+    {
+      "path": "bin/wavpack.dll",
+      "component": "wavpack",
+      "size": 229888,
+      "source": "sdk",
+      "inputSha256": "8fa8130ceeccfc45bfe006e1d194920e51ed3339ca4a14c3b772ff61e2296fcb",
+      "sha256": "e07d6d8aee3164e6e034319106b62026a74cca069d7b1891abfb7df0984fcf31",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "bin/z-1.dll",
+      "component": "zlib",
+      "size": 93696,
+      "source": "sdk",
+      "inputSha256": "d8658da4c813cc6b616ad7bbe315c246929179ae5baa07ac8b76df89040b0fca",
+      "sha256": "da5c6e358dffe2c36add21075041107b815ec65d55f5215d370246992cc074ad",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstadpcmdec.dll",
+      "component": "gst-plugins-bad",
+      "size": 22528,
+      "source": "sdk",
+      "inputSha256": "19fea126c8c3f9f5104a5d2af53e86ecf8af8523e9859e84132bb0a0b0314bcf",
+      "sha256": "f009ae5e79be174dc080231de5d7ae78b50735d50159ecd1fb8b7bc9b1fa53c2",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "adpcmdec",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstaiff.dll",
+      "component": "gst-plugins-bad",
+      "size": 56832,
+      "source": "sdk",
+      "inputSha256": "d021cac2bde19169d1529aa6a048135f2c7d00e979e18daf22cf2697644bf0e7",
+      "sha256": "347c7ea712912190612c1e56ffa8da7fb237624cc165119f911950d312210480",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "intl-8.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "aiff",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstalaw.dll",
+      "component": "gst-plugins-good",
+      "size": 24576,
+      "source": "sdk",
+      "inputSha256": "068b0315e7d058a2dc69b79216dbc94f27d610927338b1475b04cc5561350631",
+      "sha256": "d0a3cc4bba2fcdfbff09cf18632ca444190040555792223020419dbab3244bc0",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "alaw",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstapetag.dll",
+      "component": "gst-plugins-good",
+      "size": 23552,
+      "source": "sdk",
+      "inputSha256": "b70fb9c96e0c5ef5c44308b7d326b5325cb197a71f98224451ee86419357981b",
+      "sha256": "aeae61c15406ce2eb1d19ce99b6ea4d283cf241c19463fdd7167285cf4e7c6f8",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "apetag",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstapp.dll",
+      "component": "gst-plugins-base",
+      "size": 13824,
+      "source": "sdk",
+      "inputSha256": "cda81fcd0e2ccba5a2158fa18767fc0d2a913b7d40374c964cc264b9c13df3a0",
+      "sha256": "16b83aa430b12a7bdc4e02e96ea4ddc5fe65c187c034d0c5b7cf37c29c861868",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "gstapp-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "app",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstasf.dll",
+      "component": "gst-plugins-ugly",
+      "size": 139776,
+      "source": "sdk",
+      "inputSha256": "db76aa062bb1e946bbf2407de1be392f188ff22b942270ab8c095f8b6978b44c",
+      "sha256": "f87d9f27a6b58e13cec66948c0b15824aee575e8726d3818be4eb17c6d192996",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gstriff-1.0-0.dll",
+        "gstrtp-1.0-0.dll",
+        "gstrtsp-1.0-0.dll",
+        "gstsdp-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "gstvideo-1.0-0.dll",
+        "intl-8.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "asf",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstasio.dll",
+      "component": "gst-plugins-bad",
+      "size": 143360,
+      "source": "sdk",
+      "inputSha256": "e9065c7757508169dc131fc6d02adb479ef6d5ad45a4c894a96d649138ea85f3",
+      "sha256": "66f33723dc3a74131a1c40732a6130396d080920ff7872b1df318c72a7c0f4ec",
+      "pe": true,
+      "imports": [
+        "advapi32.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "avrt.dll",
+        "cfgmgr32.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "msvcp140.dll",
+        "ole32.dll",
+        "user32.dll",
+        "vcruntime140.dll",
+        "vcruntime140_1.dll"
+      ],
+      "plugin": {
+        "name": "asio",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstaudioconvert.dll",
+      "component": "gst-plugins-base",
+      "size": 37888,
+      "source": "sdk",
+      "inputSha256": "71bd76c52365882682def7c093afad8f53ceaa8ec52d51c6c07acd5938287c84",
+      "sha256": "4e968681a58ec2664a7fb1ffc5d5a4d6cf3379c6ebba1190faac9b2846fb5ba8",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "audioconvert",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstaudioparsers.dll",
+      "component": "gst-plugins-good",
+      "size": 160256,
+      "source": "sdk",
+      "inputSha256": "bed04fee49d02934d44163fe9317d9304d0e7abcfde6359ae026afff4ba362af",
+      "sha256": "ffe89b78bfb307016c6cb3cf8830e286ef7ec6f0ab10edb7673e5ca7b4b3ed76",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "audioparsers",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstaudioresample.dll",
+      "component": "gst-plugins-base",
+      "size": 35840,
+      "source": "sdk",
+      "inputSha256": "690f4d32dc6b847b7f0f5dc2a9adbc3ac527b1d234bb1425c78f30d2af972511",
+      "sha256": "fb7ef50c3946fdb13cdd333a16857c4144c4ddf07c06e46a5a3812730666865c",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "audioresample",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstaudiotestsrc.dll",
+      "component": "gst-plugins-base",
+      "size": 67072,
+      "source": "sdk",
+      "inputSha256": "5b497f02914deec7f45f42ed132eb767f651cabd4255abb237823564da5d465e",
+      "sha256": "e82a6d4fde5e357109a74b480e552e96490f39b7dce03a9f4daae7fd87e79259",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "audiotestsrc",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstauparse.dll",
+      "component": "gst-plugins-good",
+      "size": 29696,
+      "source": "sdk",
+      "inputSha256": "3e2b59e7ed82de0364cb931116ef2c4341c1260fb620c71189fdf3294fabeecd",
+      "sha256": "451cfaa1e4a0f85d03466de7fd95d573bae451396849c4ed74e72f9d0a3f0498",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "auparse",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstautodetect.dll",
+      "component": "gst-plugins-good",
+      "size": 32256,
+      "source": "sdk",
+      "inputSha256": "67d073cb925eefa49e38d8ca096cea2b14c82a1678f1e5f915811a2e29270199",
+      "sha256": "8978ad257ce9000b7fcb17a421e3bbb6b5235a8b643cab738261d83627e85436",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "autodetect",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstavi.dll",
+      "component": "gst-plugins-good",
+      "size": 177664,
+      "source": "sdk",
+      "inputSha256": "b0a7b3764928c0b2f7776abd78871ee2d14d5ca23e775b9a6f67de3b8252d83c",
+      "sha256": "b407698db255173059de1e3a3210e1485c446975753598998c3d615785176430",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gstriff-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "gstvideo-1.0-0.dll",
+        "intl-8.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "avi",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstcoreelements.dll",
+      "component": "gstreamer",
+      "size": 434688,
+      "source": "sdk",
+      "inputSha256": "45ace495e62849a50ea2c9116fb8da2533b499ae34988ca8eff5a627fc48bf26",
+      "sha256": "55818ffaf4d104d452ddaba8c14fd4a8281fd804bcb2df0614dd7f03f5b573d0",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "coreelements",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstflac.dll",
+      "component": "gst-plugins-good",
+      "size": 67584,
+      "source": "sdk",
+      "inputSha256": "a815fdfe9937d9c42c5fb7cfc853b35a4c06c8ad1b1b33933d6568f39d04eda4",
+      "sha256": "07006be0b7df19914d5de5ce373ad80fbf1df53efd8bbc22a4dc08638542ecb4",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "flac-8.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "intl-8.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "flac",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstflv.dll",
+      "component": "gst-plugins-good",
+      "size": 166912,
+      "source": "sdk",
+      "inputSha256": "06182422d5d6268c9e5dedd211db89a2aa5fc5e32ee3259ec80802264c66272a",
+      "sha256": "ea12b72aa54a8d32b550c5f65590f5b05214f2d26fb892dc205e499b610c497e",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "gstvideo-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "flv",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstid3demux.dll",
+      "component": "gst-plugins-good",
+      "size": 20480,
+      "source": "sdk",
+      "inputSha256": "ec09ff11c27e35ea96639fa8633972f0d987728a3723d46676d79686718af5fd",
+      "sha256": "091d005c4ac34b47b575333b1512c1171d390e0158bafab498a3983e25894dc3",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "id3demux",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstisomp4.dll",
+      "component": "gst-plugins-good",
+      "size": 680960,
+      "source": "sdk",
+      "inputSha256": "4959e6f1f3ef01260dc9241abf4b17a8a0c9f5f464859cd5021586094b615042",
+      "sha256": "13a82d9d36cab4b313c256dbb2aed79fa4726f747592de73319b982175adf8ce",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gstriff-1.0-0.dll",
+        "gstrtp-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "gstvideo-1.0-0.dll",
+        "intl-8.dll",
+        "kernel32.dll",
+        "vcruntime140.dll",
+        "z-1.dll"
+      ],
+      "plugin": {
+        "name": "isomp4",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstlegacyrawparse.dll",
+      "component": "gst-plugins-bad",
+      "size": 28160,
+      "source": "sdk",
+      "inputSha256": "198b57762eba88fef40d85ac3fc75316bd546dc7a7e42d86d3b39a19415f143f",
+      "sha256": "c3e3436f5c138504d0ca79f260954e4eb64f5e49500028bf2c1262f18723043e",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gstvideo-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "legacyrawparse",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstlibav.dll",
+      "component": "gst-libav",
+      "size": 252928,
+      "source": "sdk",
+      "inputSha256": "a705f0438f8aa7584386b4d30c2bd922025461b844a648ebe86b51c8850f8c2d",
+      "sha256": "72cd607df19327c540a14f4a3e27ae6a6582d1778d3b9686de812eafefcc6bd0",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "avcodec-61.dll",
+        "avfilter-10.dll",
+        "avformat-61.dll",
+        "avutil-59.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gstvideo-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "libav",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstmatroska.dll",
+      "component": "gst-plugins-good",
+      "size": 344064,
+      "source": "sdk",
+      "inputSha256": "cf372400e42f56be2ee372d9c85b68c4fd017a52d71a1f2526d474645055ac7e",
+      "sha256": "b3ce03a051599ebe6daaa25994693c1678d04b845a5400b80eeb4b9aa4d1f069",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "bz2.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gstriff-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "gstvideo-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll",
+        "z-1.dll"
+      ],
+      "plugin": {
+        "name": "matroska",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstmpegtsdemux.dll",
+      "component": "gst-plugins-bad",
+      "size": 189952,
+      "source": "sdk",
+      "inputSha256": "edcb02d5ab01612566c0469373aa88686a44822b5d6ab4ad6d6701e82e628537",
+      "sha256": "1deb4081933112abe8e4c0c3823f16359da34d50566ff779d23269d9d19f473f",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstcodecparsers-1.0-0.dll",
+        "gstmpegts-1.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "mpegtsdemux",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstmpg123.dll",
+      "component": "gst-plugins-good",
+      "size": 29696,
+      "source": "sdk",
+      "inputSha256": "13237da778c80c95aea513289487592a22573f68df9dce9e4d024f2f084f0530",
+      "sha256": "a42d5b7488618544879a7027ec5251f297235cef8c4d446ce54c6e529c154f24",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "libmpg123-1.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "mpg123",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstmulaw.dll",
+      "component": "gst-plugins-good",
+      "size": 22528,
+      "source": "sdk",
+      "inputSha256": "3883d37f4fe7f4f8a79a588f0538eb063f36aa16b3d14431477912c18dcc4624",
+      "sha256": "39ea79a0b923d8ca45625f3df263ac77999115778d0417b79c81c24dae806297",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "mulaw",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstogg.dll",
+      "component": "gst-plugins-base",
+      "size": 229888,
+      "source": "sdk",
+      "inputSha256": "b460f48915721bf8cd36dc5ba5fdc672e0e63c4f02618b512c55d0c71f114dd7",
+      "sha256": "b95fc9eee4bfe27f2f39303c0327c95ea6812e27e243a3e17c374dffe6c7a166",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gstriff-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "intl-8.dll",
+        "kernel32.dll",
+        "ogg-0.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "ogg",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstopus.dll",
+      "component": "gst-plugins-base",
+      "size": 63488,
+      "source": "sdk",
+      "inputSha256": "5997942a2a7571b5468f13a4f16bd72bc55c6949739fd6daa91f02228eacbda7",
+      "sha256": "417beee001102826344891a9e475b2d910a24aa3bc00f7a14bba9ceed599fff5",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "kernel32.dll",
+        "opus-0.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "opus",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstopusparse.dll",
+      "component": "gst-plugins-bad",
+      "size": 22528,
+      "source": "sdk",
+      "inputSha256": "8eeaab25882242ca2b0bcb2360206542b18312bf6ae1c107b0c0124c38a3689f",
+      "sha256": "15c1e19f381cee2d863dc7d01082b1e65cdb874b16ab82f38553c478c286f73c",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "kernel32.dll",
+        "opus-0.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "opusparse",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstplayback.dll",
+      "component": "gst-plugins-base",
+      "size": 633856,
+      "source": "sdk",
+      "inputSha256": "af4a172b33c18dc5bd0838d12be25c3d85bd1f28d75f2c112397ac79e7b77a04",
+      "sha256": "b9deac2008e5c721f634c66af7514d2b4ddde2c62c2f289116f6e133eacc2e11",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gstvideo-1.0-0.dll",
+        "intl-8.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "playback",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstrawparse.dll",
+      "component": "gst-plugins-base",
+      "size": 66560,
+      "source": "sdk",
+      "inputSha256": "e2f5115361d55dfa3e7fbecde50bf6a92b0c24081a5ee444488467c4618d780f",
+      "sha256": "64f544843117efd9123b78e8321b5199dee0a6c118f89c191004e68a0bdbcaea",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gstvideo-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "rawparse",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstrealmedia.dll",
+      "component": "gst-plugins-ugly",
+      "size": 80384,
+      "source": "sdk",
+      "inputSha256": "d01aba3ce5ad448f4c963517552ce6693bf496c08d84fd7bc11732de41e572de",
+      "sha256": "6785e07eded0a823c6a15614cd9a44243212d4aac620e49cc53d26a8b4da1b46",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "realmedia",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstreplaygain.dll",
+      "component": "gst-plugins-good",
+      "size": 50176,
+      "source": "sdk",
+      "inputSha256": "3236f369207148991d40bf2caff66572693facb1afa2cad9eb4d9c920cf21d4e",
+      "sha256": "2f48af3b23416f84a923dc7e4e576a8a903a4bf644c935c6cbf0ae97fd908559",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "replaygain",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstspectrum.dll",
+      "component": "gst-plugins-good",
+      "size": 33792,
+      "source": "sdk",
+      "inputSha256": "09813dab37cb1b34e9f35a76f42da19ef7b343636b08e16c8df329d8a13c7cd9",
+      "sha256": "4a50400dcc513acca888a8564fdef7f62463f8aa8e01abd39bbdfe6e7f9c236e",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstfft-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "spectrum",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstspeex.dll",
+      "component": "gst-plugins-good",
+      "size": 41472,
+      "source": "sdk",
+      "inputSha256": "a9747d1d108a55c111502e315191ce879c14d468f7739839774ed7603ec68e0e",
+      "sha256": "d8cdc20bdbdc56d132bf5854e938e319ebfb01c9b4da78839fa05e0edecbe71d",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "kernel32.dll",
+        "speex-1.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "speex",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gsttypefindfunctions.dll",
+      "component": "gst-plugins-base",
+      "size": 138240,
+      "source": "sdk",
+      "inputSha256": "71e8adcb7c9d68fdf3a31a6bbbcb39540d3a5aec1be4e8be2d9d1e04fddd1a52",
+      "sha256": "fa8b7b5b833a1bcce604b8d0aca0b35150d8c1251279fce0338b0873a7943420",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "gio-2.0-0.dll",
+        "glib-2.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "typefindfunctions",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstvolume.dll",
+      "component": "gst-plugins-base",
+      "size": 51712,
+      "source": "sdk",
+      "inputSha256": "b0b7e30b424e6250bb13dc3f1355f10eaed9757b4aadea32b16b105548c359b4",
+      "sha256": "1d97cfca9e8940678ebc2bb3fa81418727b3896ba84b9a36fe3de188df7cac2d",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "orc-0.4-0.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "volume",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstvorbis.dll",
+      "component": "gst-plugins-base",
+      "size": 60416,
+      "source": "sdk",
+      "inputSha256": "a9960e7e9f333516c9e1321b1f647fae4cb73fab91ca8a79378c2ab5132f3ed8",
+      "sha256": "96dc3167203d0bb2cb44b4618b5e4f3f1bc5a4dca540575c163ddaac2f24e150",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gsttag-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll",
+        "vorbis-0.dll",
+        "vorbisenc-2.dll"
+      ],
+      "plugin": {
+        "name": "vorbis",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstwasapi.dll",
+      "component": "gst-plugins-bad",
+      "size": 92160,
+      "source": "sdk",
+      "inputSha256": "9729d1f2ecc57c8851cb7b1f90f720201034a03b9e57d75d083d41ff85d69f1d",
+      "sha256": "c063ccfa7d9016c7d6b2c394c2dfc6a4316fd74087aa569707bf2e538a5d14fd",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "ole32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "wasapi",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstwavpack.dll",
+      "component": "gst-plugins-good",
+      "size": 47616,
+      "source": "sdk",
+      "inputSha256": "4ea7b45d27b09cfa0799c8a8b41d1ce283225aa1cb138816d298f54c12669b85",
+      "sha256": "1de5a13f337cc9bb21fb7746dd17240da3101e8245a73982bd77b32ae60513eb",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "intl-8.dll",
+        "kernel32.dll",
+        "vcruntime140.dll",
+        "wavpack.dll"
+      ],
+      "plugin": {
+        "name": "wavpack",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "lib/gstreamer-1.0/gstwavparse.dll",
+      "component": "gst-plugins-good",
+      "size": 64000,
+      "source": "sdk",
+      "inputSha256": "40037d06d078f66fb5a702f09f4a9027bb038152d6475fa21d7dee736cfe0d88",
+      "sha256": "a8cf707fbd000e0064269f18f2122470acb6702d46ff0e8ea1b104ca63643887",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstpbutils-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "gstriff-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "wavparse",
+        "license": "LGPL"
+      }
+    },
+    {
+      "path": "libexec/gstreamer-1.0/gst-plugin-scanner.exe",
+      "component": "gstreamer",
+      "size": 13824,
+      "source": "sdk",
+      "inputSha256": "4d494bc05fc46e1e68217a5e17651b161d06729c1ab6b4401223eab140d7673f",
+      "sha256": "3daaec0f26a2ca5fcd00aaea32581302bb452c82e1707aa4502e53854b39a986",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ]
+    },
+    {
+      "path": "share/licenses/bzip2/LICENSE",
+      "component": "bzip2",
+      "size": 1896,
+      "source": "sdk",
+      "inputSha256": "c6dbbf828498be844a89eaa3b84adbab3199e342eb5cb2ed2f0d4ba7ec0f38a3",
+      "sha256": "c6dbbf828498be844a89eaa3b84adbab3199e342eb5cb2ed2f0d4ba7ec0f38a3"
+    },
+    {
+      "path": "share/licenses/bzip2/README-LICENSE-INFO.txt",
+      "component": "bzip2",
+      "size": 284,
+      "source": "sdk",
+      "inputSha256": "113ff0fe944e9fcde2a88665cb8fb1d0e0237dead23543e5345319fef799e3ec",
+      "sha256": "113ff0fe944e9fcde2a88665cb8fb1d0e0237dead23543e5345319fef799e3ec"
+    },
+    {
+      "path": "share/licenses/ffmpeg/LGPL-2.1-or-later.txt",
+      "component": "ffmpeg",
+      "size": 26530,
+      "source": "sdk",
+      "inputSha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+      "sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551"
+    },
+    {
+      "path": "share/licenses/ffmpeg/README-LICENSE-INFO.txt",
+      "component": "ffmpeg",
+      "size": 298,
+      "source": "sdk",
+      "inputSha256": "c788091cac387a11dcd8043e95739fedb72fafca05b6c0153543f6e068f170fb",
+      "sha256": "c788091cac387a11dcd8043e95739fedb72fafca05b6c0153543f6e068f170fb"
+    },
+    {
+      "path": "share/licenses/flac/COPYING.Xiph",
+      "component": "flac",
+      "size": 1509,
+      "source": "sdk",
+      "inputSha256": "12600ea1a7affcbf469bd0d8b2cd725e4167114a2ee834b88f5d2857bfd7ddbf",
+      "sha256": "12600ea1a7affcbf469bd0d8b2cd725e4167114a2ee834b88f5d2857bfd7ddbf"
+    },
+    {
+      "path": "share/licenses/flac/README-LICENSE-INFO.txt",
+      "component": "flac",
+      "size": 276,
+      "source": "sdk",
+      "inputSha256": "bf8a42cca8c73381f9c03e218f3650b58be2d0011e8c35e5ac2e7695ed5dd4ca",
+      "sha256": "bf8a42cca8c73381f9c03e218f3650b58be2d0011e8c35e5ac2e7695ed5dd4ca"
+    },
+    {
+      "path": "share/licenses/flac/bins/GPL-2.0-or-later.txt",
+      "component": "flac",
+      "size": 18092,
+      "source": "sdk",
+      "inputSha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
+      "sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643"
+    },
+    {
+      "path": "share/licenses/flac/bins/README-LICENSE-INFO.txt",
+      "component": "flac",
+      "size": 283,
+      "source": "sdk",
+      "inputSha256": "617a441b6940b6ccc645522347e0f7e62c912812878c553c6c5dde121a280632",
+      "sha256": "617a441b6940b6ccc645522347e0f7e62c912812878c553c6c5dde121a280632"
+    },
+    {
+      "path": "share/licenses/glib/LGPL-2.0-or-later.txt",
+      "component": "glib",
+      "size": 25383,
+      "source": "sdk",
+      "inputSha256": "b7993225104d90ddd8024fd838faf300bea5e83d91203eab98e29512acebd69c",
+      "sha256": "b7993225104d90ddd8024fd838faf300bea5e83d91203eab98e29512acebd69c"
+    },
+    {
+      "path": "share/licenses/glib/README-LICENSE-INFO.txt",
+      "component": "glib",
+      "size": 298,
+      "source": "sdk",
+      "inputSha256": "a20dde5819b97ebc8c16bf8dc81748b1cb9fd318c4e17da63916eea1a47c5aa1",
+      "sha256": "a20dde5819b97ebc8c16bf8dc81748b1cb9fd318c4e17da63916eea1a47c5aa1"
+    },
+    {
+      "path": "share/licenses/gst-plugins-bad-1.0/LGPL-2.0-or-later.txt",
+      "component": "gst-plugins-bad",
+      "size": 25383,
+      "source": "sdk",
+      "inputSha256": "b7993225104d90ddd8024fd838faf300bea5e83d91203eab98e29512acebd69c",
+      "sha256": "b7993225104d90ddd8024fd838faf300bea5e83d91203eab98e29512acebd69c"
+    },
+    {
+      "path": "share/licenses/gst-plugins-bad-1.0/README-LICENSE-INFO.txt",
+      "component": "gst-plugins-bad",
+      "size": 332,
+      "source": "sdk",
+      "inputSha256": "edd921488e2940ee287c3be595b982b3231e87a968ed267f1c558d1ca19b2719",
+      "sha256": "edd921488e2940ee287c3be595b982b3231e87a968ed267f1c558d1ca19b2719"
+    },
+    {
+      "path": "share/licenses/gst-plugins-base-1.0/LGPL-2.0-or-later.txt",
+      "component": "gst-plugins-base",
+      "size": 25383,
+      "source": "sdk",
+      "inputSha256": "b7993225104d90ddd8024fd838faf300bea5e83d91203eab98e29512acebd69c",
+      "sha256": "b7993225104d90ddd8024fd838faf300bea5e83d91203eab98e29512acebd69c"
+    },
+    {
+      "path": "share/licenses/gst-plugins-base-1.0/README-LICENSE-INFO.txt",
+      "component": "gst-plugins-base",
+      "size": 298,
+      "source": "sdk",
+      "inputSha256": "a20dde5819b97ebc8c16bf8dc81748b1cb9fd318c4e17da63916eea1a47c5aa1",
+      "sha256": "a20dde5819b97ebc8c16bf8dc81748b1cb9fd318c4e17da63916eea1a47c5aa1"
+    },
+    {
+      "path": "share/licenses/gstreamer-1.0/LGPL-2.0-or-later.txt",
+      "component": "gstreamer",
+      "size": 25383,
+      "source": "sdk",
+      "inputSha256": "b7993225104d90ddd8024fd838faf300bea5e83d91203eab98e29512acebd69c",
+      "sha256": "b7993225104d90ddd8024fd838faf300bea5e83d91203eab98e29512acebd69c"
+    },
+    {
+      "path": "share/licenses/gstreamer-1.0/README-LICENSE-INFO.txt",
+      "component": "gstreamer",
+      "size": 298,
+      "source": "sdk",
+      "inputSha256": "a20dde5819b97ebc8c16bf8dc81748b1cb9fd318c4e17da63916eea1a47c5aa1",
+      "sha256": "a20dde5819b97ebc8c16bf8dc81748b1cb9fd318c4e17da63916eea1a47c5aa1"
+    },
+    {
+      "path": "share/licenses/libffi/LICENSE",
+      "component": "libffi",
+      "size": 1132,
+      "source": "sdk",
+      "inputSha256": "0f4d7a0bfb83c37465d42dc305f124189196cc0cc2cc8d6f8461103682aebbc5",
+      "sha256": "0f4d7a0bfb83c37465d42dc305f124189196cc0cc2cc8d6f8461103682aebbc5"
+    },
+    {
+      "path": "share/licenses/libffi/README-LICENSE-INFO.txt",
+      "component": "libffi",
+      "size": 284,
+      "source": "sdk",
+      "inputSha256": "113ff0fe944e9fcde2a88665cb8fb1d0e0237dead23543e5345319fef799e3ec",
+      "sha256": "113ff0fe944e9fcde2a88665cb8fb1d0e0237dead23543e5345319fef799e3ec"
+    },
+    {
+      "path": "share/licenses/libogg/COPYING",
+      "component": "libogg",
+      "size": 1466,
+      "source": "sdk",
+      "inputSha256": "d2ab5758336489da61c12cc5bb757da5339c4ae9001f9bb0562b4370249af814",
+      "sha256": "d2ab5758336489da61c12cc5bb757da5339c4ae9001f9bb0562b4370249af814"
+    },
+    {
+      "path": "share/licenses/libogg/README-LICENSE-INFO.txt",
+      "component": "libogg",
+      "size": 284,
+      "source": "sdk",
+      "inputSha256": "301699ef9f8d0ea820af5f0feb2f38485189fafd854f2f3af09fae210631f809",
+      "sha256": "301699ef9f8d0ea820af5f0feb2f38485189fafd854f2f3af09fae210631f809"
+    },
+    {
+      "path": "share/licenses/libvorbis/COPYING",
+      "component": "libvorbis",
+      "size": 1470,
+      "source": "sdk",
+      "inputSha256": "ec1815db59fcd302846df949d7424876cb2e2dc5ed1606c5fb0b36787b1cf43a",
+      "sha256": "ec1815db59fcd302846df949d7424876cb2e2dc5ed1606c5fb0b36787b1cf43a"
+    },
+    {
+      "path": "share/licenses/libvorbis/README-LICENSE-INFO.txt",
+      "component": "libvorbis",
+      "size": 284,
+      "source": "sdk",
+      "inputSha256": "301699ef9f8d0ea820af5f0feb2f38485189fafd854f2f3af09fae210631f809",
+      "sha256": "301699ef9f8d0ea820af5f0feb2f38485189fafd854f2f3af09fae210631f809"
+    },
+    {
+      "path": "share/licenses/mingw-runtime/LGPL-2.1-or-later.txt",
+      "component": "mingw-runtime",
+      "size": 26530,
+      "source": "sdk",
+      "inputSha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+      "sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551"
+    },
+    {
+      "path": "share/licenses/mingw-runtime/README-LICENSE-INFO.txt",
+      "component": "mingw-runtime",
+      "size": 285,
+      "source": "sdk",
+      "inputSha256": "e0d2808861812e4819e0bd7e477a5249a0844c7535b5eada63a3f4fa44ab9550",
+      "sha256": "e0d2808861812e4819e0bd7e477a5249a0844c7535b5eada63a3f4fa44ab9550"
+    },
+    {
+      "path": "share/licenses/mingw-runtime/bins/GPL-2.0-or-later.txt",
+      "component": "mingw-runtime",
+      "size": 18092,
+      "source": "sdk",
+      "inputSha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
+      "sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643"
+    },
+    {
+      "path": "share/licenses/mingw-runtime/bins/README-LICENSE-INFO.txt",
+      "component": "mingw-runtime",
+      "size": 283,
+      "source": "sdk",
+      "inputSha256": "617a441b6940b6ccc645522347e0f7e62c912812878c553c6c5dde121a280632",
+      "sha256": "617a441b6940b6ccc645522347e0f7e62c912812878c553c6c5dde121a280632"
+    },
+    {
+      "path": "share/licenses/mpg123/LGPL-2.1-or-later.txt",
+      "component": "mpg123",
+      "size": 26530,
+      "source": "sdk",
+      "inputSha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+      "sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551"
+    },
+    {
+      "path": "share/licenses/mpg123/README-LICENSE-INFO.txt",
+      "component": "mpg123",
+      "size": 298,
+      "source": "sdk",
+      "inputSha256": "c788091cac387a11dcd8043e95739fedb72fafca05b6c0153543f6e068f170fb",
+      "sha256": "c788091cac387a11dcd8043e95739fedb72fafca05b6c0153543f6e068f170fb"
+    },
+    {
+      "path": "share/licenses/opus/COPYING",
+      "component": "opus",
+      "size": 1945,
+      "source": "sdk",
+      "inputSha256": "01e1167d54a096d123cf6dfbbeb19587278845c6481d2d66d545669846079551",
+      "sha256": "01e1167d54a096d123cf6dfbbeb19587278845c6481d2d66d545669846079551"
+    },
+    {
+      "path": "share/licenses/opus/README-LICENSE-INFO.txt",
+      "component": "opus",
+      "size": 284,
+      "source": "sdk",
+      "inputSha256": "301699ef9f8d0ea820af5f0feb2f38485189fafd854f2f3af09fae210631f809",
+      "sha256": "301699ef9f8d0ea820af5f0feb2f38485189fafd854f2f3af09fae210631f809"
+    },
+    {
+      "path": "share/licenses/orc/COPYING",
+      "component": "orc",
+      "size": 3124,
+      "source": "sdk",
+      "inputSha256": "4f5dabb1b44bb6fc5cd53820b1f103147ad61b395a57903991325bd1b85d97bf",
+      "sha256": "4f5dabb1b44bb6fc5cd53820b1f103147ad61b395a57903991325bd1b85d97bf"
+    },
+    {
+      "path": "share/licenses/orc/README-LICENSE-INFO.txt",
+      "component": "orc",
+      "size": 284,
+      "source": "sdk",
+      "inputSha256": "301699ef9f8d0ea820af5f0feb2f38485189fafd854f2f3af09fae210631f809",
+      "sha256": "301699ef9f8d0ea820af5f0feb2f38485189fafd854f2f3af09fae210631f809"
+    },
+    {
+      "path": "share/licenses/pcre2/LICENCE",
+      "component": "pcre2",
+      "size": 3477,
+      "source": "sdk",
+      "inputSha256": "87d884eceb7fc54611470ce9f74280d28612b0c877adfc767e9676892a638987",
+      "sha256": "87d884eceb7fc54611470ce9f74280d28612b0c877adfc767e9676892a638987"
+    },
+    {
+      "path": "share/licenses/pcre2/README-LICENSE-INFO.txt",
+      "component": "pcre2",
+      "size": 284,
+      "source": "sdk",
+      "inputSha256": "9913b6a29b67d9b640680d4d5edf4138d86a09c1949a7309113df2342da9faa2",
+      "sha256": "9913b6a29b67d9b640680d4d5edf4138d86a09c1949a7309113df2342da9faa2"
+    },
+    {
+      "path": "share/licenses/proxy-libintl/LGPL-2.0-or-later.txt",
+      "component": "proxy-libintl",
+      "size": 25383,
+      "source": "sdk",
+      "inputSha256": "b7993225104d90ddd8024fd838faf300bea5e83d91203eab98e29512acebd69c",
+      "sha256": "b7993225104d90ddd8024fd838faf300bea5e83d91203eab98e29512acebd69c"
+    },
+    {
+      "path": "share/licenses/proxy-libintl/README-LICENSE-INFO.txt",
+      "component": "proxy-libintl",
+      "size": 298,
+      "source": "sdk",
+      "inputSha256": "a20dde5819b97ebc8c16bf8dc81748b1cb9fd318c4e17da63916eea1a47c5aa1",
+      "sha256": "a20dde5819b97ebc8c16bf8dc81748b1cb9fd318c4e17da63916eea1a47c5aa1"
+    },
+    {
+      "path": "share/licenses/speex/COPYING",
+      "component": "speex",
+      "size": 1773,
+      "source": "sdk",
+      "inputSha256": "2654a4264b2bfe298dedc508748d140111840c315cc8eb646a3a68c13fa75b01",
+      "sha256": "2654a4264b2bfe298dedc508748d140111840c315cc8eb646a3a68c13fa75b01"
+    },
+    {
+      "path": "share/licenses/speex/README-LICENSE-INFO.txt",
+      "component": "speex",
+      "size": 284,
+      "source": "sdk",
+      "inputSha256": "301699ef9f8d0ea820af5f0feb2f38485189fafd854f2f3af09fae210631f809",
+      "sha256": "301699ef9f8d0ea820af5f0feb2f38485189fafd854f2f3af09fae210631f809"
+    },
+    {
+      "path": "share/licenses/wavpack/COPYING",
+      "component": "wavpack",
+      "size": 1561,
+      "source": "sdk",
+      "inputSha256": "1703dd391c9b422910287add8483a27d9bead0b0b5ccd6d5017e995a7192b3e2",
+      "sha256": "1703dd391c9b422910287add8483a27d9bead0b0b5ccd6d5017e995a7192b3e2"
+    },
+    {
+      "path": "share/licenses/wavpack/README-LICENSE-INFO.txt",
+      "component": "wavpack",
+      "size": 284,
+      "source": "sdk",
+      "inputSha256": "301699ef9f8d0ea820af5f0feb2f38485189fafd854f2f3af09fae210631f809",
+      "sha256": "301699ef9f8d0ea820af5f0feb2f38485189fafd854f2f3af09fae210631f809"
+    },
+    {
+      "path": "share/licenses/zlib/README",
+      "component": "zlib",
+      "size": 5317,
+      "source": "sdk",
+      "inputSha256": "d106dcdb2a0b3087cb3a2380b9f00a0bbadc7eb835cd80408f94a2d78d69727d",
+      "sha256": "d106dcdb2a0b3087cb3a2380b9f00a0bbadc7eb835cd80408f94a2d78d69727d"
+    },
+    {
+      "path": "share/licenses/zlib/README-LICENSE-INFO.txt",
+      "component": "zlib",
+      "size": 283,
+      "source": "sdk",
+      "inputSha256": "bbc65991985c32b3a182f239c04a77af29c39ac0594a2b3d1085337abc043d7b",
+      "sha256": "bbc65991985c32b3a182f239c04a77af29c39ac0594a2b3d1085337abc043d7b"
+    }
+  ]
+}

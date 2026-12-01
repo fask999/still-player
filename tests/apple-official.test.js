@@ -15,8 +15,6 @@ const {spawnSync} = require('node:child_process');
 const {createOfficialAppleMusicService, createNativeOfficialHost, detectRuntime} = require('../src/main/apple-official-web');
 const {createAppleMusicService} = require('../src/main/apple-music');
 const {createPlaybackCoordinator} = require('../src/main/playback-coordinator');
-const {createPlaybackContextService} = require('../src/main/playback-context');
-const {createHandlers} = require('../src/main/ipc-handlers');
 const bridgeSource = fs.readFileSync(path.join(__dirname, '..', 'native', 'apple-host', 'official-bridge.js'), 'utf8');
 const deferred = () => {let resolve; const promise = new Promise(done => {resolve = done;}); return {promise, resolve};};
 const fixtureSong = (id = 'fixture-song-1', extra = {}) => ({id, type: 'songs', attributes: {
@@ -164,8 +162,7 @@ function albumFixture({modes = false, restoreOrder = true} = {}) {
 
 test('official album browses catalog pages, starts the exact duplicate occurrence and displays the real ordered SDK queue', async t => {
   const f = albumFixture(), service = serviceFor(f);
-  const panel = createPlaybackContextService({apple: service, pageSize: 2});
-  t.after(() => {panel.close(); return service.close();});
+  t.after(() => service.close());
   await service.initialize(); await service.authorize();
   assert.equal(service.status().capabilities.albumPlayback, true);
   const first = await service.library({kind: 'album-songs', id: libraryAlbumId});
@@ -179,10 +176,9 @@ test('official album browses catalog pages, starts the exact duplicate occurrenc
   assert.equal(f.calls[0][1].startPlaying, false);
   assert.deepEqual(Array.from(f.calls[0][1].items, track => track.id), ['fixture-A', 'fixture-B', 'fixture-B', 'fixture-C']);
   assert.deepEqual(f.calls[1], ['changeToMediaAtIndex', 2]);
-  const queued = await panel.read('apple');
-  assert.equal(queued.status, 'ready'); assert.equal(queued.currentIndex, 2);
-  assert.deepEqual(queued.items.map(item => item.trackId), ['fixture-A', 'fixture-B', 'fixture-B', 'fixture-C']);
-  assert.notEqual(queued.items[1].key, queued.items[2].key);
+  const queued = await service.getQueue();
+  assert.equal(queued.position, 2);
+  assert.deepEqual(queued.items.map(item => item.id), ['fixture-A', 'fixture-B', 'fixture-B', 'fixture-C']);
   const previous = await service.previous();
   assert.equal(previous.queuePosition, 1); assert.equal(previous.currentTrackId, 'fixture-B');
   const next = await service.next();
@@ -294,33 +290,31 @@ test('a repeated next snapshots the live album after the cancelled SDK skip phys
   } finally {release.resolve();}
 });
 
-test('official playback order is routed through IPC, reads Apple enum values and preserves the selected real queue', async t => {
+test('official playback order reads Apple enum values and preserves the selected real queue', async t => {
   const f = albumFixture({modes: true}), apple = serviceFor(f), hints = [];
   const cancel = f.host.cancelPending;
   f.host.cancelPending = options => {hints.push(options); return cancel(options);};
-  const handler = createHandlers({apple, library: {list: async () => ({tracks: [], playlists: [], folders: []})},
-    foobar: {getState: async () => ({available: false, state: 'stopped'}), stop: async () => {}, releaseOutput: async () => ({released: true})}});
   t.after(() => apple.close()); await apple.initialize(); await apple.authorize();
-  const playing = await handler['player:play']({source: 'apple', id: 'fixture-C', kind: 'songs', album: {id: libraryAlbumId, index: 3}});
-  assert.equal(playing.controlsReady, true);
-  assert.deepEqual(playing.playbackOrders.map(mode => mode.id), [0, 1, 2, 3, 4, 5]);
+  const playing = await apple.play(albumSelection('fixture-C', 3));
+  assert.equal(playing.state, 'playing');
+  assert.equal(playing.currentTrackId, 'fixture-C');
+  assert.deepEqual(apple.status().playbackOrders.map(mode => mode.id), [0, 1, 2, 3, 4, 5]);
   assert.deepEqual(playing.playbackOrder, {id: 0, name: '顺序'});
-  const apply = (state, id) => handler['player:order']({source: 'apple', generation: state.generation, id});
-  const repeat = await apply(playing, 1);
+  const repeat = await apple.setOrder(1);
   assert.equal(repeat.playbackOrder.id, 1); assert.equal(f.music.repeatMode, 2);
   assert.equal(repeat.currentTrackId, 'fixture-C'); assert.equal(repeat.queuePosition, 3); assert.equal(repeat.outputMuted, false);
-  assert.equal(hints.at(-1).preservePlaybackPermission, true);
-  const wrapped = await handler['player:next']({});
+  assert.deepEqual(hints, []);
+  const wrapped = await apple.next();
   assert.equal(wrapped.queuePosition, 0); assert.equal(wrapped.currentTrackId, 'fixture-A');
-  const shuffled = await apply(wrapped, 4);
+  const shuffled = await apple.setOrder(4);
   assert.equal(shuffled.playbackOrder.id, 4); assert.equal(f.music.shuffleMode, 1); assert.equal(shuffled.queuePosition, 0);
-  const actual = await handler['player:context']({source: 'apple'});
-  assert.deepEqual(actual.items.map(item => item.trackId), ['fixture-A', 'fixture-C', 'fixture-B', 'fixture-B']);
-  const single = await apply(shuffled, 5);
+  const actual = await apple.getQueue();
+  assert.deepEqual(actual.items.map(item => item.id), ['fixture-A', 'fixture-C', 'fixture-B', 'fixture-B']);
+  const single = await apple.setOrder(5);
   assert.equal(single.playbackOrder.id, 5); assert.equal(f.music.repeatMode, 1);
-  const ordered = await apply(single, 0);
+  const ordered = await apple.setOrder(0);
   assert.equal(ordered.playbackOrder.id, 0); assert.equal(f.music.shuffleMode, 0);
-  assert.deepEqual((await handler['player:context']({source: 'apple'})).items.map(item => item.trackId), ['fixture-A', 'fixture-B', 'fixture-B', 'fixture-C']);
+  assert.deepEqual((await apple.getQueue()).items.map(item => item.id), ['fixture-A', 'fixture-B', 'fixture-B', 'fixture-C']);
   assert.deepEqual(f.calls.map(call => call[0]), ['setQueue', 'changeToMediaAtIndex', 'next']);
 });
 

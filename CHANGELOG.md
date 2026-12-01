@@ -1,37 +1,109 @@
-# 更新记录
+# 更新日志（CHANGELOG）
 
-## 1.1.2 — 2026-11-22
 
-- 更新曲库、沉浸播放页和播放栏。搜索可一键清空，排序与播放顺序使用自定义菜单，睡眠定时器在设置入口显示状态。
-- 调整音频与设置面板、快捷键录入和歌词操作，改善键盘操作及小窗口下的可用性。
-- 修复本地导入、CUE 子曲与播放队列切换中的状态同步问题，完善播放内核和 Apple Music 网页宿主的关闭、恢复与重连。
+## Windows Hi-Fi 候选
 
-从旧版升级时，先关闭 STILL，卸载旧程序，再运行 1.1.2 安装包。曲库、设置、登录状态和专属播放内核保留在 `%LOCALAPPDATA%\STILL`。
+- 增加音频工具，可分析 WAV／FLAC、比较样本、按曲目或专辑测量，并在具备读回能力的独占输出上进行 ABX。
+- 针对明确的 WASAPI 设备与解码采样率保存固定 SRC 规则。增加曲目／专辑响度和真峰保护，在信号页显示应用处理与实际驱动提交。
+- 已核验输出可播放 DSF 与未压缩 DFF，支持独占 DoP 或匹配硬件驱动的原生 ASIO。应用偏好可关闭，普通 PCM 在转换前拦截已有 DoP 载波。
 
-## 1.1.1 — 2026-11-18
 
-- 将播放源连接状态、本地播放内核的准备进度及相关重试入口移入左下角的 **音频与设置**，释放曲库页面空间。
-- 收起本地播放内核设置后，状态更新会保持面板收起，重新打开 **音频与设置** 可再次查看。
 
-## 1.0.1 — 2026-11-01
+本文件记录 **STILL · 静室**（当前基线版本 `1.1.3`）的历次变更。后续每次项目修改均应同步补充至本日志。
 
-- Runtime：单一入口先安装异常边界与有界脱敏日志；保留真实 POST/body fence，限制调用准入与关闭路径，增加只读轮询恢复和 reader 崩溃冷却。受审 launcher 管理 owned Job 生命周期，输出策略迁到严格校验的数据文件；移除未使用的 Apple/Cider 研究入口。
-- Data：损坏索引先保全原字节，持久化失败回滚并报告只读状态；库更新改为受影响 DTO 的 delta，避免 readiness 长持有完整快照。公共获取与缓存有界，手动正文按需读取并受 8 MiB 序列化预算 LRU 约束，磁盘绑定/偏移不被淘汰；cold/commit 全 JSON 暂态不属于全应用 RAM 承诺。MusicBrainz contact 默认留空并由用户配置。
-- UI：接入 snapshot/delta 的 streamId/sequence 去重与重同步；封面更新保留无关 DOM、焦点和滚动，搜索去抖并取消陈旧视图任务。收紧 detached image pool，补 roving 键盘行为与状态公告，清理 CSS 优先级并保留既有最终状态规则。
-- 建立源码 Git 保护，保存未交付 WIP，并恢复有精确哈希证据的已交付源码作为整改起点。
-- 排除私有数据、后端、认证资料、工具链和大型生成物；保留必要运行时与许可。
-- 新增基础 ESLint 检查与固定依赖、固定 action 提交的源码 CI。
-- 将私有后端基线集中到严格校验的受审 JSON，新增只生成未批准候选的维护工具；保留原供应链与安装/回滚门禁。
-- 将原生测试改为显式集成入口，新增测试 worker 的真实进程与网络 guard，并用 DI 保留 CLI 参数拒绝覆盖。
-- 集中输出策略和受审后端 launcher 的原始资产 SHA，精确复制与复核打包文件；保护 metadata 写入的硬链接、路径身份与异步完成边界。
-- 独立记录频谱 client 修订，保留原 native 交付与旧后端迁移证明，记录实际生效的 client 源码。
-- 正常 owned 关闭且相关任务 drain 后接入有界封面回收；恢复副本存在或状态未知时保守跳过。已有文件身份见证改用原始 BigInt，公开 JSON 不泄露 BigInt。
-- 遗留 library seed stage 在独立完整备份与闭态核验后实际清理，独立后验通过：移除 93 个文件和 2 个空目录，源库与 92 个已提交封面的字节和身份保留。
+---
 
-源码验证限于编译产物静态核对和 DI/合成回归；stage 清理另有独立实际执行与后验记录。未执行真实 Win32 Job/宿主/播放器、音频或 GUI 验收，也未运行实际打包。云端 CI 按具体提交单独报告，不能以本地通过代替。
+## [未发布] - 2026-11-28
 
-保留已知库损坏/reset 恢复副本时，封面 GC 跨重启保守跳过；孤立缓存可持续占空间，须用户有意归档/移除恢复副本后才恢复受限回收。
+### 移除 Apple Music 集成
 
-## 1.0.0
+- 移除主进程与原生 WebView2 Host（`apple-music.js`、`apple-official-web.js`、`apple-diagnostics.js`、`apple-artwork.js`、`native/apple-host/`）及渲染层浏览界面（`apple-browse.js`、`#sourceApple`、`#appleNavigation`、`#appleTopActions`、`#appleContent`），应用收敛为纯本地 Hi-Fi 播放器。
+- 保留本地 MusicBrainz / Cover Art Archive 在线封面代理，迁移为 `online-artwork.js` 与 `still-online-art://` 协议；将共享玻璃下拉控件（`createGlassSelect`）样式与浮层标识迁移为 `glassSelect` / `.still-select*` / `--z-select-popover`。
+- 移除已冗余的左侧 `.source-rail` 边栏，改为全宽极简顶栏（字标与波形徽标置左，`#audioButton` 音频与设置按钮移至右上角操作区及沉浸页右上角操作栏）。
 
-先前交付的目录包版本。历史验证与本轮整改结果分别记录。
+### Hi-Fi 本地播放后端
+
+- 系统共享输出保留原生 PCM 精度，频谱在独立分支转成浮点。应用端仅在协商需要时重采样，并使用 GStreamer 最高质量档位。
+- 相邻同源 CUE 分轨在同一管线内衔接。兼容的 FLAC 和 PCM WAV 文件在同一输出内续播，并滚动补充候选轨。队列、定位和来源切换按实际播放进度核验。
+- 音频设置新增实时信号路径，分别显示解码 PCM、应用输出 PCM、数字音量和可核验的端点格式。
+
+### 后端修复（GStreamer 本地播放）
+
+- Windows WASAPI 独占按解码 PCM 的原采样率、有效位深和声道布局打开设备。支持无损容器调整与双声道 DAC 的等电平单声道播放。设备不接受精确格式时显示错误。
+- 修复独占输出忽略本地音量的问题。100% 保留原样本值，0% 提交静音。已设置的本地音量随应用重启恢复，实时频谱处理独立的 PCM 副本。
+- 成功从曲尾回拖后，按新片段的曲终信号结束播放。到达当前片段末尾时，等待音频输出和频谱分支都结束，再续播或释放输出。
+- 连续点击上一首或下一首会按顺序切歌，停止可以取消排队操作。本地切歌与 Apple Music 的后台读回独立进行。取消中的状态保留实际占用的输出，等释放后恢复最后确认的曲目信息。播放控制复用已核验的状态，每次少读一轮本地与 Apple Music。
+- 进度条、方向键和歌词行携带本次播放的标识。曲库中同一首歌连续播放时，也能拒绝上一次播放发来的定位请求。
+- 系统默认输出的 12 轨连播和手动切歌验证中，设备枚举由 13 次减至 1 次。刷新未改动的外置 CUE 时复用已保存的时长，测试中两份 WAV 音源的元数据打开次数由 2 次减至 0 次。
+- **对标 foobar2000 重构 Windows WASAPI 独占与共享音频引擎**（`still-wasapi-exclusive.hpp`、`prepare-gstreamer-wasapi2.ps1`、`build-gstreamer-windows.ps1`、`still-gstreamer.c`、`gst-output.c`、`gst-output.h`、`gst-media-source.c`）：
+  - **独占事件周期与流标志对齐**：将 WASAPI 独占 Event 模式缓冲周期从硬编码 `40 ms` 改为按 `IAudioClient::GetDevicePeriod` 默认硬件周期协商，移除独占模式下非法的 `AUDCLNT_STREAMFLAGS_NOPERSIST`，补齐 `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` 128 字节硬件对齐重试，以及 Intel SST / RME ADI-2 Pro（Push `100 ms`）与 FOSTEX（Event `50 ms`）设备兼容分支。
+  - **无损线格式协商与跨分段拼接**：按 `PCM 32/32 → 32/24 → 24/24 → 16/16` 优先级协商 `WAVEFORMATEXTENSIBLE`，修复 `S32LE`/`F64LE` 与无掩码多声道协商失败问题；恢复独占暂存缓冲跨分段拼接与瞬态 `S_FALSE` 保留机制，消除定位或恢复播放后半包补零造成的断音与电流声。
+  - **零丢帧暂停恢复与高精度硬件时钟**：独占与共享模式暂停仅调用 `IAudioClient::Stop()`（非跳转清空时不调用 `Reset()`），消除暂停恢复丢帧与静音预填；修复 `exact_sink_gain` 激活时暂停调音量误触发 `FLUSH | ACCURATE` 重定位的问题；引入 `IAudioClock::GetPosition` + QPC 亚毫秒插值时钟，修复共享模式 `delay() == 0` 与独占模式阶梯时钟抖动。
+  - **15 ms 正弦 S 曲线音量渐变、反规格化刷新与实时线程优化**：引入 `15 ms` 正弦平滑音量渐变消除调音爆音，启用 `_controlfp_s(_DN_FLUSH)` 消除静音尾段反规格化浮点尖峰，将 TPDF 抖动严格限制在 `≤ 24-bit` 量化路径（`100%` 音量保持 100% 比特精确透传）；共享模式接入 `IAudioStreamVolume`；环形缓冲扩容至 `1000 ms`，渲染线程启用 `Pro Audio` MMCSS + `TIME_CRITICAL`，关闭独占播放期 `15 ms` `monitor_timer` 轮询改用 `2000 ms` 超时看门狗，并将 `appsrc` 块大小提升至 `64 KB`、解码队列扩容至 `64 buffers / 400 ms`（重新编译部署 `still-gstreamer.exe` 与 `gstwasapi2.dll`）。
+
+### 前端修复（`resources/app/src/renderer/`）
+
+#### 修复（Fixed）
+- **Apple Music 骨架屏崩溃**：将 `trackMode`、`albumMode` 提升至 `createApp` 顶层作用域，修复 Apple Music 加载骨架屏时触发 `ReferenceError: albumMode is not defined`（`app.js`）。
+- **窄屏响应式布局回归**：将 `@media(min-width:1450px)`、`@media(max-width:1100px)`、`@media(max-width:900px)`、`@media(max-width:720px)` 恢复至 Obsidian Gallery 基础样式之后，修复窄屏下顶栏高度被锁死 `64px` 及搜索框/内边距被覆盖的问题（`room.css`）。
+- **按钮禁用状态被覆盖**：`button()` 在异步点击回调执行期间追踪显式 `.disabled` 写入，防止 `finally` 误将回调中主动禁用的按钮重新启用（`app.js`）。
+- **进度条值被旧 `max` 截断**：`updatePlayer()` 改为先设置 `#seek.max` 再设置 `#seek.value`（`app.js`）。
+- **频谱淡出除零 / `NaN`**：修复 `createSpectrumController` 淡出衰减公式在边界时间下可能产生 `NaN` 或越界值的问题（`glass.js`）。
+- **外观取色器空指针**：为 `appearanceControls` 全部事件回调添加空值判断，避免弹窗关闭后原生取色器事件抛出 `TypeError`（`glass.js`）。
+- **桌面控制兜底区块缺失**：修复 `section(title, ...children)` 忽略子元素导致未启用桌面控制时提示文案不渲染的问题（`features.js`）。
+- **弹窗/输入竞态与重复提交**：
+  - 修复 Apple 新建歌单与本地歌单命名弹窗双回车重复提交及 `result.item?.title` 空值读取（`app.js`、`features.js`）。
+  - 为 `#appleRefresh`、`#appleCollectionRefresh`、`importMusic`、`refreshLibrary` 增加并发防重入守卫（`app.js`）。
+  - 修复快速连按 `ArrowLeft`/`ArrowRight` 跳转互相覆盖的问题（累计目标并校验当前曲目身份）及全局 `Space` 与 `#lyricsScroll` 的按键冲突（`app.js`）。
+  - 修复 `showAudioSettings` 输出设备选择在弹窗关闭后的竞态与 `readAppleGenres()` 永久缓存空数组的问题（`app.js`、`features.js`）。
+  - 修复 `syncSortControl()` 读取 `opt.getAttribute('value')` 及 `openDialog`/`closeDialog` 对 `closeContextMenu` 的空安全防护（`app.js`）。
+  - 修复 `dac-authorization.js` 过期的 `dac:list` 覆盖最新列表问题，改用 `app.tryInvoke` 展示真实后端错误信息，并在 `finally` 中守卫 `current()`（`dac-authorization.js`）。
+  - 修复 `backend-setup.js` 显式操作错误与复制目录反馈被紧随其后的 `refresh()` 立即覆盖的问题（`backend-setup.js`）。
+  - 修复 `desktop-controls.js` 设置弹窗关闭后侧栏定时停止徽标不更新以及打开面板时每秒重复重建计时器的问题（`desktop-controls.js`）。
+  - 修复 `library-state.js` 增量更新原地修改旧快照 `tracks` 数组的问题（`library-state.js`）。
+- **搜索无结果误弹出导入按钮**：将导入按钮显示条件由 `.content:has(.empty)` 改为 `.content.is-library-empty`（`app.js`、`room.css`）。
+
+#### 性能与内存泄漏优化（Performance & Stability）
+- **播放高频 tick 降载**：`updatePlayer()` 新增纯进度更新快速路径，跳过冗余的连接状态、`JSON.stringify`、`updateControlAvailability()` 与 `glass.playerChanged()` 调用，并将曲目查找改为 O(1) 的 `libraryStore.getTrack()`（`app.js`、`glass.js`）。
+- **歌词同步与渲染优化**：
+  - `timeline.lineIndex()` 对有序歌词改用二分查找（`timeline.js`）。
+  - 移除 `activeLine < 0` 时 60fps 重复 `syncLyricProximity()`；逐词歌词缓存 `--word-progress` 跳过无变化写入；逐行歌词改为按下一句时间边界定时触发并在页面隐藏时暂停（`features.js`）。
+  - 退出沉浸页时清空 `#cabinQueueBody`、`#sleeveNeighbors` 并取消未完成的曲目分片渲染，防止旧封面残留或后台继续加载（`app.js`、`features.js`）。
+- **观察器与生命周期清理**：
+  - `clearContent()` 自动 `disconnect()` `attachSlidingPill`（`ResizeObserver`）和 `createGlassSelect`（`MutationObserver`，同步支持 `<fieldset disabled>` 与 `CSS.escape`）（`app.js`）。
+  - 各渲染模块新增 `dispose()`，`bootstrap.js` 在 `pagehide`/`beforeunload` 统一释放监听、定时器与 IPC 订阅，启动后清空 `window.StillModules`（`app.js`、`features.js`、`glass.js`、`desktop-controls.js`、`backend-setup.js`、`bootstrap.js`）。
+- **GPU 与资源占用优化**：
+  - 频谱条改为直接更新量化 `transform: scaleY(...)` 并跳过未变化频段；移除无效的 `document.body` `--playback-fraction` 写入与已隐藏侧栏 `renderRail()` DOM 构建（`glass.js`、`features.js`）。
+  - 沉浸页背景图改为仅在沉浸模式按需加载，并在淡出结束后释放旧图层 `<img>`（`glass.js`）。
+  - 将 `moonlit-lake-v1.png` 限定至 `.listening:not(.has-cover-backdrop) .ambient-room::before` 惰性加载；移除隐藏态悬停按钮的 `backdrop-filter` 并清理死选择器（`room.css`）。
+- **安全与体验增强**：收紧 `isSafeCoverUrl()`（校验 64 位哈希封面文件名与 `data:image/` 2 MB 上限）；校验并钳制歌词字号/行高 CSS 变量；持久化 Apple 搜索历史并记住本地视图滚动位置；复用 `zhCollator` 并缓存专辑/艺术家分组（`app.js`、`features.js`）。
+
+#### 可访问性（Accessibility）
+- 提升非当前句歌词及译文对比度（主文本 `rgba(244,245,248,.52)`、译文 `rgba(232,235,242,.48)`）（`room.css`）。
+- 为设置页标签补齐 WAI-ARIA（`role="tabpanel"`、`aria-controls`、`aria-labelledby`、roving `tabIndex`）与方向键/`Home`/`End` 键盘导航（`features.js`）。
+- 对话框关闭后恢复焦点至触发元素，`Escape` 优先关闭右键菜单，右键菜单关联 `aria-labelledby`（`app.js`）。
+- 为 `index.html` 中带 `aria-label` 的容器补齐语义 `role`（`img`/`region`/`group`）（`index.html`）。
+
+#### 四阶段深度优化与架构重构（Round 2）
+- **第 1 批（缺陷与生命周期修复）**：
+  - 修复进出听音页与指针点击 `.track-play`/`.lyric-line` 劫持键盘焦点的问题，`Space` 稳定控制播放/暂停、`ArrowLeft`/`ArrowRight` 稳定快进快退，同时保留键盘 `Enter`/`Space` 激活与 Roving Tabindex 导航（`app.js`、`features.js`、`index.html`、`room.css`）。
+  - 修复后台元数据封面增量更新（`revision` 不变）后 `groupCache` 未失效导致切页丢失新封面的问题（`app.js`）。
+  - 退出听音页即刻释放 `#coverBackdropA/B/C` 全屏背景图层，并为跨淡入淡出 `transitionend` 增加 `opacity` 校验与 800ms 兜底回收（`glass.js`、`features.js`）。
+  - 为 `createGlassSelect` 与 `attachSlidingPill` 补齐 `dispose()`，修复设置弹窗反复开关造成的 `scopedObservers` 与分离 DOM 泄漏（`app.js`、`desktop-controls.js`）。
+  - 修复点击歌词跳转未恢复自动跟随、`offsetWrites` 已落盘条目未驱逐、重叠时间戳歌词行（双路径 `prefixMaxEnd`）高亮断档、搜索/排序未重置 `scrollTop`、`commitPlaybackOrder` 强转 ID 类型、以及 `desktop-controls` 空闲定时器/双订阅/Shift+标点热键录制问题（`timeline.js`、`features.js`、`app.js`、`desktop-controls.js`、`glass.js`）。
+- **第 2 批（渲染管线、GPU 降载与大曲库性能）**：
+  - 底栏频谱由 96 个 DOM 节点重构为单个 HiDPI `<canvas class="spectrum-canvas">`，缓存主题色并在单次 2D 绘制中按播放进度精确裁切着色，消除每帧 `getComputedStyle` 与 DOM 样式重算（`glass.js`、`room.css`、`app.js`）。
+  - 听音页背景封面改为 `160×160` 离屏 `<canvas>` 一次性预模糊，移除隐藏态弹层/气泡的常驻 `backdrop-filter`，并将静态环境背景转换为 `moonlit-lake-v1.webp`（`1.81 MB → 53.8 KB`，体积缩减 `97%`）（`glass.js`、`room.css`、`assets/moonlit-lake-v1.webp`）。
+  - 本地大曲库（`> 120` 首）引入视口虚拟滚动、容器级事件委托、大专辑/艺术家网格 `rAF` 可取消分片渲染与 O(1) 当前曲目索引查找；优化 `#seek` 悬停矩形缓存、`syncLyricProximity` O(1) 邻近行更新与无闪烁 `cover()` 占位切换（`app.js`、`features.js`、`cover-pool.js`）。
+- **第 3 批（核心听歌交互与产品体验升级）**：
+  - 新增本地专辑快捷菜单与集合详情溢出操作（整张播放/全部加入临时队列/全部添加到播放列表），支持本地曲目表 `Ctrl/Meta/Shift` 多选悬浮批处理栏与歌单详情委托拖拽排序（含并发变更过期保护）（`app.js`、`features.js`、`room.css`）。
+  - 底栏新增快捷队列（`#footerQueueButton`）、实时音频输出提示入口（`#footerAudioOutput`）、音量滚轮微调、点击时长切换剩余时间，以及 `M` 静音、`L` 听音页、`Ctrl+←/→` 切歌、`↑/↓` 音量快捷键、定位当前播放曲目与搜索结果计数；移除歌词页右上角快捷工具栏（译文开关、`±0.1s` 偏移微调、搜索歌词图标）以及封面下方的歌词来源文字（`#lyricsSource`）与「官网」按钮（`#appleOfficialLyrics`），减少界面文字干扰（相关功能仍在「歌词设置」中提供）（`app.js`、`features.js`、`index.html`、`room.css`、`styles.css`）。
+  - `notify()` 支持消息队列、未读错误保护、悬停暂停与点击关闭；统一全站磨砂玻璃 `data-tooltip` 气泡并修复 `900px` 顶栏折行右侧留白、`720px` 矮横屏听音布局及弹层 `5px` 滚动条一致性（`app.js`、`room.css`、`index.html`）。
+- **第 4 批（架构减债、模块解耦与单测闭环）**：
+  - 拆分巨型 `app.js`（缩减约 `26%` 行数），独立抽取封面缓存池 `cover-pool.js`、统一弹层管理与键盘交互原语 `popover.js`（含单次 `Escape` 冒泡隔离）及 Apple Music 浏览模块 `apple-browse.js`（`index.html`、`bootstrap.js`、`app.js`）。
+  - 清理未加载遗留文件（`backend-setup.js`、`dac-authorization.js`、`dac-authorization.css`）与死代码（`renderRail`、隐藏 `.lyric-timing-controls`、遗留 `#appleConfigure`/`#ciderPrerequisite`），在 `room.css` 建立 `:root` 层级与磨砂令牌并去除三层历史覆盖冗余样式（`room.css`、`styles.css`、`media-enhancements.css`、`glass.js`、`features.js`）。
+
+#### 验证（Verification）
+- 使用应用内置 Node 运行时（`ELECTRON_RUN_AS_NODE=1 Still.exe`，Node v24.22.1）执行全量 10 个渲染层模块与 4 个测试套件语法检查：14/14 全部通过。
+- 执行新增渲染层全量单元与集成回归测试套件（`tests/renderer/batch1-fixes.test.js`、`batch2-perf.test.js`、`batch3-ux.test.js`、`batch4-arch.test.js`）：**83/83 全部通过**（0 失败，0 跳过）。
+- 使用无头 Edge CDP 在 `360×640` 至 `1600×960` 共 6 档视口下复核布局与计算样式：零横向溢出（`horizontalOverflow === false`）。

@@ -24,6 +24,10 @@
     const modifiers = /^(control|ctrl|alt|shift)$/i, prefix = parts.slice(0, -1);
     return prefix.every(part => modifiers.test(part)) && prefix.some(part => /^(control|ctrl|alt)$/i.test(part)) && !modifiers.test(parts[parts.length - 1]);
   }
+  const CODE_PUNCTUATION = Object.freeze({
+    Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\',
+    Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/', Backquote: '`'
+  });
   function acceleratorFromEvent(event) {
     if (!event || event.metaKey || !(event.ctrlKey || event.altKey)) return '';
     const key = String(event.key || ''), code = String(event.code || '');
@@ -35,7 +39,8 @@
     else if (code === 'Space' || key === ' ') main = 'Space';
     else if (/^Arrow(Up|Down|Left|Right)$/.test(key)) main = key.slice(5);
     else if (['Home', 'End', 'PageUp', 'PageDown', 'Insert'].includes(key)) main = key;
-    else if (key.length === 1 && /^[a-z0-9\-=[\];',./`]$/i.test(key)) main = key.toUpperCase();
+    else if (Object.hasOwn(CODE_PUNCTUATION, code)) main = CODE_PUNCTUATION[code];
+    else if (key.length === 1 && /^[a-z0-9\-=[\]\\;',./`]$/i.test(key)) main = key.toUpperCase();
     if (!main) return '';
     const parts = [];
     if (event.ctrlKey) parts.push('Control');
@@ -46,44 +51,57 @@
     return validHotkey(value) ? value : '';
   }
   let railBadgeTimer = null, railBadgeDeadline = 0;
+  function stopRailSleepBadge() {
+    if (railBadgeTimer != null) { clearInterval(railBadgeTimer); railBadgeTimer = null; }
+    railBadgeDeadline = 0;
+  }
+  function setAudioButtonTooltip(audioButton, text) {
+    audioButton.dataset.tooltip = text;
+    audioButton.setAttribute('aria-label', text);
+    if (audioButton.hasAttribute('title')) audioButton.removeAttribute('title');
+  }
   function updateRailSleepBadge(timer, remainingSeconds) {
     const badge = document.getElementById?.('sleepTimerBadge');
     const audioButton = document.getElementById?.('audioButton');
     if (!badge || !audioButton) return;
-    if (railBadgeTimer != null) { clearInterval(railBadgeTimer); railBadgeTimer = null; }
     const armed = timer?.status === 'armed' && remainingSeconds > 0;
     const firing = timer?.status === 'firing';
     badge.hidden = !armed && !firing;
     if (!armed && !firing) {
-      railBadgeDeadline = 0;
-      audioButton.title = '音频与设置';
+      stopRailSleepBadge();
+      setAudioButtonTooltip(audioButton, '音频与设置');
       return;
     }
     if (firing) {
-      railBadgeDeadline = 0;
-      audioButton.title = '音频与设置 · 定时停止执行中';
+      stopRailSleepBadge();
+      setAudioButtonTooltip(audioButton, '音频与设置 · 定时停止执行中');
       return;
     }
-    railBadgeDeadline = Date.now() + remainingSeconds * 1000;
+    const nextDeadline = Date.now() + remainingSeconds * 1000;
     const paint = () => {
       const left = Math.max(0, Math.ceil((railBadgeDeadline - Date.now()) / 1000));
       if (left <= 0) {
         badge.hidden = true;
-        audioButton.title = '音频与设置';
-        if (railBadgeTimer != null) { clearInterval(railBadgeTimer); railBadgeTimer = null; }
+        setAudioButtonTooltip(audioButton, '音频与设置');
+        stopRailSleepBadge();
         return;
       }
       const mins = Math.floor(left / 60), secs = String(left % 60).padStart(2, '0');
       badge.hidden = false;
-      audioButton.title = `音频与设置 · 定时停止剩余 ${mins}:${secs}`;
+      setAudioButtonTooltip(audioButton, `音频与设置 · 定时停止剩余 ${mins}:${secs}`);
     };
+    const reuseTimer = railBadgeTimer != null && Math.abs(nextDeadline - railBadgeDeadline) < 1500;
+    railBadgeDeadline = nextDeadline;
     paint();
-    railBadgeTimer = setInterval(paint, 1000);
+    if (!reuseTimer) {
+      if (railBadgeTimer != null) clearInterval(railBadgeTimer);
+      railBadgeTimer = setInterval(paint, 1000);
+    }
   }
-  function create({bridge = window.still, onError, isCurrent = () => true} = {}) {
+  function create({app = null, bridge = window.still, onError, isCurrent = () => true} = {}) {
     let host = null, root = null, view = null, state = null, unsubscribe = null, interval = null;
     let generation = 0, eventVersion = 0, refreshVersion = 0, pending = false, timerAnchor = 0, timerRemaining = 0;
-    let subscriptionToken = null, intervalToken = null;
+    let subscriptionToken = null, intervalToken = null, visibilityListener = null;
     let feedback = '';
     function current(token) {
       if (token !== generation || !root) return false;
@@ -91,6 +109,24 @@
       try { active = isCurrent() === true; } catch (_) { /* Treat a stale host as closed. */ }
       if (!active) dispose();
       return active;
+    }
+    function stopPanelTimer() {
+      intervalToken = null;
+      if (interval != null) { clearInterval(interval); interval = null; }
+    }
+    function syncPanelTimer() {
+      const shouldRun = Boolean(root && state?.sleepTimer?.status === 'armed' && document.hidden !== true);
+      if (!shouldRun) { stopPanelTimer(); return; }
+      if (interval != null) return;
+      const token = {}; intervalToken = token;
+      interval = setInterval(() => {
+        if (intervalToken !== token) return;
+        if (document.hidden === true || state?.sleepTimer?.status !== 'armed') {
+          stopPanelTimer();
+          return;
+        }
+        renderTimer();
+      }, 1000);
     }
     function report(error, token) {
       if (!current(token)) return;
@@ -103,7 +139,9 @@
       state = value;
       timerRemaining = Math.max(0, Number(value.sleepTimer?.remainingSeconds) || 0);
       timerAnchor = Date.now();
+      updateRailSleepBadge(value.sleepTimer || {}, timerRemaining);
       render();
+      syncPanelTimer();
     }
     async function refresh(token) {
       const request = ++refreshVersion, seen = eventVersion;
@@ -164,6 +202,7 @@
         const option = element('option', '', label); option.value = value; preset.append(option);
       }
       presetLabel.append(preset);
+      const presetGlass = app?.createGlassSelect?.(preset) || null;
       const minutesLabel = element('label', 'desktop-controls__field', '分钟（1–1440）');
       const minutes = element('input'); minutes.type = 'number'; minutes.min = '1'; minutes.max = '1440'; minutes.step = '1'; minutes.value = '30'; minutesLabel.append(minutes);
       preset.addEventListener('change', () => { if (current(token) && preset.value) minutes.value = preset.value; });
@@ -215,7 +254,7 @@
       shortcuts.append(element('p', 'desktop-controls__note', '单个快捷键启用失败时，其他播放器功能仍可使用。'));
       content.append(shortcuts);
       const feedbackNode = element('p', 'desktop-controls__feedback'); feedbackNode.setAttribute('role', 'alert'); panel.append(feedbackNode);
-      return {panel, content, availability, power, powerStatus, media, mediaStatus, preset, minutes, start, cancel, timerStatus, enable, shortcutRows, feedbackNode};
+      return {panel, content, availability, power, powerStatus, media, mediaStatus, preset, presetGlass, minutes, start, cancel, timerStatus, enable, shortcutRows, feedbackNode};
     }
     function renderTimer() {
       if (!current(generation) || !view || !state) return;
@@ -223,10 +262,8 @@
       if (timer.status === 'armed') {
         const remaining = Math.max(0, Math.ceil(timerRemaining - (Date.now() - timerAnchor) / 1000));
         view.timerStatus.textContent = remaining > 0 ? `距离定时停止约 ${Math.floor(remaining / 60)} 分 ${String(remaining % 60).padStart(2, '0')} 秒。` : '等待定时停止状态更新…';
-        updateRailSleepBadge(timer, remaining);
       } else {
         view.timerStatus.textContent = message(timerMessages[timer.status] || '未设置定时停止。', timer.error);
-        updateRailSleepBadge(timer, 0);
       }
     }
     function render() {
@@ -237,6 +274,7 @@
       view.content.hidden = !state?.available;
       view.power.input.checked = !!prefs.preventSleep; view.media.input.checked = !!prefs.systemMediaControls; view.enable.input.checked = !!prefs.globalShortcutsEnabled;
       for (const input of [view.power.input, view.media.input, view.enable.input, view.preset, view.minutes, view.start]) input.disabled = !writable;
+      view.presetGlass?.sync?.();
       view.cancel.disabled = !writable || !['armed', 'firing'].includes(state?.sleepTimer?.status);
       view.powerStatus.textContent = message(powerMessages[state?.power?.status] || '状态未知。', state?.power?.error);
       view.mediaStatus.textContent = message(mediaMessages[state?.media?.status] || '状态未知。', state?.media?.error);
@@ -250,11 +288,15 @@
       }
       view.feedbackNode.textContent = feedback;
       renderTimer();
+      syncPanelTimer();
     }
     function mount(container) {
       if (!container || typeof container.replaceChildren !== 'function') throw new TypeError('A container is required');
       generation++; pending = false; state = null; feedback = ''; refreshVersion++;
+      stopPanelTimer();
+      view?.presetGlass?.dispose?.();
       if (root) root.remove();
+      root = host = view = null;
       host = container; view = createView(); root = view.panel; host.replaceChildren(root);
       if (!unsubscribe && typeof bridge?.on === 'function') {
         const token = {}; subscriptionToken = token;
@@ -262,17 +304,26 @@
         if (subscriptionToken !== token) { if (typeof result === 'function') result(); return; }
         unsubscribe = typeof result === 'function' ? result : () => {};
       }
-      if (interval == null) {
-        const token = {}; intervalToken = token;
-        interval = setInterval(() => { if (intervalToken === token) renderTimer(); }, 1000);
+      if (!visibilityListener && typeof document?.addEventListener === 'function') {
+        visibilityListener = () => {
+          if (!current(generation)) return;
+          syncPanelTimer();
+          if (document.hidden !== true && state?.sleepTimer?.status === 'armed') renderTimer();
+        };
+        document.addEventListener('visibilitychange', visibilityListener);
       }
       render(); if (current(generation)) void refresh(generation);
     }
     function dispose() {
       generation++; refreshVersion++; pending = false;
-      subscriptionToken = intervalToken = null;
+      subscriptionToken = null;
       if (unsubscribe) { unsubscribe(); unsubscribe = null; }
-      if (interval != null) { clearInterval(interval); interval = null; }
+      stopPanelTimer();
+      if (visibilityListener && typeof document?.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', visibilityListener);
+      }
+      visibilityListener = null;
+      view?.presetGlass?.dispose?.();
       if (root) root.remove();
       root = host = view = state = null;
     }
@@ -282,11 +333,42 @@
     if (!app || typeof app.$ !== 'function') throw new TypeError('An app with a dialog is required');
     const dialog = app.$('dialog');
     if (!dialog || typeof dialog.addEventListener !== 'function') throw new TypeError('A dialog is required');
-    let ownerCurrent = null, disposed = false;
+    let ownerCurrent = null, disposed = false, mountedListener = null;
     const active = () => {
       try { return typeof ownerCurrent === 'function' && ownerCurrent() === true; } catch (_) { return false; }
     };
-    const controller = create({bridge, onError, isCurrent: active});
+    const moduleBridge = {
+      invoke: (...args) => bridge.invoke(...args),
+      on(channel, listener) {
+        if (channel !== 'desktop' || typeof listener !== 'function') {
+          return typeof bridge?.on === 'function' ? bridge.on(channel, listener) : () => {};
+        }
+        mountedListener = listener;
+        return () => {
+          if (mountedListener === listener) mountedListener = null;
+        };
+      }
+    };
+    const controller = create({app, bridge: moduleBridge, onError, isCurrent: active});
+    const syncBadge = value => {
+      if (disposed || !value || typeof value !== 'object') return;
+      updateRailSleepBadge(value.sleepTimer || {}, Math.max(0, Number(value.sleepTimer?.remainingSeconds) || 0));
+    };
+    const onDesktopEvent = value => {
+      if (disposed || !value || typeof value !== 'object') return;
+      if (mountedListener && active()) {
+        mountedListener(value);
+        return;
+      }
+      if (mountedListener) controller.dispose();
+      syncBadge(value);
+    };
+    const moduleUnsub = typeof bridge?.on === 'function' ? bridge.on('desktop', onDesktopEvent) : null;
+    if (typeof bridge?.invoke === 'function') {
+      Promise.resolve(bridge.invoke('desktop:status', {})).then(value => {
+        if (!disposed && !mountedListener) syncBadge(value);
+      }, () => {});
+    }
     const close = () => { if (!active()) { controller.dispose(); ownerCurrent = null; } };
     dialog.addEventListener('close', close);
     function render({current} = {}) {
@@ -300,9 +382,11 @@
     function dispose() {
       if (disposed) return;
       disposed = true; ownerCurrent = null; controller.dispose();
+      if (typeof moduleUnsub === 'function') moduleUnsub();
+      stopRailSleepBadge();
       dialog.removeEventListener('close', close);
     }
     return Object.freeze({render, dispose});
   }
-  window.STILLDesktopControls = Object.freeze({create, createModule});
+  window.STILLDesktopControls = Object.freeze({create, createModule, stopRailSleepBadge});
 })();

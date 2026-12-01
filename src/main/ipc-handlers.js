@@ -1,17 +1,24 @@
 'use strict';
 const path = require('node:path');
 const fs = require('node:fs/promises');
+const {randomUUID} = require('node:crypto');
+const {createMediaFileReader} = require('./media-file-safety');
 const {createPlaybackCoordinator} = require('./playback-coordinator');
-const {createPlaybackContextService} = require('./playback-context');
+const {createPlaybackContextService, canonicalPlaybackContextPath} = require('./playback-context');
 const {dataFields, readOwn} = require('./dac-identity');
 const RECOVERY_READ_CHANNELS = new Set(['app:bootstrap', 'app:window', 'app:openDataFolder', 'app:restoreInfo', 'app:exportDiagnostics',
-  'app:safeOwnedExitStatus', 'source:status', 'apple:status', 'library:list', 'settings:get', 'player:state', 'player:context', 'player:spectrum',
+  'app:safeOwnedExitStatus', 'source:status', 'library:list', 'settings:get', 'player:state', 'player:context', 'player:spectrum',
   'queue:list', 'audio:outputs', 'audio:details', 'backend:setupStatus', 'desktop:status', 'dac:list']);
 const READ_ONLY_MESSAGE = '安全退出尚未完成；当前仅保留只读状态与诊断，播放和更改操作已关闭。请查看诊断后再次退出。';
-function commandAvailability(channel, {fatal = false, shuttingDown = false, readOnly = false} = {}) {
+function commandAvailability(channel, {fatal = false, shuttingDown = false, readOnly = false} = {}, {payload, canRequestSafeOwnedExit} = {}) {
   if (fatal || shuttingDown) return {ok: false, error: '应用正在安全退出，命令已关闭。'};
-  if (readOnly && !RECOVERY_READ_CHANNELS.has(channel)) return {ok: false, error: READ_ONLY_MESSAGE};
-  return {ok: true};
+  if (!readOnly || RECOVERY_READ_CHANNELS.has(channel)) return {ok: true};
+  if (channel === 'app:safeOwnedExit' && typeof canRequestSafeOwnedExit === 'function') {
+    try {
+      if (canRequestSafeOwnedExit(validateSafeOwnedExitPayload(payload, true).selectionToken) === true) return {ok: true};
+    } catch { /* An invalid or stale selection cannot leave the read-only gate. */ }
+  }
+  return {ok: false, error: READ_ONLY_MESSAGE};
 }
 function validateSafeOwnedExitPayload(payload, requireSelection = false) {
   const value = payload === undefined ? {} : record(payload);
@@ -25,15 +32,6 @@ function validateSafeOwnedExitPayload(payload, requireSelection = false) {
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(token)) throw new Error('请重新查询并选择可安全退出的遗留后台。');
   return {selectionToken: token};
 }
-// Native start/session/failure cleanup passed independent code review. Enable
-// only actual official-session capabilities; account/full-song playback remains
-// unverified and Apple queue is still disabled below.
-const APPLE_PLAYBACK_MAINTENANCE = false;
-const APPLE_SOURCE = Object.freeze({id: 'apple', name: 'Apple Music', provider: 'official-web', status: 'unavailable', available: false,
-  message: 'Apple Music 官方网页尚未连接。此入口使用官网自己的登录与播放流程；当前尚未验证登录后的曲库和全曲播放。',
-  reasonCodes: Object.freeze(['official-web-host-unavailable', 'protected-playback-unverified']),
-  capabilities: Object.freeze({library: false, playback: false, authorize: false})});
-
 function record(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Command payload must be an object');
   return value;
@@ -65,52 +63,19 @@ function validateDiagnosticLayout(value) {
   return result;
 }
 function registerApplicationSchemes(protocol) {
-  protocol.registerSchemesAsPrivileged(['still-cover', 'still-apple-art'].map(scheme => ({scheme,
+  protocol.registerSchemesAsPrivileged(['still-cover', 'still-online-art'].map(scheme => ({scheme,
     privileges: {standard: true, secure: true, supportFetchAPI: true}})));
 }
 function isTrustedApplicationSender(event, mainWindow, expectedUrl) {
   const contents = mainWindow?.webContents;
   return Boolean(contents && event.sender === contents && event.senderFrame === contents.mainFrame && event.senderFrame.url === expectedUrl);
 }
-function createLyricsTrackResolver({library, apple}) {
-  const own = (value, key) => {
-    if (!value || typeof value !== 'object') return undefined;
-    try {return Object.getOwnPropertyDescriptor(value, key)?.value;} catch {return undefined;}
-  };
-  const publicText = value => typeof value === 'string' ? value.slice(0, 500).replace(/[\u0000-\u001f\u007f]/g, '').trim() : '';
-  return async trackId => {
-    if (typeof trackId !== 'string') return null;
-    if (!trackId.startsWith('apple:')) return library.getTrack(trackId);
-    const key = /^apple:(songs|library-songs):([A-Za-z0-9._-]{1,200})$/.exec(trackId);
-    const lookup = own(apple, 'lookupMetadata');
-    if (!key || typeof lookup !== 'function') return null;
-    const metadata = lookup.call(apple, {id: key[2], kind: key[1]});
-    if (own(metadata, 'id') !== key[2] || own(metadata, 'type') !== key[1] || own(metadata, 'source') !== 'apple') return null;
-    const title = publicText(own(metadata, 'title'));
-    if (!title) return null;
-    const value = own(metadata, 'duration');
-    return {id: trackId, type: key[1], source: 'apple', subsong: 0, title,
-      artist: publicText(own(metadata, 'artist')), album: publicText(own(metadata, 'album')),
-      duration: typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null};
-  };
+function createLyricsTrackResolver({library}) {
+  return async trackId => typeof trackId === 'string' ? library.getTrack(trackId) : null;
 }
-function canonical(file) { return path.resolve(file).replaceAll('\\', '/').toLowerCase(); }
-function createAppleAdapter(apple) {
-  const methods = ['getState', 'play', 'cancelPending', 'pause', 'resume', 'stop', 'seek', 'setVolume', 'setOrder', 'releaseOutput', 'next', 'previous'];
-  const adapter = Object.fromEntries(methods.filter(name => typeof apple[name] === 'function').map(name => [name, apple[name].bind(apple)]));
-  adapter.toggle = async context => {
-    const state = await apple.getState(); context.check();
-    return state.state === 'playing' ? apple.pause() : apple.resume();
-  };
-  return adapter;
-}
-function unavailableAppleService(message = APPLE_SOURCE.message) {
-  const status = {...structuredClone(APPLE_SOURCE), message};
-  const unavailable = () => Promise.reject(new Error(message));
-  return {initialize: async () => status, getStatus: () => structuredClone(status), status: () => structuredClone(status),
-    getState: async () => ({available: false, state: 'unavailable', position: 0, duration: 0, volume: null, error: message}),
-    cancelPending: () => Promise.resolve(), play: unavailable, pause: unavailable, resume: unavailable,
-    stop: unavailable, releaseOutput: unavailable, close: async () => {}};
+function canonical(file) {
+  const canonicalFile = canonicalPlaybackContextPath(file);
+  return canonicalFile ? path.resolve(canonicalFile) : '';
 }
 function identity(track) { return `${canonical(track.path)}|${Number.isInteger(track.subsong) && track.subsong >= 0 ? track.subsong : 'unknown'}`; }
 function createLibraryView() {
@@ -130,6 +95,19 @@ function createLibraryView() {
     if (key) {if (!locations.has(key)) locations.set(key, new Set()); locations.get(key).add(track.id);}
   }
   function tracks() {return cachedTracks ||= order.map(id => records.get(id)).filter(Boolean);}
+  function findTrackByLocation(file, {subsong} = {}) {
+    const requestedPath = canonicalPlaybackContextPath(file);
+    if (!requestedPath || !Number.isSafeInteger(subsong) || subsong < 0) return null;
+    const ids = locations.get(identity({path: file, subsong}));
+    let match = null;
+    for (const id of ids || []) {
+      const track = records.get(id);
+      if (canonicalPlaybackContextPath(track.path) !== requestedPath) continue;
+      if (match) return null;
+      match = track;
+    }
+    return match;
+  }
   function match(items) {
     const selected = new Map();
     for (const item of items) {
@@ -184,8 +162,13 @@ function createLibraryView() {
       if (delta.tracks?.length || delta.removedTrackIds?.length || delta.trackIds) cachedTracks = undefined;
       return true;
     },
+    matchesSnapshotState(value) {
+      const current = eventCursors.library, source = value?.eventCursors?.library;
+      return initialized && revision === value?.revision && validCursor(source) &&
+        current?.streamId === source.streamId && current.sequence === source.sequence;
+    },
     snapshot: () => ({tracks: tracks(), playlists, folders, revision, status, eventCursors: structuredClone(eventCursors)}),
-    tracks, getTracks: ids => ids.map(id => records.get(id)).filter(Boolean), getPlaylist: id => playlists.find(item => item.id === id),
+    tracks, findTrackByLocation, getTracks: ids => ids.map(id => records.get(id)).filter(Boolean), getPlaylist: id => playlists.find(item => item.id === id),
     playerTracks: state => match([state.currentTrack || {}, {id: state.currentTrackId, path: state.currentTrack?.path || state.path,
       subsong: state.currentTrack?.subsong ?? state.subsong}]),
     queueTracks: queue => match(queue.items || []),
@@ -193,12 +176,20 @@ function createLibraryView() {
   };
 }
 function mapPlayer(state, tracks, decorateTrack) {
-  if (state.source === 'apple' || (!state.source && state.lastSource === 'apple')) return {...state};
   const byPath = new Map(tracks.map(track => [identity(track), track]));
   const current = state.currentTrack;
   const currentPath = current?.path || state.path;
   const match = currentPath ? byPath.get(identity({...current, path: currentPath, subsong: current?.subsong ?? state.subsong})) : tracks.find(track => track.id === state.currentTrackId);
   const result = {...state, ...(match ? {currentTrackId: match.id, currentTrack: {...current, ...match}} : {})};
+  if (state.source !== 'local' || state.available !== true || !['playing', 'paused'].includes(state.state) ||
+      state.controlUncertain || state.stale || state.error || state.conflictingSources) {
+    result.signalPath = null;
+    result.submittedSignalPath = null;
+    result.pcmProcessing = null;
+    result.pcmPolicy = null;
+    if (state.source !== 'local' || state.controlUncertain || state.stale || state.error || state.conflictingSources)
+      result.dsdTransport = null;
+  }
   // Artwork may arrive between otherwise identical real player readbacks.
   // Enrich only the current identity, leaving transport timing/revisions intact.
   const currentId = result.currentTrackId || result.currentTrack?.id;
@@ -237,11 +228,20 @@ function windowSize(workArea) {
   // frame/DPI handling stays enabled; renderer breakpoints use its client size.
   return {width: Math.min(1440, width), height: Math.min(940, height), minWidth: Math.min(480, width), minHeight: Math.min(680, height)};
 }
-function playbackLocation(track) {
+function playbackLocation(track, withMetadata = false) {
   // Legacy regular files may omit subsong. An explicitly unresolved identifier must never become zero.
   const subsong = track.subsong === undefined ? 0 : track.subsong;
   if (!Number.isSafeInteger(subsong) || subsong < 0) throw new Error(`Exact subsong is unavailable: ${track.title || track.path}`);
-  return {path: track.path, subsong};
+  const location = {path: track.path, subsong};
+  if (withMetadata) {
+    for (const field of ['id', 'title', 'artist', 'album', 'albumArtist', 'codec']) {
+      if (typeof track[field] === 'string') location[field] = track[field];
+    }
+    for (const field of ['sampleRate', 'bitsPerSample', 'channels']) {
+      if (Number.isInteger(track[field]) && track[field] > 0) location[field] = track[field];
+    }
+  }
+  return location;
 }
 function validateDacPayload(channel, payload) {
   let result;
@@ -269,9 +269,97 @@ function validateDacPayload(channel, payload) {
   if (!result) throw new Error('DAC 授权请求无效。');
   return result;
 }
-function createHandlers({library, foobar, apple, lyrics, settings, dialog, shell, dataDir, emit = () => {}, window, version, getRestoreInfo, getLibrarySnapshot, getLibraryTracks, getPlayerTracks, getQueueTracks, getLibraryPlaylist, libraryReturnsDeltas = false, onSettingsChanged, coordinator, getBackendInfo, retryBackend, prepareLibraryPaths, prepareLocalPlayback, persistUIState = true, getRuntimeState = () => ({}), getSafeOwnedExitTarget, requestSafeOwnedExit,
-  exportDiagnostics, observeDiagnosticPlayer, observeDiagnosticSources, observeAppleRead, getLyricsTrack, decorateLibrarySnapshot = value => value, decorateTrack, readSpectrum, spectrumSupported = false, backendSetup, dacAuthorization}) {
-  const playback = coordinator || createPlaybackCoordinator({engines: {local: foobar || {}, ...(apple ? {apple: createAppleAdapter(apple)} : {})}});
+function hifiInput(value, fields, optional = []) {
+  if (!value || (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)) {
+    throw new TypeError('音频工具请求格式无效。');
+  }
+  const allowed = new Set([...fields, ...optional]);
+  const keys = Reflect.ownKeys(value);
+  if (keys.some(key => !allowed.has(key) || !('value' in Object.getOwnPropertyDescriptor(value, key))) ||
+      fields.some(key => !Object.hasOwn(value, key))) throw new TypeError('音频工具请求字段无效。');
+  return value;
+}
+
+function hifiInteger(value, min, max) {
+  if (!Number.isSafeInteger(value) || value < min || value > max) throw new TypeError('音频工具帧数、采样率或试次数无效。');
+  return value;
+}
+
+function hifiUuid(value) {
+  if (typeof value !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(value))
+    throw new TypeError('音频工具会话标识无效。');
+  return value;
+}
+
+function publicAnalysis(value) {
+  const {identity, fileWitness, key, tracks, ...row} = value;
+  return tracks ? {...row, tracks: tracks.map(publicAnalysis)} : row;
+}
+
+async function resolveHifiAlbum(library, track) {
+  const snapshot = await library.list();
+  const album = track?.album?.trim();
+  const artist = track?.albumArtist?.trim() || track?.artist?.trim() || '';
+  if (!album) throw Object.assign(new Error('此曲缺少专辑信息。'), {code: 'ERR_HIFI_ALBUM'});
+  const members = snapshot.tracks.filter(item => item.album?.trim() === album &&
+    (item.albumArtist?.trim() || item.artist?.trim() || '') === artist);
+  if (!members.length || members.length > 100 || members.some(item => item.supported !== true))
+    throw Object.assign(new Error('专辑包含不可播放曲目，或超出 100 曲的分析上限。'), {code: 'ERR_HIFI_ALBUM'});
+  members.sort((a, b) => (a.discNumber || 1) - (b.discNumber || 1) ||
+    (a.trackNumber || 0) - (b.trackNumber || 0) || a.id.localeCompare(b.id));
+  const memberIndex = members.findIndex(item => item.id === track.id);
+  if (memberIndex < 0) throw Object.assign(new Error('无法确认当前曲目的专辑归属。'), {code: 'ERR_HIFI_ALBUM'});
+  return {members, memberIndex};
+}
+
+function createHandlers({library, localEngine, foobar, lyrics, settings, dialog, shell, dataDir, emit = () => {}, window, version, getRestoreInfo, getLibrarySnapshot, getLibraryTracks, findLibraryTrackByLocation, getPlayerTracks, getQueueTracks, getLibraryPlaylist, libraryReturnsDeltas = false, onSettingsChanged, coordinator, getBackendInfo, retryBackend, prepareLibraryPaths, prepareLocalPlayback, persistUIState = true, getRuntimeState = () => ({}), getSafeOwnedExitTarget, canRequestSafeOwnedExit, requestSafeOwnedExit,
+  exportDiagnostics, observeDiagnosticPlayer, observeDiagnosticSources, getLyricsTrack, decorateLibrarySnapshot = value => value, decorateTrack, readSpectrum, spectrumSupported = false, backendSetup, dacAuthorization, hifiAnalysis, abxPreview}) {
+  const localPlayback = localEngine || foobar || {};
+  const playback = coordinator || createPlaybackCoordinator({engines: {local: localPlayback}});
+  const withNormalOutput = action => playback.withNormalOutput ? playback.withNormalOutput(action) : action();
+  const chosenMedia = new Map();
+  const mediaReader = createMediaFileReader();
+  let hifiRead = null;
+  function needAnalysis() {
+    if (!hifiAnalysis || localPlayback.capabilities?.()?.hifiAnalysis !== 1)
+      throw Object.assign(new Error('当前内核没有音频分析能力。'), {code: 'ERR_HIFI_UNAVAILABLE'});
+    return hifiAnalysis;
+  }
+  function needAbx() {
+    needAnalysis();
+    if (!abxPreview) throw new Error('当前模式未启用盲听预览。');
+    return abxPreview;
+  }
+  function cancelHifi() {hifiRead?.abort();}
+  function hifiJob(run) {
+    cancelHifi();
+    const controller = new AbortController();
+    hifiRead = controller;
+    return Promise.resolve().then(() => run(controller.signal)).finally(() => {
+      if (hifiRead === controller) hifiRead = null;
+    });
+  }
+  async function librarySegment(id) {
+    const track = await library.getTrack(string(id, 'track ID'));
+    return library.resolveGStreamerLocation(checkedLocation(track, id));
+  }
+  async function toolSegment(input) {
+    const {kind, id} = hifiInput(input, ['kind', 'id']);
+    if (kind === 'track') return librarySegment(id);
+    if (kind === 'file') {
+      const segment = chosenMedia.get(hifiUuid(id));
+      if (segment) return segment;
+    }
+    throw Object.assign(new Error('请选择已授权的本地文件或曲库曲目。'), {code: 'ERR_HIFI_UNAUTHORIZED'});
+  }
+  function abxTrial(input, action) {
+    const option = action === 'paused' ? 'paused' : 'choice';
+    const {sessionId, trial, ...rest} = hifiInput(input, ['sessionId', 'trial', option]);
+    const value = rest[option];
+    if (option === 'paused' ? typeof value !== 'boolean' : !(action === 'preview' ? ['A', 'B', 'X'] : ['A', 'B']).includes(value))
+      throw new TypeError('盲听操作无效。');
+    return {sessionId: hifiUuid(sessionId), trial: hifiInteger(trial, 1, 100), [option]: value};
+  }
   const checkWritable = () => {
     const allowed = commandAvailability('settings:update', getRuntimeState());
     if (!allowed.ok) throw new Error(allowed.error);
@@ -284,29 +372,19 @@ function createHandlers({library, foobar, apple, lyrics, settings, dialog, shell
     }
     return method === 'list' ? dacAuthorization.list() : dacAuthorization[method](input, caller);
   };
-  let selectedSource = 'local';
   const snapshot = async () => decorateLibrarySnapshot(await (getLibrarySnapshot ? getLibrarySnapshot() : library.list()));
   const tracks = async () => getLibraryTracks ? getLibraryTracks() : (await snapshot()).tracks;
   const mapQueueResult = async queue => mapQueue(queue, getQueueTracks ? await getQueueTracks(queue) : await tracks());
-  const playbackContext = createPlaybackContextService({local: foobar, apple, getTracks: tracks, decorateTrack,
+  const playbackContext = createPlaybackContextService({local: localPlayback, findTrackByLocation: findLibraryTrackByLocation, getTracks: tracks, decorateTrack,
     getGeneration: () => playback.currentGeneration?.(), getRevision: () => playback.currentRevision?.()});
-  const appleStatus = () => {
-    const status = structuredClone(apple ? (apple.getStatus?.() ?? apple.status()) : APPLE_SOURCE);
-    const capabilities = {...status.capabilities, queue: false, queueActions: []};
-    if (APPLE_PLAYBACK_MAINTENANCE) Object.assign(capabilities, {playback: false, albumPlayback: false, canSubmitPlayIntent: false, playIntentTypes: [], toggle: false, previous: false, next: false, seek: false, volume: false, order: false, playableTypes: []});
-    return {...status, id: 'apple', name: 'Apple Music', capabilities,
-      ...(APPLE_PLAYBACK_MAINTENANCE && status.capabilities?.playback ? {available: false,
-        message: '官方会话可浏览；本次构建的自定义播放控制暂在维护，尚未启用。',
-        reasonCodes: [...(status.reasonCodes || []), 'playback-control-maintenance']} : {})};
-  };
-  function requireApple(capability) {
-    const status = appleStatus();
-    if (!apple || !status.capabilities?.[capability]) throw new Error(status.message || 'Apple Music 后端尚未连接或未授权此能力。');
-    return apple;
-  }
   async function mapPlayerState(state) {
     const mapped = mapPlayer(state, getPlayerTracks ? await getPlayerTracks(state) : await tracks(), decorateTrack);
     if (getRuntimeState().readOnly) Object.assign(mapped, {controlsReady: false, readOnly: true, error: READ_ONLY_MESSAGE, errorCode: 'STILL_SHUTDOWN_FAILED'});
+    return mapped;
+  }
+  async function observePlayerState(state) {
+    const mapped = await mapPlayerState(state);
+    observeDiagnosticPlayer?.(mapped);
     return mapped;
   }
   const player = async () => {
@@ -314,9 +392,7 @@ function createHandlers({library, foobar, apple, lyrics, settings, dialog, shell
     try { state = await playback.getState(); }
     catch (error) { state = {available: false, state: 'unavailable', source: null, position: 0, duration: 0, volume: null,
       generation: playback.currentGeneration(), revision: playback.currentRevision(), error: error.message}; }
-    const mapped = await mapPlayerState(state);
-    observeDiagnosticPlayer?.(mapped);
-    return mapped;
+    return observePlayerState(state);
   };
   const localInStandby = backend => backend.status === 'standby' && backend.pendingHandoff === true;
   function mapSourceStatus(local, fallbackBackend) {
@@ -324,6 +400,7 @@ function createHandlers({library, foobar, apple, lyrics, settings, dialog, shell
     // retire it while a read was in flight. Use the current backend status.
     const backend = getBackendInfo?.() || fallbackBackend;
     const standby = localInStandby(backend);
+    const startupRecoveryPending = backend.startupRecoveryPending === true;
     const canStartOnDemand = standby && backend.canStartOnDemand === true;
     if (standby) local = {};
     const reachable = !standby && (local.backendReachable ?? local.available === true);
@@ -335,24 +412,24 @@ function createHandlers({library, foobar, apple, lyrics, settings, dialog, shell
     const localStatus = standby ? 'standby' : local.controlUncertain ? 'control-unconfirmed' : local.connectionStatus === 'degraded' ? 'degraded' : !reachable ? 'offline' : outputChanged ? 'output-changed' :
       outputUnavailable ? (output.status === 'disconnected' ? 'device-disconnected' : 'device-unknown') : outputUnknown ? 'device-unknown' :
       retryRequired ? 'device-reconnected' : 'ready';
-    const localMessage = standby ? (canStartOnDemand ? '本地内核正在安全待命；明确选择本地曲目播放时会重新连接。' : '本地资源交接仍待核验，播放内核不会自动重启。') : local.controlUncertain ?
+    const localMessage = startupRecoveryPending ? '请处理本地内核的启动确认弹窗，或关闭 STILL 取消启动。' :
+      standby ? (canStartOnDemand ? '本地内核正在安全待命；明确选择本地曲目播放时会重新连接。' : '本地资源交接仍待核验，播放内核不会自动重启。') : local.controlUncertain ?
       '旧播放控制尚未证实结束。请重连专属内核；重连不会自动开始播放。' : local.connectionStatus === 'degraded' ? '状态读取暂时中断；保留上次确认的进度，正在重试。' : !reachable ? (['starting', 'restarting', 'checking'].includes(backend.status) ? '专属本地内核正在启动或检查。' :
       '专属本地内核未连接；可查看诊断并重试，已保存的音乐库仍可浏览。') : outputChanged ?
       '播放器当前输出与已确认设备不一致。请在音频设置中明确选择设备；未自动切换输出。' : outputUnavailable || outputUnknown ? output.message : retryRequired ?
-      '原音频设备已重新连接。请明确重试或选择播放；不会自动恢复。' : '由内置 foobar2000 播放本地音乐。';
-    const value = {selectedSource, sources: {
+      '原音频设备已重新连接，请重试或选择播放。' : localEngine ? 'GStreamer 本地播放已就绪。' : '本地播放已就绪。';
+    const value = {selectedSource: 'local', sources: {
       local: {id: 'local', name: '本地音乐', status: localStatus, available: reachable,
-        backendReachable: reachable, connected: reachable, outputConnection: output, controlUncertain: local.controlUncertain === true,
+        backendReachable: reachable, connected: reachable, startupRecoveryPending, outputConnection: output, controlUncertain: local.controlUncertain === true,
         connectionStatus: local.connectionStatus, stale: local.stale, consecutiveReadFailures: local.consecutiveReadFailures, lastGoodAt: local.lastGoodAt,
         backendStatus: standby ? 'standby' : reachable ? 'ready' : ['starting', 'restarting', 'checking'].includes(backend.status) ? 'starting' : 'offline',
         backendDiagnostic: backend.error || local.error || null, message: localMessage,
         capabilities: {library: true, playback: reachable && !local.controlUncertain && !outputUnavailable && !outputChanged,
-          nativeImport: true, canStartOnDemand, retryBackend: !standby && typeof retryBackend === 'function'}},
-      apple: appleStatus()
+          nativeImport: true, canStartOnDemand, retryBackend: !standby && typeof retryBackend === 'function'}}
     }};
     if (getRuntimeState().readOnly) {
       for (const source of Object.values(value.sources)) {
-        source.message = READ_ONLY_MESSAGE;
+        if (source.id !== 'local' || !startupRecoveryPending) source.message = READ_ONLY_MESSAGE;
         source.controlsReady = false;
         source.capabilities = {...source.capabilities, playback: false, albumPlayback: false, canSubmitPlayIntent: false, canStartOnDemand: false,
           authorize: false, pairing: false, retryBackend: false, queue: false, toggle: false, next: false, previous: false,
@@ -368,9 +445,11 @@ function createHandlers({library, foobar, apple, lyrics, settings, dialog, shell
     observeDiagnosticSources?.(value);
     return value;
   };
-  async function readRuntimeStatus() {
+  async function readRuntimeStatus(isCurrent, source) {
     const backend = getBackendInfo?.() || {};
-    const {state, engineState} = await playback.getStateWithEngine('local');
+    const value = await playback.readBackgroundState(source, {isCurrent});
+    if (!value || !isCurrent()) return null;
+    const {state, engineState} = value;
     const mapped = await mapPlayerState(state);
     return {sources: mapSourceStatus(engineState, backend), state: mapped};
   }
@@ -378,7 +457,7 @@ function createHandlers({library, foobar, apple, lyrics, settings, dialog, shell
     if (!track) throw new Error(`Track not found: ${id}`);
     if (track.supported === false) throw new Error(track.playbackUnsupportedReason || `This audio format is unsupported: ${track.title || track.path}`);
     if (track.valid === false) throw new Error(`Audio file is unavailable: ${track.title || track.path}`);
-    return playbackLocation(track);
+    return playbackLocation(track, Boolean(localEngine));
   }
   async function locations(trackIds) {
     const requested = ids(trackIds);
@@ -398,9 +477,7 @@ function createHandlers({library, foobar, apple, lyrics, settings, dialog, shell
   const mutateLibrary = fn => async payload => libraryMutationResult(await fn(payload));
   const mutatePlayer = fn => async payload => {
     playbackContext.invalidate();
-    const result = await fn(payload);
-    const value = await player();
-    if (Number.isInteger(result?.skippedCount)) value.skippedCount = result.skippedCount;
+    const value = await observePlayerState(await fn(payload));
     emit('player', value); return value;
   };
   const h = {
@@ -426,49 +503,19 @@ function createHandlers({library, foobar, apple, lyrics, settings, dialog, shell
     'app:bootstrap': async () => {
       const sources = await sourceStatus();
       return {library: await snapshot(), player: await player(), settings: settings.get(), ...sources,
-        capabilities: {engine: 'foobar2000', transport: 'Beefweb', nativeDialogs: true, ...(typeof foobar.capabilities === 'function' ? await foobar.capabilities() : {}),
+        capabilities: {engine: localEngine ? 'GStreamer' : 'foobar2000', transport: localEngine ? 'owned-stdio' : 'Beefweb', nativeDialogs: true,
+          ...(typeof localPlayback.capabilities === 'function' ? await localPlayback.capabilities() : {}),
           persistUIState, exportDiagnostics: persistUIState && typeof exportDiagnostics === 'function', externalLyrics: true,
           spectrum: spectrumSupported === true, dacAuthorization: Boolean(dacAuthorization) && persistUIState && !getRuntimeState().readOnly},
         safeOwnedExit: {label: '安全退出遗留后台', ...await h['app:safeOwnedExitStatus']({})}, version};
     },
     'source:status': sourceStatus,
-    'source:select': async p => {
-      if (!['local', 'apple'].includes(p.source)) throw new Error('Invalid browsing source');
-      selectedSource = p.source;
-      const value = await sourceStatus(); emit('source', value); return value;
-    },
-    'apple:status': appleStatus,
-    'apple:authorize': async () => {await requireApple('authorize').authorize(); const value = await sourceStatus(); emit('source', value); return {status: value.sources.apple};},
-    'apple:pair': async () => h['apple:authorize'](),
-    'apple:library': p => {
-      const service = requireApple('library');
-      const input = {};
-      if (p.kind != null) input.kind = string(p.kind, 'Apple library kind');
-      if (p.id != null) {
-        const id = string(p.id, 'Apple item ID');
-        if (!/^[a-zA-Z0-9._-]{1,200}$/.test(id)) throw new Error('Invalid Apple item ID');
-        input.id = id;
-      }
-      if (p.limit != null) {input.limit = numeric(p.limit, 1, 100, 'Apple library limit'); if (!Number.isInteger(input.limit)) throw new Error('Apple library limit must be an integer');}
-      if (p.offset != null) {input.offset = numeric(p.offset, 0, 100000, 'Apple library offset'); if (!Number.isInteger(input.offset)) throw new Error('Apple library offset must be an integer');}
-      return Promise.resolve(service.library(input)).then(result => {observeAppleRead?.({operation: 'library', input, result}); return result;});
-    },
-    'apple:search': p => {
-      const service = requireApple('search');
-      const input = {term: string(p.term, 'Apple search term')};
-      if (p.types != null) input.types = ids(p.types);
-      if (p.limit != null) input.limit = numeric(p.limit, 1, 100, 'Apple search limit');
-      if (p.offset != null) input.offset = numeric(p.offset, 0, 100000, 'Apple search offset');
-      return Promise.resolve(service.search(input)).then(result => {observeAppleRead?.({operation: 'search', input, result}); return result;});
-    },
     'app:exportDiagnostics': async p => {
       if (!exportDiagnostics || !persistUIState) throw new Error('此运行模式不提供诊断保存。');
       const input = record(p ?? {});
-      if (Reflect.ownKeys(input).some(key => key !== 'layout' && key !== 'scope')) throw new Error('诊断保存不接受路径或额外参数。');
-      const scope = Object.getOwnPropertyDescriptor(input, 'scope');
-      if (scope && scope.value !== 'apple') throw new Error('诊断保存范围无效。');
+      if (Reflect.ownKeys(input).some(key => key !== 'layout')) throw new Error('诊断保存不接受路径或额外参数。');
       const layout = Object.hasOwn(input, 'layout') ? validateDiagnosticLayout(Object.getOwnPropertyDescriptor(input, 'layout')?.value) : undefined;
-      return exportDiagnostics({...(scope ? {scope: 'apple'} : {}), ...(layout ? {layout} : {})});
+      return exportDiagnostics(layout ? {layout} : {});
     },
     'backend:retry': async () => {
       if (!retryBackend) throw new Error('此运行模式不提供后端启动。');
@@ -494,7 +541,8 @@ function createHandlers({library, foobar, apple, lyrics, settings, dialog, shell
         if (p.kind === 'folder') importReport.warnings.push('文件夹已登记，可以刷新曲库以扫描新增音乐。');
       } else {
         if (indexedCount > locations.length) importReport.warnings.push(`${indexedCount - locations.length} 项索引已保留在曲库，暂未加入播放列表。`);
-        try {
+        if (localEngine) importReport.backendPrepared = true;
+        else try {
           checkWritable();
           if (prepareLibraryPaths) {
             const prepared = await prepareLibraryPaths(locations);
@@ -502,12 +550,12 @@ function createHandlers({library, foobar, apple, lyrics, settings, dialog, shell
             importReport.restartRequired = prepared.restartRequired === true;
           }
           if (importReport.pending) importReport.warnings.push('新目录将在下次开始本地播放时应用。');
-          else if (typeof foobar?.prepareLocations === 'function') {
-            const prepared = await foobar.prepareLocations({locations});
+          else if (typeof localPlayback.prepareLocations === 'function') {
+            const prepared = await localPlayback.prepareLocations({locations});
             importReport.backendPrepared = true;
             if (Array.isArray(prepared?.warnings)) importReport.warnings.push(...prepared.warnings.map(String));
           } else importReport.warnings.push('当前后端未提供路径校验，能否访问音频仍需在播放时确认。');
-        } catch (error) {importReport.warnings.push(`音乐索引已保存，foobar2000 尚未确认可访问音频：${error.message}`);}
+        } catch (error) {importReport.warnings.push(`音乐索引已保存，本地播放内核尚未确认可访问音频。${error.message}`);}
       }
       return {...libraryMutationResult(update), importReport};
     },
@@ -534,59 +582,29 @@ function createHandlers({library, foobar, apple, lyrics, settings, dialog, shell
     'player:state': player,
     'player:play': mutatePlayer(async p => {
       const source = p.source ?? 'local';
-      if (!['local', 'apple'].includes(source)) throw new Error('Invalid playback source');
-      if (backendSetup && backendSetup.status().ready !== true) throw new Error('使用本地音乐或 Apple Music 播放前，请先完成内核首次设置；连接后在音频设置选择带名称的具体共享设备。');
+      if (source !== 'local') throw new Error('Invalid playback source');
+      if (backendSetup && backendSetup.status().ready !== true) throw new Error('使用本地音乐播放前，请先完成内核首次设置；连接后在音频设置选择带名称的具体共享设备。');
       if (Object.hasOwn(p, 'selectionToken')) {
         const value = key => Object.getOwnPropertyDescriptor(p, key)?.value;
         const selectionToken = value('selectionToken'), index = value('itemIndex'), generation = value('generation');
-        if (source !== 'local' || Reflect.ownKeys(p).some(key => !['source', 'selectionToken', 'itemIndex', 'generation'].includes(key)) ||
+        if (Reflect.ownKeys(p).some(key => !['source', 'selectionToken', 'itemIndex', 'generation'].includes(key)) ||
             typeof selectionToken !== 'string' || !/^local-select:[a-f0-9]{64}$/.test(selectionToken) ||
             !Number.isInteger(index) || index < 0 || index >= 500 || !Number.isSafeInteger(generation) || generation < 0) {
           throw new Error('当前播放列表选择参数无效。');
         }
         return playback.commandForCurrentSource('local', generation, 'selectPlaybackContext', {selectionToken, index});
       }
-      const hasAlbum = Object.hasOwn(p, 'album');
-      if (hasAlbum && source !== 'apple') throw new Error('专辑播放上下文只适用于 Apple Music。');
-      if (source === 'apple') {
-        const status = appleStatus(), capabilities = status.capabilities;
-        const selected = p.ids ? ids(p.ids) : [string(p.id ?? p.trackId, 'Apple item ID')];
-        const ready = capabilities.playback === true;
-        if (!ready && capabilities.canSubmitPlayIntent !== true) throw new Error(status.message || 'Apple Music 后端尚未连接或未授权此能力。');
-        const limit = ready && Number.isSafeInteger(capabilities.maxPlayItems) ? Math.max(1, Math.min(1000, capabilities.maxPlayItems)) : 1;
-        if (!selected.length || selected.length > limit || selected.some(id => !/^[a-zA-Z0-9._-]{1,200}$/.test(id))) throw new Error('Invalid or unsupported Apple item IDs');
-        const kind = p.kind == null ? 'songs' : string(p.kind, 'Apple item kind');
-        const playableTypes = ready ? (Array.isArray(capabilities.playableTypes) ? capabilities.playableTypes : ['songs', 'library-songs']) :
-          Array.isArray(capabilities.playIntentTypes) ? capabilities.playIntentTypes.filter(type => ['songs', 'library-songs'].includes(type)) : [];
-        if (!playableTypes.includes(kind)) throw new Error('This Apple item type has no verified playback capability');
-        let album;
-        if (hasAlbum) {
-          const raw = record(Object.getOwnPropertyDescriptor(p, 'album')?.value);
-          const id = Object.getOwnPropertyDescriptor(raw, 'id')?.value, index = Object.getOwnPropertyDescriptor(raw, 'index')?.value;
-          if (capabilities.albumPlayback !== true) throw new Error('Apple Music 专辑播放能力暂不可用。');
-          if (Reflect.ownKeys(p).some(key => !['source', 'id', 'kind', 'album'].includes(key)) ||
-              Reflect.ownKeys(raw).some(key => !['id', 'index'].includes(key)) ||
-              !['songs', 'library-songs'].includes(kind) || selected.length !== 1 ||
-              typeof id !== 'string' || !/^[A-Za-z0-9._-]{1,200}$/.test(id) ||
-              !Number.isInteger(index) || index < 0 || index >= 500) throw new Error('Apple Music 专辑或曲目位置无效。');
-          album = {id, index};
-        }
-        if (!ready) {
-          const intent = {id: p.id ?? p.trackId ?? selected[0], kind, ...(p.ids === undefined ? {} : {ids: p.ids})};
-          if (capabilities.canSubmitPlayIntent !== true || selected.length !== 1 || intent.id !== selected[0] ||
-              (p.id !== undefined && p.trackId !== undefined && p.id !== p.trackId) ||
-              typeof apple?.canSubmitPlayIntent !== 'function' || apple.canSubmitPlayIntent(intent) !== true) throw new Error(status.message || 'Apple Music 后端尚未连接或未授权此能力。');
-        }
-        return playback.play({source, input: {ids: selected, kind, ...(album ? {album} : {})}});
-      }
+      if (Object.hasOwn(p, 'album') || Object.hasOwn(p, 'collection')) throw new Error('本地播放不支持集合上下文参数。');
       let skippedCount = 0;
       return playback.play({source, prepare: async context => {
       const selected = string(p.trackId);
       let order = p.trackIds;
-      if (!order && p.playlistId) {
+      let playlistName;
+      if (p.playlistId && (!order || localEngine)) {
         const playlist = getLibraryPlaylist ? await getLibraryPlaylist(string(p.playlistId)) : (await snapshot()).playlists.find(item => item.id === string(p.playlistId));
-        if (!playlist) throw new Error('Playlist not found');
-        order = playlist.trackIds;
+        if (!playlist && !order) throw new Error('Playlist not found');
+        order ||= playlist.trackIds;
+        playlistName = playlist?.name;
       }
       order = order ? ids(order) : [selected];
       const selectedIndex = p.startIndex == null ? order.indexOf(selected) : numeric(p.startIndex, 0, Math.max(order.length - 1, 0), 'playback start index');
@@ -600,15 +618,15 @@ function createHandlers({library, foobar, apple, lyrics, settings, dialog, shell
         const track = resolved[index];
         if (!track || track.valid === false || track.supported === false) {skippedCount++; continue;}
         if (index === selectedIndex) startIndex = playable.length;
-        try { playable.push(playbackLocation(track)); }
+        try { playable.push(playbackLocation(track, Boolean(localEngine))); }
         catch { skippedCount++; }
       }
-      return {locations: playable, startIndex};
+      return {locations: playable, startIndex, ...(localEngine && playlistName ? {playlistName} : {})};
       }, beforeStart: prepareLocalPlayback}).then(value => ({...value, skippedCount}));
     }),
     'player:context': async p => {
       const input = record(p), source = Object.getOwnPropertyDescriptor(input, 'source')?.value;
-      if (Reflect.ownKeys(input).some(key => key !== 'source') || !['local', 'apple'].includes(source)) throw new Error('Invalid playback context source');
+      if (Reflect.ownKeys(input).some(key => key !== 'source') || source !== 'local') throw new Error('Invalid playback context source');
       const result = await playbackContext.read(source);
       if (getRuntimeState().readOnly && result.capabilities.select) {
         const {selectionToken: _selectionToken, ...context} = result;
@@ -625,7 +643,14 @@ function createHandlers({library, foobar, apple, lyrics, settings, dialog, shell
     'player:stop': mutatePlayer(() => playback.command('stop')),
     'player:next': mutatePlayer(() => playback.command('next')),
     'player:previous': mutatePlayer(() => playback.command('previous')),
-    'player:seek': mutatePlayer(p => playback.command('seek', numeric(p.position, 0, 604800, 'playback position'))),
+    'player:seek': mutatePlayer(p => {
+      const {playbackOccurrence, source = playbackOccurrence === undefined ? undefined : 'local'} = p;
+      const position = numeric(p.position, 0, 604800, 'playback position');
+      if (source === undefined) return playback.command('seek', position);
+      const local = source === 'local' && localEngine && typeof playbackOccurrence === 'string' && /^[a-f0-9]{64}$/u.test(playbackOccurrence);
+      if (!local) throw new Error('播放定位来源或曲目无效。');
+      return playback.commandForCurrentSource(source, playback.currentGeneration(), 'seek', {position, playbackOccurrence});
+    }),
     'player:volume': mutatePlayer(p => playback.command('setVolume', numeric(p.volume, 0, 1, 'volume'))),
     'player:order': mutatePlayer(p => {
       const id = typeof p.id === 'string' && /^\d+$/.test(p.id) ? Number(p.id) : p.id;
@@ -634,15 +659,14 @@ function createHandlers({library, foobar, apple, lyrics, settings, dialog, shell
       if (Object.hasOwn(p, 'source') || Object.hasOwn(p, 'generation')) {
         const source = Object.getOwnPropertyDescriptor(p, 'source')?.value;
         const generation = Object.getOwnPropertyDescriptor(p, 'generation')?.value;
-        if (!['local', 'apple'].includes(source) || !Number.isSafeInteger(generation) || generation < 0 ||
+        if (source !== 'local' || !Number.isSafeInteger(generation) || generation < 0 ||
             Reflect.ownKeys(p).some(key => !['source', 'generation', 'id'].includes(key))) throw new Error('播放模式来源无效。');
-        if (source === 'apple') requireApple('order');
         return playback.commandForCurrentSource(source, generation, 'setOrder', id);
       }
       return playback.command('setOrder', id);
     }),
-    'queue:list': async () => mapQueueResult(await foobar.queueList()),
-    'queue:add': async p => mapQueueResult(await foobar.queueAdd(await locations(p.trackIds))),
+    'queue:list': async () => mapQueueResult(await localPlayback.queueList()),
+    'queue:add': async p => mapQueueResult(await localPlayback.queueAdd(await locations(p.trackIds))),
     'queue:remove': async p => {
       const index = numeric(p.index, 0, 1000000, 'queue index');
       if (!Number.isInteger(index)) throw new Error('Queue index must be an integer');
@@ -650,12 +674,96 @@ function createHandlers({library, foobar, apple, lyrics, settings, dialog, shell
       if (typeof token !== 'string' || !/^local-queue:[0-9a-f]{64}$/.test(token)) {
         throw Object.assign(new Error('请刷新队列后重新选择要移除的曲目。'), {code: 'STILL_QUEUE_CHANGED'});
       }
-      return mapQueueResult(await foobar.queueRemove(index, token));
+      return mapQueueResult(await localPlayback.queueRemove(index, token));
     },
-    'queue:clear': async () => mapQueueResult(await foobar.queueClear()),
-    'audio:outputs': () => foobar.outputs(),
-    'audio:select': async p => { const result = await foobar.selectOutput(string(p.id, 'output ID')); emit('player', await player()); return result; },
-    'audio:details': () => foobar.audioDetails(),
+    'queue:clear': async () => mapQueueResult(await localPlayback.queueClear()),
+    'audio:outputs': () => localPlayback.outputs(),
+    'audio:select': p => withNormalOutput(async () => {
+      const result = await localPlayback.selectOutput(string(p.id, 'output ID'));
+      emit('player', await player()); return result;
+    }),
+    'audio:preferences': p => withNormalOutput(async () => {
+      const {rateRule, loudness, dsdMode} = hifiInput(p, [], ['rateRule', 'loudness', 'dsdMode']);
+      if (Object.keys(p).length !== 1) throw new TypeError('每次保存一项音频设置。');
+      if (rateRule !== undefined) {
+        const rule = hifiInput(rateRule, ['deviceId', 'sourceRate', 'mode'], ['targetRate']);
+        string(rule.deviceId, 'output ID');
+        hifiInteger(rule.sourceRate, 8000, 768000);
+        if (!['follow', 'off', 'fixed'].includes(rule.mode) ||
+            (rule.mode === 'fixed') !== Object.hasOwn(rule, 'targetRate')) throw new TypeError('采样率规则无效。');
+        if (rule.mode === 'fixed') hifiInteger(rule.targetRate, 8000, 768000);
+      }
+      if (loudness !== undefined) {
+        const value = hifiInput(loudness, ['mode', 'targetLufs', 'truePeakDbtp']);
+        if (!['off', 'track', 'album'].includes(value.mode) ||
+            ![value.targetLufs, value.truePeakDbtp].every(Number.isFinite)) throw new TypeError('响度设置无效。');
+      }
+      if (dsdMode !== undefined && !['off', 'dop', 'asio-native'].includes(dsdMode)) throw new TypeError('DSD 路线无效。');
+      const result = await localPlayback.setAudioPreferences({rateRule, loudness, dsdMode});
+      emit('player', await player()); return result;
+    }),
+    'audio:precisionPolicy': p => withNormalOutput(async () => {
+      const {precisionPolicy} = hifiInput(p, ['precisionPolicy']);
+      const result = await localPlayback.setPrecisionPolicy(precisionPolicy);
+      emit('player', await player());
+      return result;
+    }),
+    'hifi:choose': async p => {
+      hifiInput(p, []);
+      needAnalysis();
+      const {canceled, filePaths} = await dialog.showOpenDialog(window(), {title: '选择音频样本',
+        properties: ['openFile'], filters: [{name: 'WAV / FLAC', extensions: ['wav', 'flac']}]});
+      if (canceled) return null;
+      if (!filePaths?.[0] || !/^\.(?:wav|flac)$/iu.test(path.extname(filePaths[0]))) throw new Error('请选择 WAV 或 FLAC 音频文件。');
+      const file = await mediaReader.inspect(filePaths[0]).catch(() => {throw new Error('无法安全打开此音频文件。');});
+      const id = randomUUID();
+      chosenMedia.set(id, {path: file.path, witness: file.identity, startNs: 0, stopNs: -1});
+      if (chosenMedia.size > 16) chosenMedia.delete(chosenMedia.keys().next().value);
+      return {kind: 'file', id, label: path.basename(file.path)};
+    },
+    'hifi:cancelAnalysis': p => {hifiInput(p, []); cancelHifi(); return {cancelled: true};},
+    'hifi:analyze': p => {
+      const {source} = hifiInput(p, ['source']);
+      const analysis = needAnalysis();
+      return hifiJob(async signal => publicAnalysis(await analysis.analyze(await toolSegment(source), {signal})));
+    },
+    'hifi:album': p => {
+      const {trackId} = hifiInput(p, ['trackId']);
+      const analysis = needAnalysis();
+      return hifiJob(async signal => {
+        const track = await library.getTrack(string(trackId, 'track ID'));
+        const {members} = await resolveHifiAlbum(library, track);
+        const segments = [];
+        for (const member of members) {
+          if (signal.aborted) throw Object.assign(new Error('已取消分析。'), {code: 'ERR_HIFI_CANCELLED'});
+          segments.push(await librarySegment(member.id));
+        }
+        return publicAnalysis(await analysis.analyzeAlbum(segments, {signal}));
+      });
+    },
+    'hifi:compare': p => {
+      const {a, b, maxOffsetFrames} = hifiInput(p, ['a', 'b'], ['maxOffsetFrames']);
+      const analysis = needAnalysis();
+      if (maxOffsetFrames !== undefined) hifiInteger(maxOffsetFrames, 0, 8192);
+      return hifiJob(async signal => {
+        const value = await analysis.compare(await toolSegment(a), await toolSegment(b), {signal, maxOffsetFrames});
+        return {...value, a: publicAnalysis(value.a), b: publicAnalysis(value.b)};
+      });
+    },
+    'hifi:abxState': p => {hifiInput(p, []); return needAbx().state();},
+    'hifi:abxStart': async p => {
+      const {a, b, startFrame, endFrame, trials, levelMatch} = hifiInput(p, ['a', 'b', 'startFrame', 'endFrame', 'trials', 'levelMatch']);
+      const abx = needAbx();
+      hifiInteger(startFrame, 0, 2000000000); hifiInteger(endFrame, startFrame + 1, 2000000000); hifiInteger(trials, 1, 100);
+      if (!['original', 'equal-loudness'].includes(levelMatch)) throw new TypeError('盲听电平选项无效。');
+      return abx.start({a: await toolSegment(a), b: await toolSegment(b), range: {startFrame, endFrame}, trials, levelMatch});
+    },
+    'hifi:abxPreview': p => needAbx().preview(abxTrial(p, 'preview')),
+    'hifi:abxAnswer': p => needAbx().answer(abxTrial(p, 'answer')),
+    'hifi:abxPause': p => needAbx().setPaused(abxTrial(p, 'paused')),
+    'hifi:abxFinish': p => needAbx().finish(hifiUuid(hifiInput(p, ['sessionId']).sessionId)),
+    'hifi:abxCancel': p => needAbx().cancel(hifiUuid(hifiInput(p, ['sessionId']).sessionId)),
+    'audio:details': () => localPlayback.audioDetails(),
     'dac:list': p => dac('dac:list', 'list', p),
     'dac:prepare': (p, caller) => dac('dac:prepare', 'prepare', p, caller),
     'dac:confirm': (p, caller) => dac('dac:confirm', 'confirm', p, caller),
@@ -685,12 +793,13 @@ function createHandlers({library, foobar, apple, lyrics, settings, dialog, shell
     'app:window': p => { const w = window(); if (p.action === 'minimize') w.minimize(); else if (p.action === 'maximize') w.isMaximized() ? w.unmaximize() : w.maximize(); else if (p.action === 'close') w.close(); else throw new Error('Invalid window action'); return {ok: true}; }
   };
   for (const [channel, handler] of Object.entries(h)) h[channel] = (payload, caller) => {
-    const allowed = commandAvailability(channel, getRuntimeState());
+    const allowed = commandAvailability(channel, getRuntimeState(), {payload, canRequestSafeOwnedExit});
     if (!allowed.ok) throw new Error(allowed.error);
     return handler(payload, caller);
   };
   Object.defineProperties(h, {closePlaybackContext: {value: () => playbackContext.close()},
-    invalidatePlaybackContext: {value: () => playbackContext.invalidate()}, readRuntimeStatus: {value: readRuntimeStatus}});
+    invalidatePlaybackContext: {value: () => playbackContext.invalidate()}, readRuntimeStatus: {value: readRuntimeStatus},
+    cancelHifi: {value: cancelHifi}});
   return h;
 }
 async function invokeSafely(handler, payload, caller) {
@@ -701,4 +810,4 @@ async function invokeSafely(handler, payload, caller) {
   }
 }
 
-module.exports = {APPLE_PLAYBACK_MAINTENANCE, record, string, numeric, createHandlers, createLibraryView, invokeSafely, mapPlayer, mapQueue, safeCoverPath, createAppleAdapter, unavailableAppleService, windowSize, validateDiagnosticLayout, registerApplicationSchemes, createLyricsTrackResolver, isTrustedApplicationSender, commandAvailability, validateSafeOwnedExitPayload};
+module.exports = {record, string, numeric, createHandlers, resolveHifiAlbum, createLibraryView, invokeSafely, mapPlayer, mapQueue, safeCoverPath, windowSize, validateDiagnosticLayout, registerApplicationSchemes, createLyricsTrackResolver, isTrustedApplicationSender, commandAvailability, validateSafeOwnedExitPayload};

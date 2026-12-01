@@ -6,7 +6,7 @@ const fs = require('node:fs/promises');
 const {createCanonicalTemp} = require('./helpers/canonical-temp.cjs');
 const path = require('node:path');
 const {DEFAULTS, mergeSettings, createSettingsService} = require('../src/main/settings');
-const {createHandlers, invokeSafely, mapPlayer, mapQueue, safeCoverPath, resolveFoobarDir, initializeBackend, prepareLocalPlaybackLifecycle, revealBeforeBackend, guardFoobarService, shutdownDesktop, withSmokeLyricsFixture, windowSize, validateSmokePlan, registerApplicationSchemes, createAppleMusicIntegration, createLyricsTrackResolver, isTrustedApplicationSender, isApprovedPublicRequest, createPublicFetchService} = require('../src/main/main');
+const {createHandlers, invokeSafely, mapPlayer, mapQueue, safeCoverPath, resolveFoobarDir, initializeBackend, prepareLocalPlaybackLifecycle, revealBeforeBackend, guardFoobarService, shutdownDesktop, withSmokeLyricsFixture, windowSize, validateSmokePlan, registerApplicationSchemes, createOnlineArtworkIntegration, createLyricsTrackResolver, isTrustedApplicationSender, isApprovedPublicRequest, createPublicFetchService} = require('../src/main/main');
 const {checkRendererAssets} = require('../scripts/build');
 const {preparePackageOutput, copyRuntimeTools, verifyPrivateBackend} = require('../scripts/package');
 test('online cover contact is opt-in, normalized and rejects unsafe or inferred identities', () => {
@@ -166,60 +166,54 @@ test('manual diagnostics accept only bounded viewport, overflow, motion and hex-
   assert.equal(exported.length, 1);
 });
 
-test('diagnostics retain legacy payloads and add only the explicit Apple scope without invoking payload getters', async () => {
+test('diagnostics accept empty and layout payloads and reject retired scopes without invoking payload getters', async () => {
   const requests = [], h = createHandlers({exportDiagnostics: async value => {requests.push(value); return {saved: true};}});
-  await h['app:exportDiagnostics']({}); await h['app:exportDiagnostics'](); await h['app:exportDiagnostics']({scope: 'apple'});
+  await h['app:exportDiagnostics']({}); await h['app:exportDiagnostics']();
   const layout = {width: 600, height: 1000, devicePixelRatio: 2, horizontalOverflow: false,
     appReducedMotion: false, systemReducedMotion: false, effectiveReducedMotion: false, accentColor: '#A8B9FF'};
-  await h['app:exportDiagnostics']({scope: 'apple', layout}); await h['app:exportDiagnostics']({layout});
-  assert.deepEqual(requests, [{}, {}, {scope: 'apple'}, {scope: 'apple', layout}, {layout}]);
+  await h['app:exportDiagnostics']({layout});
+  assert.deepEqual(requests, [{}, {}, {layout}]);
   let reads = 0;
   for (const key of ['scope', 'layout']) {
     const input = {}; Object.defineProperty(input, key, {get() {reads++; throw new Error('Private input');}});
     await assert.rejects(h['app:exportDiagnostics'](input));
   }
-  for (const input of [{scope: 'all'}, {scope: null}, {scope: 'apple', url: 'https://example.invalid'}, {scope: 'apple', [Symbol('extra')]: true}]) {
+  for (const input of [{scope: 'apple'}, {scope: 'all'}, {scope: null}, {scope: 'apple', url: 'https://example.invalid'}, {scope: 'apple', [Symbol('extra')]: true}]) {
     await assert.rejects(h['app:exportDiagnostics'](input));
   }
-  assert.equal(reads, 0); assert.equal(requests.length, 5);
+  assert.equal(reads, 0); assert.equal(requests.length, 3);
 });
 
-test('local image schemes have only required privileges and Apple artwork factory receives a registry-only URL function', async () => {
-  let schemes, registered, factoryOptions, closeCalls = 0; const registry = new Map(), handlers = new Map(), unhandled = [];
+test('local image schemes have only required privileges and online artwork uses only registered URLs', async () => {
+  let schemes, registered, closeCalls = 0; const registry = new Map(), handlers = new Map(), unhandled = [];
   const protocol = {registerSchemesAsPrivileged: value => {schemes = value;},
     handle: (scheme, handler) => {registered = scheme; handlers.set(scheme, handler);},
     unhandle: scheme => {unhandled.push(scheme); handlers.delete(scheme);}};
   registerApplicationSchemes(protocol);
-  assert.deepEqual(schemes, ['still-cover', 'still-apple-art'].map(scheme => ({scheme, privileges: {standard: true, secure: true, supportFetchAPI: true}})));
-  const knownUrl = 'still-apple-art://art/' + 'a'.repeat(64), fetched = [];
+  assert.deepEqual(schemes, ['still-cover', 'still-online-art'].map(scheme => ({scheme, privileges: {standard: true, secure: true, supportFetchAPI: true}})));
+  const knownUrl = 'still-online-art://art/' + 'a'.repeat(64), fetched = [];
   const artwork = {urlFor: input => {registry.set(knownUrl, input); return knownUrl;}, close: () => {closeCalls++; registry.clear();},
     handleRequest: async request => {const value = registry.get(request.url); if (!value) return new Response('', {status: 404}); fetched.push(value); return new Response('fixture');}};
-  const apple = {initialize() {throw new Error('Do not start');}, authorize() {throw new Error('Do not authorize');}};
-  const integration = await createAppleMusicIntegration({protocol, createArtworkService: () => artwork,
-    createMusicService: options => {factoryOptions = options; return apple;}, serviceOptions: {dataDir: 'fixture-data'}});
-  assert.equal(registered, 'still-apple-art'); assert.equal(integration.apple, apple); assert.equal(factoryOptions.dataDir, 'fixture-data');
-  assert.equal(integration.artworkUrlFor, factoryOptions.artworkUrlFor);
+  const integration = await createOnlineArtworkIntegration({protocol, createArtworkService: () => artwork});
+  assert.equal(registered, 'still-online-art');
   assert.equal((await handlers.get(registered)({url: knownUrl})).status, 404);
   assert.equal((await handlers.get(registered)({url: 'https://example.invalid/unregistered'})).status, 404);
   assert.deepEqual(fetched, []);
-  const remoteUrl = 'https://is1-ssl.mzstatic.com/image/thumb/fixture/512x512bb.jpg';
-  assert.equal(factoryOptions.artworkUrlFor(remoteUrl), knownUrl);
+  const remoteUrl = 'https://coverartarchive.org/release/12345678-1234-4234-8234-123456789abc/front-500';
+  assert.equal(integration.artworkUrlFor(remoteUrl), knownUrl);
   assert.equal((await handlers.get(registered)({url: knownUrl})).status, 200); assert.deepEqual(fetched, [remoteUrl]);
   await integration.closeArtwork(); await integration.closeArtwork();
-  assert.equal(closeCalls, 1); assert.deepEqual(unhandled, ['still-apple-art']); assert.equal(handlers.size, 0);
+  assert.equal(closeCalls, 1); assert.deepEqual(unhandled, ['still-online-art']); assert.equal(handlers.size, 0);
 });
 
-test('failed Apple factory startup and failed protocol registration close only their artwork service', async () => {
-  for (const stage of ['protocol', 'factory']) {
-    const events = [], failure = new Error(`fixture-${stage}`);
-    await assert.rejects(createAppleMusicIntegration({protocol: {
-      handle: scheme => {events.push(['handle', scheme]); if (stage === 'protocol') throw failure;},
-      unhandle: scheme => events.push(['unhandle', scheme])},
-    createArtworkService: () => ({urlFor: () => '', handleRequest: () => {}, close: () => events.push(['close'])}),
-    createMusicService: () => {events.push(['factory']); throw failure;}}), error => error === failure);
-    assert.deepEqual(events, stage === 'protocol' ? [['handle', 'still-apple-art'], ['close']] :
-      [['handle', 'still-apple-art'], ['factory'], ['unhandle', 'still-apple-art'], ['close']]);
-  }
+test('failed online artwork registration closes only its service', async () => {
+  const events = [], failure = new Error('synthetic protocol failure');
+  await assert.rejects(createOnlineArtworkIntegration({protocol: {
+    handle: scheme => {events.push(['handle', scheme]); throw failure;},
+    unhandle: scheme => {events.push(['unhandle', scheme]);}},
+    createArtworkService: () => ({urlFor: () => '', handleRequest: () => {}, close: () => events.push(['close'])})}),
+    error => error === failure);
+  assert.deepEqual(events, [['handle', 'still-online-art'], ['close']]);
 });
 
 test('application commands including diagnostic export still require the exact renderer, main frame and application URL', () => {
@@ -233,41 +227,30 @@ test('application commands including diagnostic export still require the exact r
   assert.equal(isTrustedApplicationSender(trusted, undefined, expectedUrl), false);
 });
 
-test('lyrics resolve Apple virtual song keys solely from known metadata while preserving original local IDs', async () => {
-  const localTrack = {id: 'local-original', path: 'E:\\Song.flac'}, lookups = [], localIds = []; let getterCalls = 0;
-  const metadata = {id: 'known-song', type: 'songs', source: 'apple', title: 'Song', artist: 'Artist', album: 'Album', duration: 180,
-    path: 'E:\\NEVER_READ_APPLE_PATH.flac', subsong: 9, credentials: 'NEVER_INCLUDE'};
-  Object.defineProperty(metadata, 'toJSON', {value() {getterCalls++; throw new Error('Never serialize provider objects');}});
-  const apple = {lookupMetadata: input => {lookups.push(input); return input.id === 'known-song' ? {...metadata, type: input.kind} : null;},
-    initialize() {throw new Error('No initialize');}, authorize() {throw new Error('No authorize');}, getState() {throw new Error('No extra reads');}};
-  const getTrack = createLyricsTrackResolver({library: {getTrack: id => {localIds.push(id); return localTrack;}}, apple});
-  assert.equal(await getTrack(localTrack.id), localTrack);
-  for (const kind of ['songs', 'library-songs']) {
-    assert.deepEqual(await getTrack(`apple:${kind}:known-song`), {id: `apple:${kind}:known-song`, type: kind, source: 'apple', subsong: 0,
-      title: 'Song', artist: 'Artist', album: 'Album', duration: 180});
-  }
-  for (const key of ['apple:songs:unknown', 'apple:albums:known-song', 'apple:songs:../../file', 'apple:songs:known-song:extra',
-    'apple:songs:https://private.invalid', 'apple:songs:' + 'x'.repeat(201), 'apple::known-song']) assert.equal(await getTrack(key), null);
-  assert.deepEqual(localIds, ['local-original']); assert.equal(getterCalls, 0);
-  assert.deepEqual(lookups, [{id: 'known-song', kind: 'songs'}, {id: 'known-song', kind: 'library-songs'}, {id: 'unknown', kind: 'songs'}]);
-  for (const replacement of [{...metadata, id: 'wrong'}, {...metadata, source: 'local'}, {...metadata, type: 'albums'}, {...metadata, title: ''}, null]) {
-    const resolve = createLyricsTrackResolver({library: {}, apple: {lookupMetadata: () => replacement}});
-    assert.equal(await resolve('apple:songs:known-song'), null);
-  }
+test('lyrics resolve only the identified local track and ignore retired provider metadata', async () => {
+  const localTrack = {id: 'local-original', title: 'Song'};
+  const calls = [];
+  const resolve = createLyricsTrackResolver({library: {getTrack(id) {calls.push(id); return id === localTrack.id ? localTrack : null;}},
+    apple: {lookupMetadata() {assert.fail('Retired provider must not be consulted');}}});
+  assert.equal(await resolve(localTrack.id), localTrack);
+  assert.equal(await resolve('apple:songs:known-song'), null);
+  assert.equal(await resolve({get id() {assert.fail('ID getter must not run');}}), null);
+  assert.deepEqual(calls, [localTrack.id, 'apple:songs:known-song']);
 });
 
-test('Apple metadata drives generic LRCLIB resolution and survives restart as offline cached lyrics without a file path', async t => {
+test('local metadata resolves LRCLIB and reopens cached lyrics offline without disclosing a file path', async t => {
   const {createLyricsService} = require('../src/main/lyrics');
-  const {root: dataDir, parent: tempParent} = createCanonicalTemp('still-apple-lyrics-integration-');
-  t.after(async () => {assert.equal(path.dirname(dataDir), tempParent); assert.ok(path.basename(dataDir).startsWith('still-apple-lyrics-integration-')); await fs.rm(dataDir, {recursive: true, force: true});});
-  const getTrack = createLyricsTrackResolver({library: {getTrack: () => null}, apple: {lookupMetadata: ({id, kind}) =>
-    id === 'known-song' ? {id, type: kind, source: 'apple', title: 'Song', artist: 'Artist', album: 'Album', duration: 180} : null}});
+  const {root: dataDir, parent: tempParent} = createCanonicalTemp('still-local-lyrics-integration-');
+  t.after(async () => {assert.equal(path.dirname(dataDir), tempParent); assert.ok(path.basename(dataDir).startsWith('still-local-lyrics-integration-')); await fs.rm(dataDir, {recursive: true, force: true});});
+  const trackId = 'known-song';
+  const track = {id: trackId, title: 'Song', artist: 'Artist', album: 'Album', duration: 180};
+  const getTrack = createLyricsTrackResolver({library: {getTrack: id => id === trackId ? track : null}});
   let reads = 0;
   const options = {dataDir, getTrack, getSettings: () => ({lyrics: {onlineEnabled: true, cacheEnabled: true}}), minRequestIntervalMs: 0,
     fetchImpl: async () => {reads++; return new Response(JSON.stringify({id: 10, trackName: 'Song', artistName: 'Artist', albumName: 'Album', duration: 180,
       instrumental: false, syncedLyrics: '[00:01]Known public metadata lyric', plainLyrics: 'Known public metadata lyric'}), {headers: {'content-type': 'application/json'}});}};
   const service = createLyricsService(options); t.after(() => service.close()); await service.initialize();
-  const trackId = 'apple:songs:known-song', document = await service.resolve({trackId});
+  const document = await service.resolve({trackId});
   assert.equal(document.source, 'LRCLIB'); assert.equal(document.trackId, trackId); assert.equal(document.status, 'ready');
   assert.equal(document.sourcePath, undefined); assert.equal(reads, 1); await service.close();
   const offline = createLyricsService({...options, getSettings: () => ({lyrics: {onlineEnabled: false, cacheEnabled: true}}),
@@ -279,7 +262,7 @@ test('Apple metadata drives generic LRCLIB resolution and survives restart as of
 });
 
 test('library and player presentation share cached cover decoration while stored local tracks and playback IDs stay intact', async () => {
-  const cachedUrl = 'still-apple-art://art/' + 'b'.repeat(64), embeddedUrl = 'still-cover://art/embedded.jpg';
+  const cachedUrl = 'still-online-art://art/' + 'b'.repeat(64), embeddedUrl = 'still-cover://art/embedded.jpg';
   const snapshot = {tracks: [{id: 'missing', path: 'E:\\Song.flac', subsong: 0, title: 'Song', artist: 'Artist', album: 'Album', coverUrl: ''},
     {id: 'embedded', path: 'E:\\Other.flac', subsong: 0, coverUrl: embeddedUrl}], playlists: [], folders: []};
   const storedBefore = JSON.stringify(snapshot), emitted = [];
@@ -295,12 +278,10 @@ test('library and player presentation share cached cover decoration while stored
   assert.equal((await h['library:list']()).tracks[0].coverUrl, cachedUrl);
   assert.equal((await h['library:refresh']()).tracks[0].coverUrl, cachedUrl); assert.equal(emitted.at(-1)[1].tracks[0].coverUrl, cachedUrl);
   assert.equal(JSON.stringify(snapshot), storedBefore);
-  const appleState = {source: 'apple', currentTrackId: 'provider-id', currentTrack: {id: 'provider-id', coverUrl: ''}};
-  assert.deepEqual(mapPlayer(appleState, snapshot.tracks, () => {throw new Error('Do not decorate an Apple provider track');}), appleState);
 });
 
 test('a library artwork update appears in the next real same-track player read without changing transport state', async () => {
-  const coverUrl = 'still-apple-art://art/' + 'd'.repeat(64), events = []; let ready = false, playerReads = 0;
+  const coverUrl = 'still-online-art://art/' + 'd'.repeat(64), events = []; let ready = false, playerReads = 0;
   const tracks = [{id: 'same-id', path: 'E:\\Song.flac', subsong: 0, title: 'Song', artist: 'Artist', album: 'Album', coverUrl: ''}];
   const librarySnapshot = {tracks, playlists: []};
   const realState = {source: 'local', lastSource: 'local', state: 'playing', available: true, currentTrackId: 'same-id',
@@ -351,13 +332,13 @@ test('public fetch uses one fresh memory session, forwards streaming cancellatio
 test('public fetch accepts only approved HTTPS source routes and exact bounded artwork host paths', () => {
   const mbid = '12345678-1234-4234-8234-123456789abc';
   for (const input of ['https://lrclib.net/api/search?q=Song', 'https://lrclib.net/api/get?track_name=Song&duration=180', 'https://lrclib.net/api/get/123',
-    'https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/fixture/512x512bb.jpg',
     'https://musicbrainz.org/ws/2/release/?query=Album&fmt=json&limit=50', `https://coverartarchive.org/release/${mbid}/front-500`,
     `https://archive.org/download/mbid-${mbid}/mbid-${mbid}-123_thumb500.jpg`,
     `https://ia123456.us.archive.org/23/items/mbid-${mbid}/mbid-${mbid}-123-500.jpg`]) assert.equal(isApprovedPublicRequest(input), true, input);
   for (const input of ['http://lrclib.net/api/search', 'https://lrclib.net:444/api/search', 'https://user:secret@lrclib.net/api/search',
     'https://lrclib.net/api/search#private', 'https://lrclib.net/account', 'https://lrclib.net/api/search?token=secret',
     'https://evil.lrclib.net/api/search', 'file:///private', 'https://127.0.0.1/', 'https://musicbrainz.org/account',
+    'https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/fixture/512x512bb.jpg',
     'https://is1-ssl.mzstatic.com/image/thumb/fixture/512x512bb.jpg?token=secret', 'https://is1-ssl.mzstatic.com/image/thumb/fixture/original.jpg',
     `https://coverartarchive.org/release/${mbid}/front`, `https://archive.org/download/private.jpg`,
     `https://ia123456.us.archive.org/23/items/mbid-${mbid}/other-123_thumb500.jpg`,
@@ -413,36 +394,29 @@ test('real lyric client factories share the isolated fake session and reach QQ f
   for (const [, options] of calls.slice(1)) assert.equal(options.referrer, 'https://y.qq.com/');
 });
 
-test('diagnostics observe only existing player/source/catalog/library reads without extra engine operations', async () => {
+test('diagnostics observe only existing local reads without extra engine operations', async () => {
   const observed = [], writes = [];
-  const source = {available: true, state: 'stopped', position: 0};
+  const state = {available: true, state: 'stopped', position: 0};
   const h = createHandlers({library: {list: () => ({tracks: [], playlists: []})},
-    foobar: {getState: async () => source, play: async () => writes.push('play'), capabilities: () => ({})},
-    apple: {getStatus: () => ({status: 'ready', capabilities: {search: true, library: true}}),
-      getState: async () => ({available: false, state: 'unavailable'}),
-      search: async () => ({items: [{id: 'catalog', title: 'Public metadata'}]}),
-      library: async () => ({items: [{id: 'library', title: 'Owned metadata'}]})},
+    localEngine: {getState: async () => state, play: async () => writes.push('play'), capabilities: () => ({})},
     settings: {get: () => DEFAULTS},
     observeDiagnosticPlayer: value => observed.push(['player', value]),
-    observeDiagnosticSources: value => observed.push(['sources', value]),
-    observeAppleRead: value => observed.push(['apple-read', value])});
+    observeDiagnosticSources: value => observed.push(['sources', value])});
+  assert.deepEqual(observed, []);
   await h['app:bootstrap']();
-  await h['apple:search']({term: 'Music'}); await h['apple:library']({kind: 'songs'});
-  assert.equal(observed.filter(value => value[0] === 'player').length, 1);
-  assert.equal(observed.filter(value => value[0] === 'sources').length, 1);
-  const reads = observed.filter(value => value[0] === 'apple-read').map(value => value[1]);
-  assert.deepEqual(reads.map(value => value.operation), ['search', 'library']);
-  assert.deepEqual(reads.map(value => value.result.items[0].id), ['catalog', 'library']);
+  assert.equal(observed.filter(([name]) => name === 'player').length, 1);
+  assert.equal(observed.filter(([name]) => name === 'sources').length, 1);
+  await h['library:list']();
+  assert.equal(observed.length, 2);
   assert.deepEqual(writes, []);
 });
 
-test('player context IPC is source-explicit, read-only and cannot probe an unverified backend or closed Apple session', async () => {
+test('player context IPC is source-explicit, read-only and cannot probe an unverified backend or retired sources', async () => {
   let probes = 0, reads = 0;
   const local = guardFoobarService({playbackContext: () => {reads++; throw new Error('No unverified HTTP');}, outputConnection: () => {probes++; throw new Error('No output probe');}}, () => ({available: false, verified: false}));
-  const h = createHandlers({foobar: local, apple: {getStatus: () => ({available: false, runtime: {sessionOpen: false}, capabilities: {queue: false}}),
-    getQueue: () => {throw new Error('No queue in a closed session');}}});
+  const h = createHandlers({foobar: local});
   const value = await h['player:context']({source: 'local'}); assert.equal(value.status, 'unavailable'); assert.deepEqual(value.items, []); assert.equal(value.capabilities.select, false);
-  assert.deepEqual((await h['player:context']({source: 'apple'})).items, []); assert.equal(probes, 0); assert.equal(reads, 0);
+  await assert.rejects(h['player:context']({source: 'apple'}), /Invalid playback context source/); assert.equal(probes, 0); assert.equal(reads, 0);
   let getters = 0; const input = {}; Object.defineProperty(input, 'source', {get() {getters++; return 'local';}});
   for (const payload of [input, {}, {source: 'queue'}, {source: 'local', select: 1}]) await assert.rejects(async () => h['player:context'](payload), /source/);
   assert.equal(getters, 0); assert.equal(Object.keys(h).includes('closePlaybackContext'), false); h.closePlaybackContext();
@@ -455,7 +429,7 @@ test('a new coordinated player command promptly invalidates a pending context re
   let generation = 1;
   const h = createHandlers({foobar: {playbackContext: () => {entered(); return gate;}}, library: {list: () => ({tracks: []})},
     coordinator: {currentGeneration: () => generation, currentRevision: () => 1,
-      command: async () => {generation++;}, getState: async () => ({source: 'local', state: 'paused', generation, revision: 1})}});
+      command: async () => ({source: 'local', state: 'paused', generation: ++generation, revision: 1}), getState: async () => ({source: 'local', state: 'paused', generation, revision: 1})}});
   const pending = h['player:context']({source: 'local'}); await started;
   await h['player:pause']({}); const value = await pending;
   assert.equal(value.status, 'unknown'); assert.deepEqual(value.items, []); assert.equal(value.currentIndex, null);
@@ -652,67 +626,48 @@ test('bootstrap retains library and useful unavailable state when backend cannot
   assert.equal(result.player.error, 'Backend unavailable');
   assert.equal(result.capabilities.outputSwitching, false);
   assert.deepEqual(result.library.tracks, []);
-  assert.equal(result.sources.apple.available, false);
-  assert.equal(result.sources.apple.capabilities.playback, false);
+  assert.deepEqual(Object.keys(result.sources), ['local']);
+  assert.equal(result.sources.local.capabilities.playback, false);
   assert.equal(result.selectedSource, 'local');
   assert.ok(Number.isInteger(result.player.generation));
   assert.ok(Number.isInteger(result.player.revision));
 });
 
-test('browsing source selection leaves real playback and generation unchanged', async () => {
+test('retired source requests leave current local playback unchanged', async () => {
   const commands = [], events = [];
   const library = {list: () => ({tracks: [], playlists: [], folders: []})};
   const foobar = {getState: async () => ({available: true, state: 'playing', currentTrack: {path: 'D:\\music\\real.flac', subsong: 0}}),
     cancelPending: () => commands.push('cancel'), pause: () => commands.push('pause'), stop: () => commands.push('stop'), play: () => commands.push('play')};
   const h = createHandlers({library, foobar, emit: (...args) => events.push(args)});
   const before = await h['player:state']();
-  assert.equal((await h['source:select']({source: 'apple'})).selectedSource, 'apple');
+  assert.equal(h['source:select'], undefined);
   const after = await h['player:state']();
   assert.equal(after.state, 'playing');
   assert.equal(after.source, 'local');
   assert.equal(after.generation, before.generation);
   assert.deepEqual(commands, []);
-  assert.equal(events.length, 1);
-  assert.equal(events[0][0], 'source');
-  await assert.rejects(h['player:play']({source: 'apple', trackId: 'invented'}), /尚未连接/);
+  assert.deepEqual(events, []);
+  await assert.rejects(h['player:play']({source: 'apple', trackId: 'invented'}), /Invalid playback source/);
   assert.deepEqual(commands, []);
-  assert.equal((await h['source:status']()).selectedSource, 'apple');
-  await assert.rejects(h['source:select']({source: 'external'}), /Invalid/);
+  assert.equal((await h['source:status']()).selectedSource, 'local');
 });
 
-test('unavailable Apple playback and unsupported queue capabilities cannot stop local playback', async () => {
-  const calls = [];
-  const h = createHandlers({library: {list: () => ({tracks: [], playlists: [], folders: []})},
-    foobar: {getState: async () => ({available: true, state: 'playing'}), cancelPending: () => calls.push('cancel'), stop: () => calls.push('stop')},
-    apple: {getStatus: () => ({provider: 'officialWeb', status: 'session-closed', available: false, message: 'Apple playback is not ready', capabilities: {authorize: true, playback: false, queue: true}}),
-      getState: async () => ({available: false, state: 'unavailable'}), cancelPending: () => calls.push('apple-cancel'), play: () => calls.push('apple-play')}});
-  const status = h['apple:status']();
-  assert.equal(status.capabilities.authorize, true);
-  assert.equal(status.capabilities.playback, false);
-  assert.equal(status.capabilities.queue, false);
-  assert.equal(status.available, false);
-  await assert.rejects(h['player:play']({source: 'apple', id: '123', kind: 'songs'}), /not ready/);
-  assert.deepEqual(calls, []);
+
+test('retired playback and queue requests reject before cancelling or stopping local output', async () => {
+  const writes = [];
+  const h = createHandlers({localEngine: {
+    getState: async () => ({available: true, state: 'playing'}),
+    cancelPending: () => writes.push('cancel'),
+    stop: () => writes.push('stop')
+  }});
+  assert.equal(h['apple:status'], undefined);
+  assert.equal(h['apple:queue'], undefined);
+  for (const input of [{source: 'apple', id: '123', kind: 'artists'}, {source: 'apple', ids: ['123', '456'], kind: 'songs'}]) {
+    await assert.rejects(h['player:play'](input), /Invalid playback source/);
+  }
+  assert.deepEqual(writes, []);
 });
 
-test('unsupported Apple playback types and batches reject before cancelling or stopping the local engine', async () => {
-  const calls = [];
-  const h = createHandlers({library: {list: () => ({tracks: [], playlists: [], folders: []})},
-    foobar: {cancelPending: () => calls.push('cancel'), stop: () => calls.push('stop'), getState: async () => ({available: true, state: 'playing'})},
-    apple: {getStatus: () => ({available: true, capabilities: {playback: true, queue: true, playableTypes: ['songs', 'library-songs']}}),
-      getState: async () => ({available: true, state: 'stopped'}), cancelPending: () => calls.push('apple-cancel')}});
-  assert.equal(h['apple:status']().capabilities.playback, true);
-  assert.equal(h['apple:status']().capabilities.queue, false);
-  await assert.rejects(h['player:play']({source: 'apple', id: '123', kind: 'artists'}), /no verified playback/);
-  await assert.rejects(h['player:play']({source: 'apple', ids: ['123', '456'], kind: 'songs'}), /unsupported Apple item IDs/);
-  assert.deepEqual(calls, []);
-});
-
-test('Apple state never resolves an Apple item ID to a local library path', () => {
-  const state = {source: 'apple', state: 'playing', currentTrackId: 'same-id', currentTrack: {id: 'same-id', title: 'Actual Apple title'}};
-  assert.deepEqual(mapPlayer(state, [{id: 'same-id', path: 'D:\\local.flac', title: 'Local title'}]), state);
-  assert.deepEqual(mapPlayer({...state, source: null, lastSource: 'apple'}, [{id: 'same-id', path: 'D:\\local.flac', title: 'Local title'}]), {...state, source: null, lastSource: 'apple'});
-});
 
 test('a slow backend startup leaves the visible window and offline bootstrap usable first', {timeout: 1000}, async () => {
   const events = [];
@@ -772,7 +727,8 @@ test('source status separates a reachable backend from disconnected, reconnected
   assert.equal(local.status, 'device-disconnected'); assert.equal(local.capabilities.playback, false);
   current = {...current, outputConnection: {...current.outputConnection, status: 'connected'}};
   local = (await h['source:status']()).sources.local;
-  assert.equal(local.status, 'device-reconnected'); assert.match(local.message, /不会自动恢复/);
+  assert.equal(local.status, 'device-reconnected'); assert.match(local.message, /请重试或选择播放/);
+  assert.equal(local.outputConnection.retryRequired, true);
   current = {...current, outputConnection: {status: 'unknown', endpointId: null, output: null, retryRequired: false}};
   local = (await h['source:status']()).sources.local;
   assert.equal(local.status, 'device-unknown'); assert.equal(local.capabilities.playback, false);

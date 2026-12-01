@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const vm = require('node:vm');
-const {createHandlers, invokeSafely, createDacCurrentReaders, createDacWindowConfirmation, verifyAppleOutputRelease} = require('../src/main/main');
+const {createHandlers, invokeSafely, createDacCurrentReaders, createDacWindowConfirmation} = require('../src/main/main');
 const {SMOKE_READ_CHANNELS} = require('../src/main/smoke');
 const {createFoobarService} = require('../src/main/foobar');
 const {createFakeBeefwebHttp} = require('./helpers/fake-beefweb-http');
@@ -96,35 +96,6 @@ test('the main confirmation binds the real window and cancels stale acceptance a
   assert.equal(await confirm({...request, scope: 'unrecognized'}, {sender, windowGeneration: generation}), false); assert.equal(calls, 2);
   result = gate.promise; const stale = confirm(request, {sender, windowGeneration: generation});
   generation++; controller.abort(); gate.resolve({response: 1}); assert.equal(await stale, false);
-});
-
-test('Apple fallback uses the same original operation and current owned device and refuses a retired late positive', async () => {
-  const session = {}, state = {session, selectionEpoch: 1, output}, controller = new AbortController();
-  let active = true, current = state, owned = true, reads = 0, probes = 0, gate;
-  const context = {signal: controller.signal, check() {assert.equal(controller.signal.aborted, false);}};
-  const rawFoobar = {getDacAuthorizationState: () => current, async readDacAuthorizationState({signal}) {reads++; assert.equal(signal, controller.signal); return current;}};
-  const backend = {getInfo: () => ({owned, available: true}), getSession: () => session,
-    async waitForExclusiveAccess(args) {
-      assert.equal(args.session, session); assert.equal(args.output, output); assert.equal(args.context, context); assert.equal(args.signal, controller.signal);
-      args.check(); probes++; if (gate) await gate.promise; return {released: true, evidence: {synthetic: true}};
-    }};
-  const run = () => verifyAppleOutputRelease({rawFoobar, backend, isActive: () => active}, {context, signal: controller.signal, check: context.check});
-  assert.equal((await run()).released, true);
-  owned = false; await assert.rejects(run(), {code: 'STILL_DAC_CONTEXT_CHANGED'}); assert.equal(reads, 1); assert.equal(probes, 1);
-  owned = true; active = false; await assert.rejects(run(), {code: 'STILL_DAC_CONTEXT_CHANGED'}); assert.equal(probes, 1);
-  active = true; gate = Promise.withResolvers(); const pending = run(), rejected = assert.rejects(pending, {code: 'STILL_DAC_CONTEXT_CHANGED'});
-  await new Promise(resolve => setImmediate(resolve)); assert.equal(probes, 2);
-  current = null; gate.resolve(); await rejected;
-});
-
-test('private Apple fallback can retain the fixed policy output and carries no dynamic session authority', async () => {
-  const controller = new AbortController(), context = {signal: controller.signal}; let probes = 0;
-  const result = await verifyAppleOutputRelease({rawFoobar: {getDacAuthorizationState() {assert.fail('private fixed-policy path requested a live DAC grant');}},
-    isActive: () => true, readFixedOutput: async () => output, backend: {async waitForExclusiveAccess(args) {
-      assert.equal(args.output, output); assert.equal(args.context, context); assert.equal(args.signal, controller.signal);
-      assert.equal(Object.hasOwn(args, 'session'), false); args.check(); probes++; return {released: true};
-    }}}, {context, signal: controller.signal});
-  assert.equal(result.released, true); assert.equal(probes, 1);
 });
 
 test('raw DAC authority is a fresh read of the same bound active stock output and changes revoke the epoch', async t => {

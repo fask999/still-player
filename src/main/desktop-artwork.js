@@ -5,7 +5,7 @@ const MAX_OUTPUT_BYTES = 512 * 1024;
 
 function isDesktopArtworkUrl(value) {
   if (typeof value !== 'string' || value.length > 2048) return false;
-  if (/^still-apple-art:\/\/art\/[a-f0-9]{64}$/.test(value)) return true;
+  if (/^still-online-art:\/\/art\/[a-f0-9]{64}$/.test(value)) return true;
   // The existing still-cover protocol handler independently resolves realpath
   // containment; this tighter gate only accepts one canonical cover-cache name.
   return /^still-cover:\/\/art\/[a-zA-Z0-9_-]+\.(?:jpg|jpeg|png|webp|gif|avif)$/i.test(value);

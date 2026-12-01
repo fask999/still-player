@@ -1,11 +1,12 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const {createHash} = require('node:crypto');
 const {spawnSync} = require('node:child_process');
-const {ROOT, regularBytes, sha256, assertNoLinks} = require('./package-public');
+const {ROOT, GST_VERSION, GST_ARCHIVE, fileRecordAt, regularBytes, sha256, assertNoLinks} = require('./package-public');
 const {loadRecipe} = require('./prepare-release-tools');
 const {artifactName, gitState, promotionFromJson, verifyCandidateDirectory} = require('./release-public');
-const {COMMIT, integer, safeZipEntries, writeEntries, assertNames} = require('./release-public-integrity');
+const {COMMIT, integer, CANDIDATE_ZIP_LIMIT, extractZip, safeZipEntries, writeEntries, HASH, assertNames} = require('./release-public-integrity');
 const API_VERSION = '2026-03-10';
 const RELEASE_PAGE_SIZE = 100;
 const MAX_RELEASE_PAGES = 20;
@@ -43,7 +44,7 @@ function releasePageLinks(link, base, repositoryId, page) {
 function makeClient({token, writable = false, fetcher = fetch} = {}) {
   if (!token || /[\r\n]/.test(token)) throw new Error('A scoped API token is required');
   const headers = {Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`, 'X-GitHub-Api-Version': API_VERSION, 'User-Agent': 'STILL-exact-artifact-release'};
-  async function request(method, endpoint, body, {download, releasePage, expectedStatus, maxJsonBytes = 8 * 1024 ** 2} = {}) {
+  async function request(method, endpoint, body, {download, transfer, releasePage, expectedStatus, maxJsonBytes = 8 * 1024 ** 2} = {}) {
     if (!endpoint.startsWith('/repos/') || endpoint.includes('..') || /[^a-zA-Z0-9_.\/-]/.test(endpoint)) throw new Error('Invalid fixed GitHub API endpoint');
     if (method !== 'GET' && !writable) throw new Error('Read-only promotion verifier cannot write');
     const query = releasePage === undefined ? '' : `?per_page=${RELEASE_PAGE_SIZE}&page=${releasePage}`;
@@ -58,25 +59,25 @@ function makeClient({token, writable = false, fetcher = fetch} = {}) {
       // Never forward the repository token to a signed storage URL.
       const storage = await fetcher(url.href, {redirect: 'error', signal: AbortSignal.timeout(120000)});
       if (storage.status !== 200) throw new Error(`GitHub storage${operation} failed: HTTP ${storage.status}`);
-      return boundedBytes(storage, 2 * 1024 ** 3);
+      return transfer ? streamVerified(storage, transfer) : boundedBytes(storage, CANDIDATE_ZIP_LIMIT);
     }
     if (!response.ok || (status !== undefined && response.status !== status)) throw new Error(`GitHub API ${method}${operation} failed: HTTP ${response.status}`);
-    if (download) return boundedBytes(response, 2 * 1024 ** 3);
+    if (download) return transfer ? streamVerified(response, transfer) : boundedBytes(response, CANDIDATE_ZIP_LIMIT);
     const bytes = await boundedBytes(response, maxJsonBytes);
     let data;
     try {data = JSON.parse(bytes.toString('utf8'));}
     catch {throw new Error('GitHub API returned invalid JSON');}
     return releasePage === undefined ? data : {data, link: response.headers.get('link')};
   }
-  async function download(repository, id, kind) {
+  async function download(repository, id, kind, transfer) {
     if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository) || !Number.isSafeInteger(id) || id < 1) throw new Error('Invalid fixed GitHub download identity');
     const resource = kind === 'artifact' ? `actions/artifacts/${id}/zip` : `releases/assets/${id}`;
-    return request('GET', `/repos/${repository}/${resource}`, undefined, {download: kind});
+    return request('GET', `/repos/${repository}/${resource}`, undefined, {download: kind, transfer});
   }
   return {
     get: endpoint => request('GET', endpoint),
-    downloadArtifact: (repository, id) => download(repository, id, 'artifact'),
-    downloadReleaseAsset: (repository, id) => download(repository, id, 'release asset'),
+    downloadArtifact: (repository, id, transfer) => download(repository, id, 'artifact', transfer),
+    downloadReleaseAsset: (repository, id, transfer) => download(repository, id, 'release asset', transfer),
     assertNoRelease: async ({repository, repositoryId}, tagName, commit, {log = () => {}} = {}) => {
       if (!writable || !COMMIT.test(commit) || !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository)) throw new Error('A write-authorized release listing is required');
       const base = `/repos/${repository}`, identity = await request('GET', base, undefined, {expectedStatus: 200});
@@ -109,16 +110,51 @@ function makeClient({token, writable = false, fetcher = fetch} = {}) {
       throw new Error('Release listing exceeds the reviewed pagination bound');
     },
     write: (method, endpoint, body) => request(method, endpoint, body),
-    upload: async (repository, releaseId, name, bytes) => {
+    upload: async (repository, releaseId, name, bytes, fromDisk) => {
       if (!writable || !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository)) throw new Error('Invalid release upload authority');
       integer(releaseId, 'draft release ID');
       if (!/^[a-zA-Z0-9._-]+$/.test(name)) throw new Error('Invalid closed asset name');
       const url = `https://uploads.github.com/repos/${repository}/releases/${releaseId}/assets?name=${encodeURIComponent(name)}`;
-      const response = await fetcher(url, {method: 'POST', redirect: 'error', headers: {...headers, 'Content-Type': 'application/octet-stream', 'Content-Length': String(bytes.length)}, body: bytes, signal: AbortSignal.timeout(120000)});
+      const body = fromDisk ? await fs.openAsBlob(assertNoLinks(fromDisk)) : bytes;
+      const length = fromDisk ? body.size : body.length;
+      if (fromDisk && length !== bytes) throw new Error('Release asset length changed before upload');
+      const response = await fetcher(url, {method: 'POST', redirect: 'error', headers: {...headers, 'Content-Type': 'application/octet-stream', 'Content-Length': String(length)}, body, signal: AbortSignal.timeout(600000)});
       if (!response.ok) throw new Error(`GitHub asset upload failed: HTTP ${response.status}`);
       return JSON.parse((await boundedBytes(response, 1024 * 1024)).toString('utf8'));
     }
   };
+}
+async function streamVerified(response, {bytes, sha256: expectedHash, destination}) {
+  if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > CANDIDATE_ZIP_LIMIT || !HASH.test(expectedHash) || !response.body) throw new Error('Invalid HTTP asset bound');
+  const length = response.headers.get('content-length');
+  if (length !== null && length !== String(bytes)) throw new Error('HTTP asset length header differs');
+  const encoding = response.headers.get('content-encoding');
+  if (encoding !== null && encoding !== 'identity') throw new Error('Unexpected HTTP asset encoding');
+  let file;
+  if (destination) {
+    const target = assertNoLinks(destination, {allowMissing: true}), parent = assertNoLinks(path.dirname(target));
+    const space = fs.statfsSync(parent, {bigint: true});
+    if (space.bavail * space.bsize < BigInt(bytes) + 32n * 1024n ** 2n) throw new Error('Insufficient space for HTTP asset download');
+    file = await fs.promises.open(target, 'wx');
+  }
+  try {
+    const digest = createHash('sha256'); let total = 0;
+    for await (const chunk of response.body) {
+      total += chunk.length;
+      if (total > bytes) throw new Error('HTTP asset exceeds exact size');
+      digest.update(chunk);
+      if (file) {
+        let offset = 0;
+        while (offset < chunk.length) {
+          const {bytesWritten} = await file.write(chunk, offset, chunk.length - offset);
+          if (!bytesWritten) throw new Error('HTTP asset disk write stalled');
+          offset += bytesWritten;
+        }
+      }
+    }
+    if (total !== bytes || digest.digest('hex') !== expectedHash) throw new Error('HTTP asset bytes differ');
+    return {bytes, sha256: expectedHash};
+  } finally {if (file) await file.close();}
 }
 async function boundedBytes(response, maximum) {
   if (!response.body) throw new Error('Missing API/download response body');
@@ -189,14 +225,30 @@ async function verifyPromotion({root = ROOT, event, env = process.env, client, w
   if (run.id !== promotion.candidate_run_id || run.run_attempt !== promotion.candidate_run_attempt || run.status !== 'completed' || run.conclusion !== 'success' || run.event !== 'push' ||
       run.head_sha !== promotion.commit || run.head_branch !== `release-candidate/${promotion.version}` || run.path !== policy.candidateWorkflow || run.repository?.id !== policy.repositoryId || run.head_repository?.id !== policy.repositoryId ||
       !policy.allowedActors.includes(run.actor?.login) || !policy.allowedActors.includes(run.triggering_actor?.login || run.actor?.login)) throw new Error('Exact candidate workflow attempt is not an approved successful own-repository push');
+  if (promotion.version === GST_VERSION) {
+    const jobs = await client.get(base + '/actions/runs/' + promotion.candidate_run_id + '/attempts/' + promotion.candidate_run_attempt + '/jobs');
+    if (jobs.total_count !== 2 || !Array.isArray(jobs.jobs) || jobs.jobs.length !== 2 ||
+        !['candidate', 'Exact Setup install and rollback (Windows x64)'].every(name => jobs.jobs.some(job => job.name === name &&
+          job.head_sha === promotion.commit && job.run_id === promotion.candidate_run_id &&
+          job.status === 'completed' && job.conclusion === 'success'))) throw new Error('The exact candidate attempt lacks its successful build and Setup rollback jobs');
+  }
   const artifact = await client.get(`${base}/actions/artifacts/${promotion.artifact_id}`);
   if (artifact.id !== promotion.artifact_id || artifact.expired !== false || artifact.name !== artifactName(promotion.version, promotion.commit) || artifact.digest !== promotion.artifact_digest ||
       artifact.workflow_run?.id !== promotion.candidate_run_id || artifact.workflow_run?.head_sha !== promotion.commit || artifact.workflow_run?.repository_id !== policy.repositoryId || artifact.workflow_run?.head_repository_id !== policy.repositoryId ||
-      !Number.isSafeInteger(artifact.size_in_bytes) || artifact.size_in_bytes < 1 || artifact.size_in_bytes > 2 * 1024 ** 3) throw new Error('Exact candidate artifact identity/digest differs');
-  const archive = await client.downloadArtifact(policy.repository, promotion.artifact_id);
-  if (archive.length !== artifact.size_in_bytes || `sha256:${sha256(archive)}` !== promotion.artifact_digest) throw new Error('Downloaded artifact ZIP differs from the accepted digest');
+      !Number.isSafeInteger(artifact.size_in_bytes) || artifact.size_in_bytes < 1 || artifact.size_in_bytes > CANDIDATE_ZIP_LIMIT) throw new Error('Exact candidate artifact identity/digest differs');
   const target = assertNoLinks(outputDirectory || path.join(root, 'tools/release-promotion-candidate'), {allowMissing: true});
-  writeEntries(safeZipEntries(archive), target);
+  if (promotion.version === GST_VERSION) {
+    const destination = target + '.zip';
+    const expected = {bytes: artifact.size_in_bytes, sha256: artifact.digest.slice(7)};
+    await client.downloadArtifact(policy.repository, promotion.artifact_id, {...expected, destination});
+    if (JSON.stringify(fileRecordAt(path.dirname(destination), path.basename(destination), CANDIDATE_ZIP_LIMIT)) !== JSON.stringify(expected)) throw new Error('Downloaded artifact ZIP differs from the accepted digest');
+    await extractZip(destination, target);
+    if (JSON.stringify(fileRecordAt(path.dirname(destination), path.basename(destination), CANDIDATE_ZIP_LIMIT)) !== JSON.stringify(expected)) throw new Error('Accepted ZIP changed during extraction');
+  } else {
+    const archive = await client.downloadArtifact(policy.repository, promotion.artifact_id);
+    if (archive.length !== artifact.size_in_bytes || 'sha256:' + sha256(archive) !== promotion.artifact_digest) throw new Error('Downloaded artifact ZIP differs from the accepted digest');
+    writeEntries(safeZipEntries(archive), target);
+  }
   const verified = verifyBundle(target, {sourceRoot, expected: promotion, policy});
   return {policy, base, tagName, tagSha: tag.sha, promotion, artifact, verified, outputDirectory: target, recoveryCommit: recovery ? event.after : null};
 }
@@ -206,6 +258,7 @@ async function publishVerified(result, client, {log = value => process.stdout.wr
   if (recoveryCommit) await verifyRecoveryRefs(client, base, recoveryCommit);
   const currentRef = await client.get(`${base}/git/ref/tags/${encodeURIComponent(tagName)}`);
   if (currentRef.ref !== `refs/tags/${tagName}` || currentRef.object?.type !== 'tag' || currentRef.object.sha !== tagSha) throw new Error('Tag changed before draft creation');
+  const gstreamer = promotion.version === GST_VERSION;
   const changes = promotion.version === '1.1.1' ? `
 
 ### 1.1.1 界面更新
@@ -214,7 +267,19 @@ async function publishVerified(result, client, {log = value => process.stdout.wr
 
 从旧版升级时，先关闭 STILL 并卸载旧版程序，再安装 1.1.1。曲库、设置、登录状态和专属播放内核保留在 \`%LOCALAPPDATA%\\STILL\`。` : '';
   const release = await client.write('POST', `${base}/releases`, {tag_name: tagName, name: `STILL ${promotion.version}`, draft: true, prerelease: false,
-    body: `STILL · 静室是一款独立 Windows 音乐播放器。${changes}
+    body: gstreamer ? [
+      'STILL · 静室是 Windows x64 本地音频播放器。', '',
+      '### 安装', '',
+      '在 Windows 10 或更新的 x64 版本上运行 STILL-1.1.3-Setup-x64.exe。升级时先关闭并卸载旧版程序。曲库、设置和音频文件会保留。Setup 未签名，可按 SHA256SUMS.txt 校验。', '',
+      '### 播放', '',
+      '随包的 GStreamer 1.28.9 支持本地文件和 CUE 子曲。音频设置提供输出设备、WASAPI 独占模式和信号路径。Hi-Fi 提供分析、响度、处理规则和 ABX。具体格式、模式和硬件边界见使用指南。', '',
+      '[使用指南](https://github.com/' + policy.repository + '/blob/' + tagName + '/docs/public-user-guide.md)', '',
+      '### 验证范围', '',
+      '历史 DX5 II 实机记录覆盖 WASAPI Event／Push 双向各 20/20，以及 DSF／DFF 的 Event DoP 驱动提交和释放。DX5 II 缺少匹配的原生 ASIO 驱动。DAC 锁态、USB 电气和模拟回采没有测量。', '',
+      '1.1.3 的发行验收针对同一提交和官方 Setup，覆盖软件回归、离线安装、从正常入口播放和换曲、歌词偏移读回及卸载回滚。此版本未重测 DX5 II 的物理链路。', '',
+      '对应源和构建配方随同发布，见 ' + GST_ARCHIVE.name + '。',
+      '构建来自 CI 运行 ' + promotion.candidate_run_id + ' 第 ' + promotion.candidate_run_attempt + ' 次尝试，工件 ' + promotion.artifact_id + '，提交 ' + promotion.commit + '。'
+    ].join('\n') : `STILL · 静室是一款独立 Windows 音乐播放器。${changes}
 
 ### 安装
 
@@ -245,20 +310,29 @@ Setup 未签名，Windows 可能显示未知发布者。请用 \`SHA256SUMS.txt\
   log(`Created own draft release ${release.id}; failures retain it for CEO review.`);
   const uploaded = [];
   for (const [name, expected] of Object.entries(verified.assets)) {
-    const bytes = regularBytes(verified.releaseRoot, name);
-    if (bytes.length !== expected.bytes || sha256(bytes) !== expected.sha256) throw new Error('Accepted asset changed before upload; own draft retained');
-    const asset = await client.upload(policy.repository, release.id, name, bytes);
+    let asset;
+    if (gstreamer) {
+      if (JSON.stringify(fileRecordAt(verified.releaseRoot, name)) !== JSON.stringify(expected)) throw new Error('Accepted asset changed before upload; own draft retained');
+      asset = await client.upload(policy.repository, release.id, name, expected.bytes, path.join(verified.releaseRoot, name));
+    } else {
+      const bytes = regularBytes(verified.releaseRoot, name);
+      if (bytes.length !== expected.bytes || sha256(bytes) !== expected.sha256) throw new Error('Accepted asset changed before upload; own draft retained');
+      asset = await client.upload(policy.repository, release.id, name, bytes);
+    }
     if (!Number.isSafeInteger(asset.id) || asset.name !== name || asset.size !== expected.bytes || asset.state !== 'uploaded') throw new Error('Uploaded asset metadata differs; own draft retained');
     uploaded.push({id: asset.id, name, ...expected});
   }
   const remote = await client.get(`${base}/releases/${release.id}`);
   if (remote.draft !== true || remote.tag_name !== tagName || remote.id !== release.id) throw new Error('Draft state changed before verification');
-  assertNames((remote.assets || []).map(asset => asset.name), Object.keys(verified.assets), 'remote five-asset release namespace');
+  assertNames((remote.assets || []).map(asset => asset.name), Object.keys(verified.assets), gstreamer ? 'remote six-asset release namespace' : 'remote five-asset release namespace');
   for (const expected of uploaded) {
     const asset = remote.assets.find(item => item.id === expected.id && item.name === expected.name);
     if (!asset || asset.size !== expected.bytes || asset.state !== 'uploaded') throw new Error('Remote asset identity/size differs; own draft retained');
-    const bytes = await client.downloadReleaseAsset(policy.repository, asset.id);
-    if (bytes.length !== expected.bytes || sha256(bytes) !== expected.sha256 || asset.digest && asset.digest !== `sha256:${expected.sha256}`) throw new Error('Remote asset bytes differ; own draft retained');
+    const expectedBytes = {bytes: expected.bytes, sha256: expected.sha256};
+    const remoteBytes = gstreamer ? await client.downloadReleaseAsset(policy.repository, asset.id, expectedBytes) : null;
+    const bytes = gstreamer ? null : await client.downloadReleaseAsset(policy.repository, asset.id);
+    if ((gstreamer ? JSON.stringify(remoteBytes) !== JSON.stringify(expectedBytes) : bytes.length !== expected.bytes || sha256(bytes) !== expected.sha256) ||
+        asset.digest && asset.digest !== `sha256:${expected.sha256}`) throw new Error('Remote asset bytes differ; own draft retained');
   }
   if (recoveryCommit) await verifyRecoveryRefs(client, base, recoveryCommit);
   const finalRef = await client.get(`${base}/git/ref/tags/${encodeURIComponent(tagName)}`);
@@ -284,4 +358,4 @@ async function main(args = process.argv.slice(2)) {
   }
 }
 if (require.main === module) main().catch(error => {process.stderr.write(`${error.message}\n`); process.exitCode = 1;});
-module.exports = {makeClient, boundedBytes, verifyTagEvent, verifyPromotion, publishVerified};
+module.exports = {makeClient, boundedBytes, streamVerified, verifyTagEvent, verifyPromotion, publishVerified};

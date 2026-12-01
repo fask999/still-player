@@ -59,10 +59,8 @@ test('export uses explicit public schema, keeps physical uncertainty and never c
   assert.equal(calls, 1); assert.deepEqual(Object.keys(result), ['saved', 'filePath', 'recordedAt']); assert.equal(result.saved, true);
   assert.equal(path.dirname(result.filePath), path.join(root, 'diagnostics'));
   assert.equal(value.snapshot.player.currentTrack.path, 'E:\\音乐\\fixture.flac'); assert.equal(value.snapshot.player.errorCode, 'STILL_HTTP_TIMEOUT');
-  assert.equal(value.snapshot.apple.state.controlled, true); assert.equal(value.snapshot.apple.state.authorizedAudio, true);
-  assert.equal(value.snapshot.apple.state.outputMuted, false); assert.equal(value.snapshot.apple.state.mayBeAudible, true);
-  assert.equal(value.snapshot.apple.queue.items.length, 5); assert.equal(value.snapshot.apple.queue.total, 12);
-  assert.equal(value.snapshot.sources.sources.apple.runtime.version, '155.0.4283.62');
+  assert.equal(value.snapshot.apple, undefined);
+  assert.equal(value.snapshot.sources.sources.apple, undefined);
   assert.equal(value.snapshot.backend.pid, 34567); assert.equal(value.snapshot.backend.manifestSha256, pin); assert.equal(value.snapshot.backend.executableSha256, pin);
   assert.equal(value.snapshot.build.buildId, pin); assert.equal(value.snapshot.build.electronVersion, '45.1.0');
   assert.equal(value.snapshot.audio.outputConnection.evidence.startCalled, false);
@@ -89,26 +87,10 @@ test('sensitive dictionaries, raw SDK/error objects, accessors, prototypes and t
   const {raw, value: artifact} = await exported(service);
   assert.equal(raw.includes(secret), false); assert.equal(getterCalls, 0); assert.equal(serializationCalls, 0);
   assert.equal(artifact.snapshot.player.currentTrack.title, undefined); assert.equal(artifact.snapshot.backend.errorCode, undefined);
-  assert.equal(artifact.snapshot.apple.state.currentTrackId, undefined); assert.equal(artifact.snapshot.player.errorCode, 'STILL_HTTP_TIMEOUT');
+  assert.equal(artifact.snapshot.apple, undefined); assert.equal(artifact.snapshot.player.errorCode, 'STILL_HTTP_TIMEOUT');
   await service.close();
 });
 
-test('Apple observations capture only already-returned pagination and at most five public metadata samples', async t => {
-  const root = await temporary(t); let snapshotCalls = 0;
-  const service = createDiagnosticsService({dataDir: root, now: fixedNow, getSnapshot: () => {snapshotCalls++; return {};}});
-  const items = Array.from({length: 37}, (_, i) => song(i));
-  service.observeAppleRead({operation: 'search', input: {term: secret, id: secret, limit: 25, offset: 50, token: secret},
-    result: {kind: 'songs', items, limit: 25, offset: 50, hasMore: true, next: `https://invalid/${secret}`, headers: secret}});
-  service.observeAppleRead({operation: 'library', input: {kind: 'playlist-songs', id: secret}, result: {items: [song(9)], limit: 1, offset: 0, hasMore: false}});
-  service.observeAppleRead({operation: 'play', input: {id: secret}, result: {items}});
-  assert.equal(snapshotCalls, 0);
-  const {raw, value} = await exported(service);
-  assert.equal(value.trace.length, 2); const search = value.trace[0].value;
-  assert.equal(search.operation, 'search'); assert.equal(search.kind, 'songs'); assert.equal(search.count, 37);
-  assert.equal(search.limit, 25); assert.equal(search.offset, 50); assert.equal(search.hasMore, true); assert.equal(search.samples.length, 5);
-  assert.equal(value.trace[1].value.kind, 'playlist-songs'); assert.equal(raw.includes(secret), false); assert.equal(raw.includes('term'), false);
-  await service.close();
-});
 
 test('source/player observations deduplicate sanitized changes and retain at most 240 recent events', async t => {
   const root = await temporary(t), service = createDiagnosticsService({dataDir: root, now: fixedNow, getSnapshot: () => ({})});
@@ -131,8 +113,7 @@ test('metadata and total artifact are bounded even with oversized observations, 
   for (let i = 0; i < 500; i++) service.observePlayer({state: 'playing', source: 'local', position: i, currentTrack: track});
   const {raw, value} = await exported(service);
   assert.ok(Buffer.byteLength(raw) <= 512 * 1024); assert.ok(value.trace.length <= 240); assert.ok(value.traceDropped > 260);
-  assert.equal(value.snapshot.player.currentTrack.title.length, 160); assert.equal(value.snapshot.apple.queue.items.length, 5);
-  assert.equal(value.snapshot.apple.queue.items[0].path, undefined); assert.equal(value.snapshot.apple.queue.items[0].subsong, undefined);
+  assert.equal(value.snapshot.player.currentTrack.title.length, 160); assert.equal(value.snapshot.apple, undefined);
   await service.close();
 });
 
@@ -188,7 +169,7 @@ test('close blocks queued/in-flight snapshot exports and later observations with
   assert.equal(starts, 0); assert.deepEqual(await fs.readdir(root), []);
 });
 
-test('malformed fields, arbitrary status/error text, URLs and Apple-local paths are discarded', async t => {
+test('malformed fields, arbitrary status/error text, URLs and retired source records are discarded', async t => {
   const root = await temporary(t);
   const service = createDiagnosticsService({dataDir: root, now: fixedNow, getSnapshot: () => ({
     player: {state: secret, source: 'remote', volume: Infinity, position: -1, generation: -3, errorCode: secret, currentTrack: {...song(1), title: `https://invalid/${secret}`}},
@@ -199,9 +180,8 @@ test('malformed fields, arbitrary status/error text, URLs and Apple-local paths 
   })});
   const {raw, value} = await exported(service);
   assert.equal(raw.includes(secret), false); assert.equal(value.snapshot.player.state, undefined); assert.equal(value.snapshot.player.volume, undefined);
-  assert.equal(value.snapshot.player.currentTrack.title, undefined); assert.equal(value.snapshot.apple.state.currentTrack.path, undefined);
-  assert.equal(value.snapshot.apple.state.outputMuted, null); assert.equal(value.snapshot.apple.state.audioReleaseUnverified, true);
-  assert.deepEqual(value.snapshot.sources.sources.apple.reasonCodes, ['needs-auth']); await service.close();
+  assert.equal(value.snapshot.player.currentTrack.title, undefined); assert.equal(value.snapshot.apple, undefined);
+  assert.equal(value.snapshot.sources.sources.apple, undefined); await service.close();
 });
 
 test('layout preserves portrait CSS size/DPR and computes effective motion from the actual app/system OR', async t => {
@@ -268,40 +248,24 @@ test('layout uses a detached latest value, deduplicates ignored changes and shar
   await service.close(); service.observeLayout({width: 123}); await assert.rejects(service.exportSnapshot(), {code: 'DIAGNOSTICS_CLOSED'});
 });
 
-test('Apple-only snapshots and traces exclude local observations even if a provider returns extra general fields', async t => {
-  const root = await temporary(t), localPath = 'E:\\PRIVATE_LOCAL_TRACK\\fixture.flac', raw = rawSnapshot();
-  raw.player.currentTrack.path = localPath;
-  const scopes = [], service = createDiagnosticsService({dataDir: root, getSnapshot: input => {scopes.push(input); return raw;}});
-  service.observePlayer(raw.player); service.observeSources(raw.sources);
-  service.observePlayer({...raw.apple.state, source: 'apple', currentTrack: {...song(1), path: localPath}});
-  service.observeAppleRead({operation: 'library', input: {kind: 'songs'}, result: {items: [song(1)]}});
-  service.observeLayout({width: 600, height: 1000});
-  const result = await service.exportSnapshot({scope: 'apple'}), serialized = await fs.readFile(result.filePath, 'utf8'), artifact = JSON.parse(serialized);
-  assert.deepEqual(scopes, [{scope: 'apple'}]); assert.deepEqual(Object.keys(artifact.snapshot), ['apple', 'build', 'layout']);
-  assert.equal(serialized.includes(localPath), false); assert.equal(serialized.includes('PRIVATE_LOCAL_TRACK'), false);
-  assert.equal(serialized.includes('foobar2000'), false); assert.equal(artifact.traceDropped, 1);
-  assert.deepEqual(artifact.trace.map(row => row.event), ['sources', 'player', 'apple-read', 'layout']);
-  assert.deepEqual(Object.keys(artifact.trace[0].value.sources), ['apple']);
-  assert.equal(artifact.trace[1].value.currentTrack.path, undefined); await service.close();
-});
 
-test('queued exports capture detached scope and layout per request while legacy no-argument exports still work', async t => {
+test('queued exports capture detached layout per request while legacy no-argument exports still work', async t => {
   const root = await temporary(t); let release, entered;
   const gate = new Promise(resolve => {release = resolve;}), started = new Promise(resolve => {entered = resolve;});
   const requests = [], service = createDiagnosticsService({dataDir: root, getSnapshot: async options => {
     requests.push(options); if (requests.length === 1) {entered(); await gate;} return rawSnapshot();}});
   service.observeLayout({width: 600, height: 1000});
-  const firstInput = {scope: 'apple', layout: {width: 601, height: 1001}}, first = service.exportSnapshot(firstInput);
+  const firstInput = {layout: {width: 601, height: 1001}}, first = service.exportSnapshot(firstInput);
   await started;
-  firstInput.scope = 'changed'; firstInput.layout.width = 999;
+  firstInput.layout.width = 999;
   const secondInput = {layout: {width: 602, height: 1002}}, second = service.exportSnapshot(secondInput);
-  secondInput.scope = 'apple'; secondInput.layout.width = 999;
+  secondInput.layout.width = 999;
   const third = service.exportSnapshot();
   service.observeLayout({width: 603, height: 1003});
   release();
   const results = await Promise.all([first, second, third]), artifacts = await Promise.all(results.map(async result => JSON.parse(await fs.readFile(result.filePath, 'utf8'))));
-  assert.deepEqual(requests, [{scope: 'apple'}, {}, {}]);
-  assert.equal(artifacts[0].scope, 'apple'); assert.deepEqual(Object.keys(artifacts[0].snapshot), ['apple', 'build', 'layout']);
+  assert.deepEqual(requests, [{}, {}, {}]);
+  assert.equal(artifacts[0].scope, undefined); assert.ok(artifacts[0].snapshot.player);
   assert.deepEqual(artifacts[0].snapshot.layout, {width: 601, height: 1001});
   assert.equal(artifacts[1].scope, undefined); assert.ok(artifacts[1].snapshot.backend);
   assert.deepEqual(artifacts[1].snapshot.layout, {width: 602, height: 1002});
@@ -321,7 +285,7 @@ test('scope options reject unknown fields and scope/layout accessors without exe
   assert.equal(reads, 0); assert.equal(snapshots, 0); assert.deepEqual(await fs.readdir(root), []); await service.close();
 });
 
-test('cached handoff diagnostics preserve the primary and cleanup codes separately and retain only sixteen explicit safe events', async t => {
+test('cached handoff diagnostics retain only approved local flags', async t => {
   const root = await temporary(t), endpoint = '{0.0.0.00000000}.{016F9F0C-AFE4-4072-9018-CCEBB576B4CB}'; let reads = 0;
   const current = {phase: 'blocked', code: 'STILL_OUTPUT_RELEASE_UNKNOWN', cleanupCode: 'STILL_HANDOFF_EXIT_UNVERIFIED', from: 'local', to: 'apple', sourceExited: false, sequence: 99,
     releaseEvidence: {classification: 'unknown', trustedEndpoint: true, endpoint, hresult: '0x887C001A', operation: 'Initialize', mode: 'shared', startCalled: false,
@@ -331,123 +295,8 @@ test('cached handoff diagnostics preserve the primary and cleanup codes separate
     sources: {sources: {local: {status: 'standby', available: false, connected: false, backendReachable: false, capabilities: {playback: false, canStartOnDemand: true}}}}};
   const service = createDiagnosticsService({dataDir: root, getSnapshot: () => value});
   const {raw, value: artifact} = await exported(service), handoff = artifact.snapshot.handoff;
-  assert.equal(handoff.current.code, 'STILL_OUTPUT_RELEASE_UNKNOWN'); assert.equal(handoff.current.cleanupCode, 'STILL_HANDOFF_EXIT_UNVERIFIED');
-  assert.equal(handoff.current.releaseEvidence.hresult, '0x887C001A'); assert.equal(handoff.current.releaseEvidence.classification, 'unknown');
-  assert.equal(handoff.current.sourceExited, false); assert.equal(handoff.current.releaseEvidence.startCalled, false);
-  assert.equal(handoff.history.length, 16); assert.equal(handoff.history[0].sequence, 4); assert.equal(handoff.history.at(-1).sequence, 19);
-  assert.equal(raw.includes(secret), false); assert.equal(reads, 0); assert.equal(handoff.current.releaseEvidence.observed, undefined);
+  assert.deepEqual(handoff, {pendingRestore: false, exitUnverified: true});
+  assert.equal(raw.includes(secret), false); assert.equal(reads, 0);
   const local = artifact.snapshot.sources.sources.local; assert.equal(local.status, 'standby'); assert.equal(local.connected, false); assert.equal(local.capabilities.canStartOnDemand, true);
-  const appleFile = await service.exportSnapshot({scope: 'apple'}), apple = JSON.parse(await fs.readFile(appleFile.filePath, 'utf8'));
-  assert.deepEqual(apple.snapshot.handoff, handoff); assert.equal(apple.snapshot.sources, undefined); await service.close();
-});
-
-test('handoff probe boundaries keep fixed native stages and cleanup HRESULTs without raw exceptions or source-exit inference', async t => {
-  const root = await temporary(t); let reads = 0;
-  const probe = {classification: 'unknown', trustedEndpoint: true, endpoint: null, operation: 'Initialize', mode: 'shared', hresult: '0x887C001A',
-    stage: 'Initialize', failureStage: 'Initialize', hresultSource: 'native-return', initializeCalled: true, startCalled: false,
-    nativeResults: Array.from({length: 20}, () => ({stage: 'Initialize', hresult: '0x887C001A', rawError: secret})),
-    cleanupComplete: true, cleanupFailures: [{resource: 'AudioClient', hresult: '0x80004005', error: secret}],
-    probeChildExited: true, probeExitCode: -1, actualDacRate: 192000, error: secret};
-  Object.defineProperty(probe, 'clientToken', {get() {reads++; throw new Error(secret);}});
-  const event = {phase: 'blocked', code: 'STILL_HANDOFF_DRAIN_UNVERIFIED', cleanupCode: 'STILL_OUTPUT_RELEASE_BUSY', from: 'local', to: 'apple',
-    sourceExited: null, sequence: 1, releaseEvidence: probe};
-  const service = createDiagnosticsService({dataDir: root, getSnapshot: () => ({handoff: {current: event, history: [event]}})});
-  const {raw, value} = await exported(service), saved = value.snapshot.handoff.current, evidence = saved.releaseEvidence;
-  assert.equal(saved.code, 'STILL_HANDOFF_DRAIN_UNVERIFIED'); assert.equal(saved.cleanupCode, 'STILL_OUTPUT_RELEASE_BUSY');
-  assert.equal(evidence.stage, 'Initialize'); assert.equal(evidence.failureStage, 'Initialize'); assert.equal(evidence.hresultSource, 'native-return');
-  assert.equal(evidence.nativeResults.length, 12); assert.deepEqual(evidence.cleanupFailures, [{resource: 'AudioClient', hresult: '0x80004005'}]);
-  assert.equal(evidence.probeChildExited, true); assert.equal(saved.sourceExited, null); assert.equal(evidence.probeExitCode, -1); assert.equal(evidence.actualDacRate, null);
-  assert.equal(raw.includes(secret), false); assert.equal(reads, 0); await service.close();
-});
-
-test('missing endpoint diagnostics retain exact observations without declaring release or invoking provider accessors', async t => {
-  const root = await temporary(t), endpoint = '{0.0.0.00000000}.{016F9F0C-AFE4-4072-9018-CCEBB576B4CB}'; let reads = 0;
-  const probe = {classification: 'unknown', trustedEndpoint: true, endpoint, observedEndpoint: null,
-    endpointStatus: 'missing', endpointStatusVerified: true, endpointState: null,
-    stage: 'GetDevice', failureStage: 'GetDevice', hresult: '0x80070490', hresultSource: 'native-return',
-    nativeResults: [{stage: 'GetDevice', hresult: '0x80070490'}], initialized: false, clientActivated: false,
-    initializeCalled: false, startCalled: false, probeChildExited: true, probeExitCode: 1, cleanupComplete: true, cleanupFailures: []};
-  Object.defineProperty(probe, 'deviceToken', {get() {reads++; throw new Error(secret);}});
-  const current = {phase: 'probe-failed', code: 'STILL_OUTPUT_RELEASE_UNKNOWN', from: 'local', to: 'apple', sourceExited: false, sequence: 1, releaseEvidence: probe};
-  const audioOutput = {path: 'webview2-system', mode: 'shared', exclusiveSupported: false, bitPerfectVerified: false, reasonCode: 'official-web-no-pcm-output', token: secret};
-  const service = createDiagnosticsService({dataDir: root, getSnapshot: () => ({handoff: {current}, apple: {
-    status: {audioOutput, capabilities: {exclusiveOutput: false, outputSelection: false, pcmAccess: false}}}})});
-  const {raw, value} = await exported(service), saved = value.snapshot.handoff.current;
-  assert.equal(saved.sourceExited, false); assert.equal(saved.releaseEvidence.classification, 'unknown');
-  assert.equal(saved.releaseEvidence.endpoint, endpoint); assert.equal(saved.releaseEvidence.observedEndpoint, null);
-  assert.equal(saved.releaseEvidence.endpointStatus, 'missing'); assert.equal(saved.releaseEvidence.endpointStatusVerified, true);
-  assert.equal(saved.releaseEvidence.endpointState, null); assert.equal(saved.releaseEvidence.initializeCalled, false);
-  assert.equal(saved.releaseEvidence.clientActivated, false); assert.equal(saved.releaseEvidence.initialized, false);
-  assert.deepEqual(saved.releaseEvidence.nativeResults, [{stage: 'GetDevice', hresult: '0x80070490'}]);
-  assert.deepEqual(value.snapshot.apple.status.audioOutput, {path: 'webview2-system', mode: 'shared', exclusiveSupported: false,
-    bitPerfectVerified: false, reasonCode: 'official-web-no-pcm-output'});
-  assert.deepEqual(value.snapshot.apple.status.capabilities, {exclusiveOutput: false, outputSelection: false, pcmAccess: false});
-  assert.equal(reads, 0); assert.equal(raw.includes(secret), false); await service.close();
-});
-
-test('Apple lifecycle safety fields keep fixed phases and unknown readback values without arbitrary status text', async t => {
-  const root = await temporary(t), service = createDiagnosticsService({dataDir: root, getSnapshot: () => ({apple: {
-    status: {pending: true, controlsReady: false, lifecyclePhase: 'closing'},
-    state: {state: 'unknown', pending: true, controlsReady: false, lifecyclePhase: 'closing', position: null, duration: null, outputMuted: null}}})});
-  const value = (await exported(service)).value.snapshot.apple;
-  assert.equal(value.status.lifecyclePhase, 'closing'); assert.equal(value.status.pending, true); assert.equal(value.status.controlsReady, false);
-  assert.equal(value.state.position, null); assert.equal(value.state.duration, null); assert.equal(value.state.outputMuted, null); assert.equal(value.state.lifecyclePhase, 'closing');
   await service.close();
-});
-
-test('Apple explicit operation history keeps the latest sixteen safe stages and never overwrites the newer last operation', async t => {
-  const root = await temporary(t); let reads = 0;
-  const latest = {method: 'play', stage: 'complete', code: null, kind: 'library-songs', id: 'i.new-C'};
-  const history = Array.from({length: 20}, (_, index) => ({method: 'play', stage: 'failed', code: 'official-player-not-ready', kind: 'library-songs', id: 'i.old-A',
-    failedFromStage: 'dispatch', origin: 'native-sdk-ready-timeout', operationId: index + 1, generation: index, args: {token: secret}, rawError: secret}));
-  history[19].operationId = 1; // Late A is recorded, independently of the current lastOperation C.
-  Object.defineProperty(history[18], 'url', {get() {reads++; throw new Error(secret);}});
-  history[17].origin = `https://private.invalid/${secret}`;
-  const service = createDiagnosticsService({dataDir: root, getSnapshot: () => ({apple: {status: {available: false, pending: true, controlsReady: false, lifecyclePhase: 'starting',
-    capabilities: {playback: false, canSubmitPlayIntent: true, playIntentTypes: ['songs', 'library-songs'], maxPlayItems: 1}, lastOperation: latest, operationHistory: history},
-    state: {state: 'loading', pending: true, position: null, duration: null, volume: null, outputMuted: null, currentTrackId: null, currentTrack: null}}})});
-  const saved = await service.exportSnapshot({scope: 'apple'}), raw = await fs.readFile(saved.filePath, 'utf8'), value = JSON.parse(raw).snapshot.apple;
-  assert.deepEqual(value.status.lastOperation, latest); assert.equal(value.status.operationHistory.length, 16);
-  assert.equal(value.status.operationHistory[0].operationId, 5); assert.equal(value.status.operationHistory.at(-1).id, 'i.old-A');
-  assert.equal(value.status.operationHistory.at(-1).origin, 'native-sdk-ready-timeout'); assert.equal(value.status.operationHistory.at(-1).failedFromStage, 'dispatch');
-  assert.equal(value.status.operationHistory[13].origin, undefined); assert.equal(value.status.available, false); assert.equal(value.status.capabilities.playback, false);
-  assert.equal(value.status.capabilities.canSubmitPlayIntent, true); assert.equal(value.status.capabilities.maxPlayItems, 1);
-  assert.equal(value.state.position, null); assert.equal(value.state.currentTrackId, null); assert.equal(value.state.currentTrack, null);
-  assert.equal(raw.includes(secret), false); assert.equal(reads, 0); await service.close();
-});
-
-test('Apple autoplay policy keeps only strict own booleans and the fixed producer decisions without inferring availability or verification', async t => {
-  const root = await temporary(t), decisions = ['not-seen', 'awaiting-request', 'revoked', 'allow-pending', 'allow-session', 'deny-kind', 'deny-core',
-    'deny-origin', 'deny-navigation', 'deny-revoked', 'deny-nonce', 'deny-expired', 'temporary-policy-unavailable', 'handler-unavailable'];
-  let policy;
-  const service = createDiagnosticsService({dataDir: root, getSnapshot: () => ({apple: {status: {status: 'session-closed', available: false,
-    autoplayPolicy: policy, verification: {selectedPlaybackReadback: false, subscriptionFullSong: false}}},
-    sources: {sources: {local: {autoplayPolicy: policy}, apple: {autoplayPolicy: policy}}}})});
-  for (const decision of decisions) {
-    policy = {configured: true, seen: decision !== 'not-seen', decision};
-    const value = (await exported(service)).value.snapshot;
-    assert.deepEqual(value.apple.status.autoplayPolicy, policy); assert.deepEqual(value.sources.sources.apple.autoplayPolicy, policy);
-    assert.equal(value.sources.sources.local.autoplayPolicy, undefined); assert.equal(value.apple.status.available, false);
-    assert.equal(value.apple.status.verification.subscriptionFullSong, false); assert.equal(value.apple.status.errorCode, undefined);
-  }
-  await service.close();
-});
-
-test('autoplay diagnostic reconstruction never reads getters/prototypes/toJSON or retains URI, nonce, arguments and unknown decisions', async t => {
-  const root = await temporary(t); let reads = 0, serializations = 0;
-  let policy = {configured: false, seen: false, decision: 'not-seen', rawUri: `https://private.invalid/${secret}`, nonce: secret, args: {token: secret}, provider: secret};
-  Object.defineProperty(policy, 'toJSON', {value() {serializations++; return {nonce: secret};}});
-  Object.defineProperty(policy, 'headers', {get() {reads++; throw new Error(secret);}});
-  const service = createDiagnosticsService({dataDir: root, getSnapshot: () => ({apple: {status: {autoplayPolicy: policy}}})});
-  let saved = await exported(service);
-  assert.deepEqual(saved.value.snapshot.apple.status.autoplayPolicy, {configured: false, seen: false, decision: 'not-seen'});
-  assert.equal(saved.raw.includes(secret), false); assert.equal(reads, 0); assert.equal(serializations, 0);
-  policy = {configured: 'true', seen: null, decision: `https://private.invalid/${secret}`};
-  Object.defineProperty(policy, 'configured', {get() {reads++; throw new Error(secret);}});
-  saved = await exported(service); assert.deepEqual(saved.value.snapshot.apple.status.autoplayPolicy, {}); assert.equal(saved.raw.includes(secret), false);
-  policy = Object.create({configured: true, seen: true, decision: 'allow-session'});
-  assert.deepEqual((await exported(service)).value.snapshot.apple.status.autoplayPolicy, {});
-  policy = secret;
-  assert.equal((await exported(service)).value.snapshot.apple.status.autoplayPolicy, undefined);
-  assert.equal(reads, 0); assert.equal(serializations, 0); await service.close();
 });

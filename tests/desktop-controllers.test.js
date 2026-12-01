@@ -127,13 +127,15 @@ test('global shortcuts never unregister another owner or register media keys, an
   shortcuts.dispose(); assert.deepEqual(removed, ['Control+Alt+S']); assert.equal(registered.has('Control+Alt+P'), true);
 });
 
-test('SMTC capabilities follow the actual source and explicit Apple methods, independent of the browsing source', () => {
+test('SMTC capabilities follow actual local playback and reject retired source DTOs', () => {
   const sources = sourceSnapshot();
   assert.equal(mediaCapabilities(actualPlayer(), sources).next, true);
   assert.equal(mediaCapabilities(actualPlayer({source: 'apple'}), sources).play, false);
   sources.sources.apple = {available: true, capabilities: {playback: true, toggle: true, seek: true, previous: false, next: false}};
   const apple = mediaCapabilities(actualPlayer({source: 'apple'}), sources);
-  assert.deepEqual(apple, {play: true, pause: true, stop: false, next: false, previous: false, seek: true});
+  assert.deepEqual(apple, {play: false, pause: false, stop: false, next: false, previous: false, seek: false});
+  sources.sources.local.capabilities.next = false;
+  assert.equal(mediaCapabilities(actualPlayer(), sources).next, false);
   assert.equal(mediaCapabilities(actualPlayer({stale: true}), sources).pause, false);
   assert.equal(mediaCapabilities(actualPlayer({source: null, state: 'stopped', lastSource: 'local'}), sources).play, false);
 });
@@ -393,7 +395,7 @@ test('an explicit native seek immediately publishes even a small verified positi
 test('desktop artwork accepts only canonical internal URLs and converts a bounded image to helper bytes', async () => {
   for (const value of ['https://example.com/cover.jpg', 'file:///C:/private.jpg', 'data:image/png;base64,AAAA',
     'still-cover://art/../private.jpg', 'still-cover://art/%2e%2e.jpg', 'still-cover://art/a.jpg?path=other']) assert.equal(isDesktopArtworkUrl(value), false);
-  assert.equal(isDesktopArtworkUrl(`still-apple-art://art/${'a'.repeat(64)}`), true);
+  assert.equal(isDesktopArtworkUrl(`still-online-art://art/${'a'.repeat(64)}`), true);
   const requests = [], resized = [], jpeg = Buffer.from('synthetic converted bytes');
   const image = {isEmpty: () => false, getSize: () => ({width: 2048, height: 1024}), resize(options) {resized.push(options); return image;}, toJPEG: () => jpeg};
   const artwork = createDesktopArtworkReader({net: {async fetch(url, options) {requests.push([url, options]); let read = false;
@@ -441,8 +443,8 @@ test('timer stops/releases the source read at expiry, passes an atomic generatio
     createMediaClient: fixture.factory, getSources: async () => sourceSnapshot(), getPlayer: async () => state,
     stopAndRelease: context => {stopContext = context; return stopGate.promise;}});
   desktop.observeSources(sourceSnapshot()); desktop.observePlayer(state); desktop.handlers['desktop:sleepTimer:set']({minutes: 1});
-  state = actualPlayer({source: 'apple', generation: 5});
-  clock.advance(60000); await settle(); assert.equal(stopContext.source, 'apple'); assert.equal(stopContext.generation, 5);
+  state = actualPlayer({source: 'local', generation: 5});
+  clock.advance(60000); await settle(); assert.equal(stopContext.source, 'local'); assert.equal(stopContext.generation, 5);
   const close = desktop.dispose; const closing = close();
   assert.equal(stopContext.signal.aborted, true); assert.equal(stopContext.isCurrent(), false); assert.equal(blocker.active.size, 0);
   stopGate.resolve({released: true, state: actualPlayer({source: null, state: 'stopped', generation: 6})}); await closing; await settle();

@@ -5,7 +5,8 @@ const assert = require('node:assert/strict');
 const {createFoobarService} = require('../src/main/foobar');
 const columns = (name, subsong = 0) => [`E:\\Music\\${name}.flac`, String(subsong), name, 'Artist', 'Album', '180'];
 function fixture(t, options = {}) {
-  const calls = [], items = [columns('Duplicate'), columns('Other'), columns('Duplicate')]; let queries = 0, pages = 0, probes = 0;
+  const calls = [], items = [columns('Duplicate'), columns('Other'), columns('Duplicate')];
+  if (options.fill) for (let index = items.length; index < options.fill; index++) items.push(columns('Fixture ' + index)); let queries = 0, pages = 0, probes = 0;
   const fetch = async (input, init) => {
     const url = new URL(input), route = url.pathname.replace('/api/', ''); calls.push([route, init, url.searchParams]);
     assert.equal(init.method, 'GET');
@@ -41,9 +42,12 @@ test('same-count content edits and an active occurrence change fail the double-r
   const moved = fixture(t, {finalIndex: 0}), result = await moved.service.playbackContext();
   assert.equal(result.status, 'unknown'); assert.equal(result.reason, 'context-changed'); assert.deepEqual(result.items, []); assert.equal(result.currentIndex, null);
 });
-test('oversized contexts stop before page reads and metadata identity changes are not reported as ready', async t => {
-  const large = fixture(t, {total: 501}), result = await large.service.playbackContext();
-  assert.equal(result.reason, 'context-too-large'); assert.equal(large.calls.length, 1);
+test('large contexts return a bounded read-only window and reject changed metadata', async t => {
+  const large = fixture(t, {fill: 501}), result = await large.service.playbackContext({maxItems: 8, pageSize: 4});
+  assert.equal(result.status, 'ready'); assert.equal(result.total, 501); assert.equal(result.offset, 0);
+  assert.equal(result.items.length, 8); assert.equal(result.currentIndex, 2);
+  assert.equal(result.selectionToken, undefined); assert.equal(result.capabilities.select, false); assert.equal(result.predictNeighbors, false);
+  assert.deepEqual(large.calls.map(([route]) => route), ['query','playlists/real/items/0:4','playlists/real/items/4:4','playlists/real/items/0:4','playlists/real/items/4:4','query']);
   const changed = fixture(t, {onQuery: ({queries, items}) => {if (queries === 2) items[2] = columns('Different active file');}});
   assert.equal((await changed.service.playbackContext()).status, 'unknown');
   await assert.rejects(large.service.playbackContext({maxItems: 501}), /limits/);
