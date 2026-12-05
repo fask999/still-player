@@ -46,10 +46,12 @@ FLAC 整轨文件内含标准二进制 CUESHEET 时，可直接导入该文件�
 
 ## 重建
 
+以下命令从源码仓库根目录运行。安装版中对应的脚本位于 `resources/app/scripts`。
+
 Windows 使用 Visual Studio 2022 x64 C++ Build Tools。以下脚本下载并校验固定版本的 GStreamer，编译本机播放进程和支持精确 PCM 协商的 WASAPI2 插件，并部署应用自用运行时。已有同版的 MSVC x64 SDK 可用 `-SdkRoot` 传入。`-BuildOnly` 在构建目录保留播放进程和插件文件。
 
 ```powershell
-powershell -NoProfile -File resources/app/scripts/build-gstreamer-windows.ps1
+powershell -NoProfile -File scripts/build-gstreamer-windows.ps1 -BuildOnly
 ```
 
 在 Ubuntu 20.04 上重新编译播放进程可运行以下命令。
@@ -57,13 +59,13 @@ powershell -NoProfile -File resources/app/scripts/build-gstreamer-windows.ps1
 ```sh
 sudo apt install build-essential pkg-config libgstreamer1.0-dev \
   libgstreamer-plugins-base1.0-dev libasound2-dev
-sh resources/app/scripts/build-gstreamer-linux.sh
+sh scripts/build-gstreamer-linux.sh
 ```
 
 Linux 打包脚本使用官方的 `electron-v45.1.0-linux-x64.zip` 和已编译的 Linux x64 播放进程。
 
 ```sh
-python3 resources/app/scripts/package-gstreamer-linux.py \
+python3 scripts/package-gstreamer-linux.py \
   --electron-zip electron-v45.1.0-linux-x64.zip \
   --output dist/Still-GStreamer-linux-x64.tar.gz
 ```

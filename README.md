@@ -1,60 +1,83 @@
 # STILL · 静室
 
-> **STILL 1.1.3（Windows x64）** 使用随包的 GStreamer 播放本地音乐。安装和升级见 [1.1.3 发布说明](https://github.com/fask999/still-player/releases/tag/v1.1.3)，播放和音频功能见 [GStreamer 指南](docs/gstreamer-playback.md)。
-> 历史 DX5 II 实机记录覆盖 WASAPI Event／Push 双向各 20/20，以及 DSF／DFF 的 Event DoP 驱动提交和释放。DX5 II 缺少匹配的原生 ASIO 驱动。DAC 锁态、USB 电气和模拟回采没有测量。
-> 1.1.3 候选的验证范围是软件回归与发行闭包。正式发布以同一提交的官方 Setup 完成离线安装、正常入口播放和换曲、歌词偏移读回及卸载回滚为前提。此候选未重测 DX5 II 的物理链路。
-> 下文是 1.1.2 及更早公开版的 foobar2000／Apple Music 说明。
+STILL · 静室是一款面向 **Windows x64** 与 **Ubuntu x64** 的独立本地 Hi-Fi 桌面音乐播放器。基于原生 **GStreamer** 播放与离线分析引擎，配合 **Acoustic Gallery 2.0** 界面，在安静克制的唱片库、可视化信号路径与音频实验室之间专注本地无损聆听。
 
-STILL 是一款独立的 Windows 桌面音乐播放器。把自己的音乐收进安静的唱片库，在歌词与封面之间聆听；也可以通过 Apple Music 官方网页会话浏览和播放订阅内容。STILL 并非 foobar2000 官方产品，也未获得其作者背书。
+> **当前发布概览**
+> - **最新预发布（推荐体验）**：[`installers-1.1.3-preview.2`](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.2) — **STILL 1.1.3（Acoustic Gallery 2.0 + GStreamer 原生 Hi-Fi 引擎 + 真 20Hz 实时频谱）**，提供 Windows x64 与 Ubuntu x64 安装包。
+> - **历史稳定版（旧架构）**：[`v1.1.2`](https://github.com/fask999/still-player/releases/tag/v1.1.2) — 对应当前 `main` 分支历史源码基线的旧版 Windows（foobar2000 + Apple Music）发布包。
 
 ![STILL 本地唱片库界面](docs/images/library.png)
 
 ![STILL 听音与歌词界面](docs/images/listening.png)
 
-> 界面预览拍摄于本次功能更新之前，使用自编曲名、歌词和原创示意封面；STILL 不附带音乐。[查看素材来源](docs/images/README.md)。
+> 上方两张预览图拍摄于 Acoustic Gallery 2.0 重做之前，使用自编曲名、歌词和原创示意封面；STILL 不附带任何音乐文件。[查看素材来源](docs/images/README.md)。
 
-## 开始使用
+## 下载与安装（STILL 1.1.3 预发布）
 
-1. 在 Windows 10 或更新版本的 x64 系统上，确认已安装 .NET Framework 4.8 或更新版本，从 [v1.1.2 Releases 页面](https://github.com/fask999/still-player/releases/tag/v1.1.2) 下载 `STILL-1.1.2-Setup-x64.exe` 并运行。安装时可选择程序目录；默认位置是 `%LOCALAPPDATA%\Programs\STILL`。安装和使用无需自行安装 Node.js、开发 SDK 或已有 foobar2000。
-2. 首次打开 STILL，等待它在 `%LOCALAPPDATA%\STILL` 中自动准备独立播放内核和组件。打开左下角 **音频与设置** 查看准备进度、连接状态和重试入口。安装包随附未修改的官方 foobar2000 安装文件，不需要预先安装或复用已有的 foobar2000。
-3. 打开 **音频与设置**，明确选择带设备名称的具体共享输出，避免使用 `Default` 或“主声音驱动程序”等模糊选项。这是播放本地音乐和 Apple Music 前都需要完成的步骤。
-4. 选择 **导入文件** 或 **导入文件夹**，然后在唱片、曲目、艺术家或播放列表中选择音乐。
+前往 [STILL 1.1.3 — Acoustic Gallery 2.0 Releases 页面](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.2) 下载对应平台安装包及 `SHA256SUMS.txt` 校验文件：
 
-使用 Apple Music 时，系统还需安装 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)；随包的 SDK 文件不等于浏览器运行时。选择左侧 **Apple** 并按提示打开官方会话、自行登录。登录和浏览可在内核设置前进行，但播放前须完成上面的本地内核及具体共享输出设置。可用内容与播放能力取决于账户、订阅、地区和网页环境。详细步骤、设备设置和故障排查见 [用户指南](docs/public-user-guide.md)。
+### Windows x64（Windows 10 / 11）
 
-## 功能
+1. 下载并运行 `STILL-1.1.3-Setup-x64.exe`（默认安装至 `%LOCALAPPDATA%\Programs\STILL`，当前安装程序未进行 Authenticode 签名 / unsigned）。
+2. 安装包内置 Electron 45.1.0、私有 GStreamer 1.28.9 运行时、支持精确 PCM 协商的修改版 WASAPI2 插件与 `gstaudiobuffersplit` 频谱切片插件，**无需自行安装 Node.js、GStreamer 或 foobar2000**。
+3. 打开 **音频与设置 → 音频 → 本地播放输出**，选择系统共享设备或标有 **WASAPI 独占** 的 USB DAC 端点。
+4. 通过顶栏 **+ 导入**（选择文件或文件夹）建立本地曲库。曲库、播放列表、歌词缓存与偏好存于 `%LOCALAPPDATA%\STILL`。
 
-- **本地音乐库**：按专辑、曲目和艺术家浏览，搜索音乐、创建播放列表，管理临时队列；可选择 CUE 文件导入其已核验曲目，原音频保持不变。
-- **听音与歌词**：点击底部封面进入听音界面；显示可用的原文和译文，支持内嵌歌词、本地导入、在线查找、缓存和逐曲时间微调。
-- **封面与桌面**：优先使用音频内嵌封面，也支持同目录封面和分层缓存；记住窗口位置，提供播放时防止系统睡眠、定时停止及 Windows 媒体键。
-- **Apple Music 官方会话**：登录后可按实际可用能力浏览、搜索和播放。播放和曲库的可用性以官方会话返回的状态为准。
-- **个性化**：调整光线与外观，或开启减少界面动效；常用播放、输出和诊断入口位于左下角的 **音频与设置**。
+### Ubuntu x64（20.04 / 22.04 / 24.04）
 
-## 音频输出
+- **DEB 安装包（推荐）**：下载 `still-player_1.1.3_amd64.deb` 并执行：
+  ```bash
+  sudo apt update
+  sudo apt install ./still-player_1.1.3_amd64.deb
+  # 建议安装 plugins-bad 与 libav 以启用 20Hz 精确频谱切片与更全解码支持：
+  sudo apt install gstreamer1.0-plugins-bad gstreamer1.0-libav
+  ```
+- **便携归档**：下载 `STILL-1.1.3-Ubuntu-x64.tar.gz`，解压后运行 `./Still-GStreamer/Still`。
+- 本地曲库与偏好默认存于 `${XDG_DATA_HOME:-$HOME/.local/share}/STILL`（可通过 `STILL_DATA_DIR` 指定备用目录）；支持系统默认输出与 **ALSA 硬件直通（`hw:`）**。
 
-本地音乐由 STILL 管理的 foobar2000 内核播放，默认使用系统共享输出。可在 **音频与设置** 中为本地播放选择可用设备；若设备提供 WASAPI 独占选项，可根据当前设备格式明确选择。独占是否实际可用取决于设备、驱动和当前占用情况；界面的配置读回不等于硬件实际格式或独占状态的测量。
+## 核心功能（1.1.3 — Acoustic Gallery 2.0）
 
-本版 Apple Music 官方网页会话通过 Windows 系统输出，本地输出选择不会改变它的输出设备；如要通过 USB DAC 听 Apple Music，请在 Windows 中设置网页会话使用的设备。本版尚未提供 Apple 播放流的应用内精确设备选择或可验证的 WASAPI 独占，不承诺自动切换 DAC 采样率。
+- **Acoustic Gallery 2.0 视觉与交互**：
+  - 提供**黑曜石画廊 (`obsidian`)**、**暖石墨工作台 (`warm-studio`)**、**宣纸画廊 (`paper-light`)** 三套主题，默认遵循封面真实原色。
+  - 极简无序号曲目列表、底栏歌名右侧实时歌词（点击直达听音室歌词页）、`Ctrl+K` 全局命令面板，以及横屏与竖屏深度自适应布局。
+  - 非阻塞右侧抽屉整合**插播队列**、仿 Roon **5 节点音频信号路径**（源音频 → 解码 → 应用 DSP → 数字音量与抖动 → 硬件端点）与**曲目技术规格检视器**。
+- **原生 GStreamer Hi-Fi 播放与直通输出**：
+  - 支持主流无损/有损音频格式、外置 `.cue` 与 FLAC 内嵌二进制 `CUESHEET` 分轨，以及相邻同源 CUE 和格式匹配 FLAC/WAV 的连续无缝播放。
+  - Windows 支持 **WASAPI2 独占输出**（保留原采样率、有效位深与声道布局），Ubuntu 支持 **ALSA `hw:` 硬件直通**；100% 音量绕过数字衰减。
+  - 支持按设备与源采样率保存固定 SRC 规则（F64 / GStreamer quality 10）、按曲目或专辑 BS.1770 响度与真峰保护，以及 Windows 已核验端点的 **DSD（DoP / 原生 ASIO）**。
+- **一级全屏音频实验室（Hi-Fi Lab）**：
+  - 离线 WAV / FLAC 单曲与专辑测量：BS.1770 响度（LUFS）、True Peak（dBTP）、Sample Peak（dBFS）、峰均比、削波检测与对数频段能量分布图。
+  - A/B 样本逐帧对比与偏移检测；在支持有效位策略与提交读回的 Windows WASAPI 独占输出上提供 **ABX 双盲测试台**（支持 `1 / 2 / 3 / A / B / P` 快捷键）。
+- **真 20Hz 实时频谱与沉浸听音室**：
+  - 独立分析分支以 4096 点周期 Hann 窗与 48 个对数频带按 **20 次/秒（50ms）** 稳定采样，配合沉浸听音室“声学舞台”平滑可视化。
+  - 支持内嵌歌词、本地导入、在线检索、译文显示与逐曲时间微调；支持封面缓存、窗口位置记忆、防休眠、定时停止与系统媒体键。
 
-## 验证状态
+## 音频输出与测量边界说明
 
-在独立的 Windows 实机静音测试中，本地播放经 USB 共享输出推进约 36 秒。隔离索引识别了两首 CUE 曲目，主播放的队列、列表和来源保持一致。切换到时长 45 秒的第二首后，标题与播放进度正确读回。测试结束后，专属内核进程树和读取锁正常退出。
+- **信号路径读回**：信号路径页分别展示解码 PCM、应用级处理（SRC / 响度）、数字音量/TPDF 抖动及驱动打开时的端点格式（WASAPI2 独占或 ALSA 硬件参数）。系统共享混音后的实际格式以及 DAC 硬件锁相/模拟端表现需以独立测量为准。
 
-## 开发与构建
+## 源码与开发
 
-源码检查需要 Node.js 24 或更新版本以及 npm。在干净检出中运行：
+本分支保存 STILL 1.1.3 Acoustic Gallery 2.0 的当前源码。可复核的源码提交是 [`244f7c06b1b38986c4ba5b5a534137d6837337e4`](https://github.com/fask999/still-player/commit/244f7c06b1b38986c4ba5b5a534137d6837337e4)。
+
+现有安装包的下载、校验值和源码出处以各自发布页为准。此分支的变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+
+从仓库根目录执行检查。需要 Node.js 24 或更新版本。
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund
-npm run lint
 npm test
-npm run build
+npm run lint
 ```
 
-`--ignore-scripts` 适合源码检查，不会在依赖安装期间下载或运行 Electron；`build` 检查源码和运行时资源，并不生成可运行安装包。桌面运行与集成说明见 [开发文档](docs/build-and-integration.md)，公开安装包的构建入口见 [安装版说明](docs/public-installer.md)，测试隔离与显式集成入口见 [测试说明](docs/testing.md)。不要将本机私有 foobar 后端或用户数据打入公开发布包。
+干净检出的 Node 测试有 248 项通过、20 项跳过。Windows GStreamer 播放进程和私有 WASAPI2 插件通过编译，另有 4 项离线联动通过、1 项跳过。ESLint 报告 12 处未使用变量。Ubuntu 安装包构建和物理 DAC 播放未在本次验证中运行。
+
+原生编译与 Linux 打包步骤见 [GStreamer 本地播放指南](docs/gstreamer-playback.md)。
 
 ## 第三方组件与许可
 
-STILL 使用 foobar2000、Beefweb、7-Zip、Electron、Microsoft WebView2 及其他第三方组件。各组件的许可和公告随相应源码或发行文件保留；foobar2000 使用其官方许可条款。详情、相应源码与许可文件位置见 [第三方公告](THIRD_PARTY_NOTICES.md)。项目仓库当前没有声明适用于整个项目的开源许可证，请勿据此假定其他授权。
+- **STILL 1.1.3（GStreamer 预发布包）** 使用 Electron 45.1.0、GStreamer 1.28.9（含修改版 LGPL WASAPI2 插件，对应上游源归档与构建说明位于 [`installers-1.1.3-preview.1`](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.1) 及安装目录 `resources/gstreamer/win32-x64/share`）、`music-metadata`、NSIS 等第三方组件，安装目录内完整保留 `LICENSE`、`LICENSES.chromium.html` 与 `THIRD-PARTY-NOTICES.txt`。
+- **STILL 1.1.2 及更早版本** 涉及的 foobar2000、Beefweb、7-Zip、WebView2 等第三方组件许可见 [第三方公告](THIRD_PARTY_NOTICES.md)。STILL 并非 foobar2000 或 GStreamer 官方产品，亦未获得其作者背书。
+- 本仓库当前未声明适用于整个项目的开源许可证，请勿据此假定其他授权。
 
-STILL 的使用问题和反馈请提交至 [项目 Issues](https://github.com/fask999/still-player/issues)，不要作为 foobar2000 官方产品的问题提交。
+使用问题、缺陷报告与建议请提交至 [GitHub Issues](https://github.com/fask999/still-player/issues)。
