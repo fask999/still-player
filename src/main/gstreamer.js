@@ -10,9 +10,9 @@ const {setTimeout: delay} = require('node:timers/promises');
 const {createHifiAnalysis} = require('./hifi-analysis');
 const {createAbxService} = require('./hifi-abx');
 const {createMediaFileReader} = require('./media-file-safety');
-const {MAX_LINE, createGStreamerTransport, encodeNativeText, protocolError} = require('./gstreamer-transport');
+const {MAX_LINE, childEnvironment, createGStreamerTransport, encodeNativeText, protocolError} = require('./gstreamer-transport');
 const {errorWith} = require('./foobar-transport');
-const {emptySpectrum} = require('./player-spectrum');
+const {emptySpectrum} = require('./empty-spectrum');
 const {createGStreamerAudioPreferences, validPrecisionPolicy} = require('./gstreamer-audio-preferences');
 const {resolvePcmPolicy, projectPcmMeasurement, encodePcmPlan, normalizePcmPreferences} = require('./hifi-pcm-policy');
 
@@ -221,7 +221,8 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   let availableOutputs = [], selection = null, preferenceError = null;
   let native = stoppedSnapshot, current = null, opening = null, frame = null, lastSequence = 0, spectrumBlocked = false, invalidatedAt = -Infinity;
   let intentController = new AbortController();
-  let tokenCounter = 0, entryCounter = 0, intent = 0, inFlight = null, explicit = null;
+  let volumeController = new AbortController();
+  let tokenCounter = 0, entryCounter = 0, intent = 0, volumeIntent = 0, inFlight = null, explicit = null;
   let closed = false, closing = null, order = 0, volume = 1;
   let playlist = null, cursor = null, shuffle = [], queue = [], queueRevision = 0;
   let autoAllowed = false, ended = null, autoTask = null;
@@ -245,27 +246,46 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     invalidatedAt = wallClock();
     clearFrame();
   }
-  function makeContext(external) {
+  function cancelVolumeIntents() {
+    volumeIntent++;
+    volumeController.abort();
+    volumeController = new AbortController();
+  }
+  function checkExternal(external) {
+    external?.check?.();
+    if (external?.signal?.aborted) throw cancelled();
+  }
+  function makeContext(external, volumeRequest) {
     const generation = intent;
-    const signal = external?.signal ? AbortSignal.any([external.signal, intentController.signal]) : intentController.signal;
-    return {signal, check() {if (closed || generation !== intent) throw cancelled(); external?.check?.();
-      if (external?.signal?.aborted) throw cancelled();}};
+    const localSignal = volumeRequest === undefined ? intentController.signal : volumeController.signal;
+    const signal = external?.signal ? AbortSignal.any([external.signal, localSignal]) : localSignal;
+    return {signal, check() {
+      if (closed || (volumeRequest === undefined ? generation !== intent : volumeRequest !== volumeIntent)) throw cancelled();
+      checkExternal(external);
+    }};
   }
   function checkStillCurrent(context) {try {context.check(); return true;} catch {return false;}}
   function disableAuto() {autoAllowed = false; ended = null;}
   function cancelPending(hint = {}) {
     cancelIntents();
+    cancelVolumeIntents();
     if (hint.intent !== 'command' || hint.source !== 'local' || !retainedControls.has(hint.method)) disableAuto();
     return inFlight?.then(() => {}, () => {}) || Promise.resolve();
   }
-  function act(external, run, preserveAuto = false) {
+  function act(external, run, preserveAuto = false, {volumeOnly = false} = {}) {
     if (closed) return Promise.reject(cancelled());
     if (!enabled) return Promise.reject(errorWith('STILL_GSTREAMER_UNAVAILABLE', '当前模式未启动本地 GStreamer 播放进程。'));
-    cancelIntents();
-    if (!preserveAuto) disableAuto();
-    const context = makeContext(external);
+    try {checkExternal(external);} catch (error) {return Promise.reject(error);}
+    if (volumeOnly) cancelVolumeIntents();
+    else {
+      cancelIntents();
+      if (!preserveAuto) disableAuto();
+    }
+    const context = makeContext(external, volumeOnly ? volumeIntent : undefined);
+    const work = Promise.resolve().then(async () => {await readVolume(); context.check(); return run(context);});
+    if (volumeOnly) return work;
     explicit = context;
-    return Promise.resolve().then(async () => {await readVolume(); context.check(); return run(context);}).finally(() => {
+    return work.finally(() => {
       if (explicit === context) explicit = null;
       kickAuto();
     });
@@ -565,8 +585,13 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     const fileUrl = pathToFileURL(decoded);
     if (fileUrl.hostname && fileUrl.hostname !== 'localhost') throw errorWith('STILL_LOCATION_INVALID', '播放文件须是本机路径。');
     if (Buffer.byteLength(fileUrl.href) > 32768) throw errorWith('STILL_LOCATION_INVALID', '播放文件路径过长。');
-    return {path: decoded, uri: fileUrl.href, startNs, stopNs, witness, rangeWitness: result.rangeWitness,
+    const segment = {path: decoded, uri: fileUrl.href, startNs, stopNs, witness, rangeWitness: result.rangeWitness,
       pcmFile: startNs === 0 && stopNs === -1 ? pcmExtension(decoded) : null};
+    if (result?.sampleRange && integer(result.sampleRange.startSample) && integer(result.sampleRange.stopSample) &&
+        integer(result.sampleRange.sampleRate, 1)) {
+      Object.defineProperty(segment, 'sampleRange', {value: result.sampleRange, enumerable: false});
+    }
+    return segment;
   }
   async function resolveSegment(track) {return decodeSegment(await resolveLocation(track));}
   function dsdField(output, segment) {
@@ -586,16 +611,21 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     const resolution = {preferences, deviceId: output.id, endpoint: output};
     const rateOnly = sourceRate => resolvePcmPolicy({...resolution, sourceRate});
     const measure = (source, targetRate) => analysis.analyze(source, {signal: context.signal, dsp: {targetRate}});
+    const probeSource = typeof analysis.probe === 'function'
+      ? source => analysis.probe(source, {signal: context.signal})
+      : source => measure(source, null);
     let plan = rateOnly(null);
     try {
-      const decoded = await measure(segment, null);
+      const probed = await probeSource(segment);
       context.check();
-      const sourceRate = decoded.source.rate;
+      const sourceRate = probed.source.rate;
       plan = rateOnly(sourceRate);
       if (plan.errorCode || mode === 'off') return plan;
       let measurement;
       if (mode === 'track') {
-        const selected = plan.rate.quality !== null ? await measure(segment, plan.rate.targetRate) : decoded;
+        const selected = plan.rate.quality !== null
+          ? await measure(segment, plan.rate.targetRate)
+          : (typeof analysis.probe === 'function' ? await measure(segment, null) : probed);
         context.check();
         measurement = projectPcmMeasurement({mode, analysis: selected, segment, sourceRate, profile: plan.measurementProfile});
       } else if (resolveAlbum) {
@@ -605,7 +635,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
         const members = [];
         for (const [index, track] of album.members.entries()) {
           const member = index === album.memberIndex ? segment : await resolveSegment(track);
-          const row = index === album.memberIndex ? decoded : await measure(member, null);
+          const row = index === album.memberIndex ? probed : await probeSource(member);
           context.check();
           const memberPlan = rateOnly(row.source.rate);
           if (memberPlan.errorCode) return plan;
@@ -632,8 +662,15 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     return null;
   }
   function fileTrack(track) {return track.subsong === 0 ? pcmExtension(track.path) : null;}
+  function sampleContiguous(previous, location) {
+    return Boolean(previous?.sampleRange && location?.sampleRange &&
+      previous.sampleRange.sampleRate === location.sampleRange.sampleRate &&
+      previous.sampleRange.stopSample === location.sampleRange.startSample &&
+      location.startNs === previous.stopNs + 1);
+  }
   function continues(kind, previous, location) {
-    return kind === 'cue' ? location.uri === previous.uri && location.witness === previous.witness && location.startNs === previous.stopNs :
+    return kind === 'cue' ? location.uri === previous.uri && location.witness === previous.witness &&
+      (location.startNs === previous.stopNs || sampleContiguous(previous, location)) :
       location.pcmFile === previous.pcmFile && location.witness && location.uri !== previous.uri;
   }
   async function findContinuations(kind, target, segment, context, limit = kind === 'cue' ? MAX_CUE_CONTINUATIONS : MAX_FILE_CONTINUATIONS) {
@@ -702,10 +739,12 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   }
   function packContinuations(host, load, next, fields, bytes) {
     const prepared = [];
-    for (const track of next) {
-      const {segment} = track, id = tokenCounter + 1;
+    for (let index = 0; index < next.length; index++) {
+      const track = next[index], {segment} = track, id = tokenCounter + 1;
+      const following = next[index + 1]?.segment;
+      const wireStop = load.kind === 'cue' && following && sampleContiguous(segment, following) ? following.startNs : segment.stopNs;
       const field = load.kind === 'files' ? [id, encodeNativeText(segment.uri), encodeNativeText(segment.witness)].join(':') :
-        [id, segment.startNs, segment.stopNs].join(':');
+        [id, segment.startNs, wireStop].join(':');
       bytes += field.length + 1;
       if (bytes > MAX_LINE) break;
       prepared.push(continuationLoad(host, track.target, segment, load.output, load.kind, load.remaining, load.fileRun,
@@ -748,25 +787,31 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       if (error.code !== 'STILL_CANCELLED') report({kind: 'gstreamer-continuation-error', code: error.code});
     }).finally(() => {if (fileRun.work === work) fileRun.work = null;}).catch(() => {});
   }
-  async function openNative(host, output, target, segment, kind, next, context, pcmPolicy = null, paused = false) {
+  async function openNative(host, output, target, segment, kind, next, context, pcmPolicy = null, paused = false, openStartNs = segment.startNs) {
     const remaining = [];
-    const fileRun = kind === 'files' ? {closed: false, work: null} : null;
+    const dsdWire = dsdField(output, segment);
+    const effectiveKind = dsdWire ? null : kind;
+    const effectiveNext = dsdWire ? [] : next;
+    const fileRun = effectiveKind === 'files' ? {closed: false, work: null} : null;
     const precisionPolicy = output.mode === 'wasapi-exclusive' ? audioPreferences.precisionPolicy : null;
     const minimumGeneration = lastSubmission ? BigInt(lastSubmission.generation) + 1n : 1n;
-    const load = continuationLoad(host, target, segment, output, kind, remaining, fileRun, precisionPolicy, minimumGeneration), {token} = load;
+    const load = continuationLoad(host, target, segment, output, effectiveKind, remaining, fileRun, precisionPolicy, minimumGeneration), {token} = load;
     load.pcmPolicy = pcmPolicy;
     const pcmWire = encodePcmPlan(pcmPolicy);
-    const dsdWire = dsdField(output, segment);
+    const pcmField = pcmWire ? 'pcm=' + encodeNativeText(pcmWire) : null;
     const policyField = precisionPolicy && negotiated.precisionPolicy === 1 ? `precision=${precisionPolicy}` : null;
-    const {uri, startNs, stopNs, witness} = segment;
-    const args = [token, encodeNativeText(uri), startNs, stopNs, encodeNativeText(output.id), volume];
+    const {uri, stopNs, witness} = segment;
+    const wireStopNs = effectiveKind === 'cue' && effectiveNext.length && sampleContiguous(segment, effectiveNext[0].segment)
+      ? effectiveNext[0].segment.startNs : stopNs;
+    const args = [token, encodeNativeText(uri), openStartNs, wireStopNs, encodeNativeText(output.id), volume];
     if (witness !== undefined) args.push(encodeNativeText(witness));
-    const fields = kind === 'files' ? ['files'] : [];
+    const fields = effectiveKind === 'files' ? ['files'] : [];
     const bytes = Buffer.byteLength([Number.MAX_SAFE_INTEGER, 'open', ...args].join('\t')) + 1 +
-      (fields.length ? 1 + fields[0].length : 0) + (policyField ? 1 + policyField.length : 0);
-    remaining.push(...packContinuations(host, load, next, fields, bytes));
+      (fields.length ? 1 + fields[0].length : 0) + (pcmField ? 1 + pcmField.length : 0) +
+      (dsdWire ? 1 + dsdWire.length : 0) + (paused ? 9 : 0) + (policyField ? 1 + policyField.length : 0);
+    remaining.push(...packContinuations(host, load, effectiveNext, fields, bytes));
     if (remaining.length) args.push(fields.join(','));
-    if (pcmWire) args.push('pcm=' + encodeNativeText(pcmWire));
+    if (pcmField) args.push(pcmField);
     if (dsdWire) args.push(dsdWire);
     if (paused) args.push('paused=1');
     if (policyField) args.push(policyField);
@@ -1096,12 +1141,8 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       const positionNs = Math.min(physical, end - 1);
       if (current.pcmPolicy?.active) {
         const load = current, paused = native.state === 'paused';
-        const next = {...segment, startNs: positionNs};
-        const resolved = await planPcm(next, load, load.output, context);
-        context.check();
-        await openNative(connection, load.output, load, next, null, [], context, resolved, paused);
-        current.segment = segment;
-        publish();
+        const reopenTarget = {...load, queued: false};
+        await openNative(connection, load.output, reopenTarget, segment, null, [], context, load.pcmPolicy, paused, positionNs);
         return snapshot();
       }
       return controlNative('seek', supportsContinuations() ? [positionNs, current.token] : [positionNs], context, native.state);
@@ -1111,7 +1152,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       if (activeState(native.state)) return controlNative('volume', [value], context);
       await rememberVolume(value);
       context.check(); publish(); return snapshot();
-    }), true);},
+    }), true, {volumeOnly: true});},
     setOrder(id, external) {return act(external, context => {
       if (!integer(id, 0, orders.length - 1)) throw new Error('播放顺序无效。');
       const commit = () => {
@@ -1263,75 +1304,130 @@ function privateEnvironment(runtime) {
     STILL_WASAPI_CAPTURE_DIR: undefined, STILL_WASAPI_FORCE_PUSH: undefined};
 }
 
-function scanPreview({executable, environment, source, row, signal}) {
-  const {frames, rate} = row.measurement;
-  const limit = 16384 + frames * row.source.channels * 8;
-  if (signal.aborted || limit > 16 * 1024 * 1024) throw previewProblem();
-  return new Promise((resolve, reject) => {
-    const env = {...process.env};
-    for (const [key, value] of Object.entries(environment)) {
-      if (value === undefined) delete env[key]; else env[key] = value;
+async function writePreviewWave({executable, environment, source, row, outputPath, rate, channels, gain, signal}) {
+  const {frames} = row.measurement;
+  const maxBytes = 128 * 1024 * 1024;
+  const expectedSamples = frames * channels;
+  const expectedWidth = row.measurement.resampled || row.source.sampleType === 'float' ? 8 : 4;
+  const expectedPcmBytes = expectedSamples * expectedWidth;
+  const dataBytes = expectedSamples * 3;
+  const padded = dataBytes % 2;
+  const totalWavBytes = 44 + dataBytes + padded;
+  if (signal.aborted || !Number.isSafeInteger(expectedPcmBytes) || expectedPcmBytes <= 0 ||
+      expectedPcmBytes > maxBytes || !Number.isSafeInteger(totalWavBytes) || totalWavBytes > 0xffffffff) {
+    throw previewProblem();
+  }
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0); header.writeUInt32LE(totalWavBytes - 8, 4);
+  header.write('WAVEfmt ', 8); header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(rate, 24); header.writeUInt32LE(rate * channels * 3, 28);
+  header.writeUInt16LE(channels * 3, 32); header.writeUInt16LE(24, 34);
+  header.write('data', 36); header.writeUInt32LE(dataBytes, 40);
+
+  const handle = await fs.open(outputPath, 'wx', 0o600);
+  const env = childEnvironment(environment);
+  const processHandle = spawn(executable, ['--hifi-scan-v1'], {env, windowsHide: true, shell: false,
+    stdio: ['pipe', 'pipe', 'ignore']});
+  let failed = false, killTimer = null;
+  const stop = () => {
+    failed = true;
+    try { processHandle.kill(); } catch {}
+    if (process.platform !== 'win32' && !killTimer) {
+      killTimer = setTimeout(() => { try { processHandle.kill('SIGKILL'); } catch {} }, 1500);
+      killTimer.unref?.();
     }
-    const processHandle = spawn(executable, ['--hifi-scan-v1'], {env, windowsHide: true, shell: false,
-      stdio: ['pipe', 'pipe', 'ignore']});
-    const chunks = [];
-    let length = 0, failed = false;
-    const stop = () => {failed = true; processHandle.kill();};
-    const timeout = setTimeout(stop, 20000);
-    signal.addEventListener('abort', stop, {once: true});
-    processHandle.on('error', () => {failed = true;});
-    processHandle.stdin.on('error', stop);
-    processHandle.stdout.on('data', bytes => {
-      length += bytes.length;
-      if (length > limit) stop();
-      else if (!failed) chunks.push(bytes);
-    });
-    processHandle.once('close', exit => {
-      clearTimeout(timeout);
-      signal.removeEventListener('abort', stop);
-      if (exit !== 0 || failed || signal.aborted) return reject(previewProblem());
-      try {
-        const output = Buffer.concat(chunks, length), line = output.indexOf(10);
-        if (line < 1 || line > 16384) throw previewProblem();
-        const meta = JSON.parse(output.toString('utf8', 0, line)), pcm = output.subarray(line + 1);
-        const width = meta.streamFormat === 'S32LE' ? 4 : meta.streamFormat === 'F64LE' ? 8 : 0;
-        if (!width || meta.streamRate !== rate || meta.gstreamer !== row.measurement.gstreamer ||
-            JSON.stringify(meta.source.layout) !== JSON.stringify(row.source.layout) ||
-            pcm.length !== frames * row.source.channels * width ||
-            abxDigest(pcm) !== row.measuredPcmSha256) throw previewProblem();
-        resolve({pcm, width});
-      } catch {reject(previewProblem());}
-    });
-    if (signal.aborted) return stop();
+    try { processHandle.stdout.destroy(); } catch {}
+  };
+  const exited = new Promise(resolve => {
+    processHandle.once('error', () => { failed = true; resolve(-1); });
+    processHandle.once('close', code => resolve(code ?? -1));
+  });
+  const timeout = setTimeout(stop, 20000);
+  signal.addEventListener('abort', stop, {once: true});
+  processHandle.stdin.on('error', stop);
+  try {
+    await handle.write(header, 0, 44);
+    if (signal.aborted) { stop(); throw previewProblem(); }
     processHandle.stdin.end([pathToFileURL(source.path).href, source.witness, source.startNs, source.stopNs,
       row.measurement.resampled ? rate : 0].join('\t') + '\n');
-  });
+
+    const hash = createHash('sha256');
+    let headerBuf = Buffer.alloc(0);
+    let width = 0;
+    let remainder = Buffer.alloc(0);
+    let pcmBytesSeen = 0;
+    let peak = 0;
+
+    const consumePcm = async part => {
+      if (!part.length) return;
+      pcmBytesSeen += part.length;
+      if (pcmBytesSeen > expectedPcmBytes) throw previewProblem();
+      hash.update(part);
+      const data = remainder.length ? Buffer.concat([remainder, part]) : part;
+      const sampleCount = Math.floor(data.length / width);
+      const consumed = sampleCount * width;
+      remainder = consumed < data.length ? Buffer.from(data.subarray(consumed)) : Buffer.alloc(0);
+      if (!sampleCount) return;
+      const out = Buffer.allocUnsafe(sampleCount * 3);
+      for (let i = 0, outOffset = 0; i < consumed; i += width, outOffset += 3) {
+        const val = width === 4 ? data.readInt32LE(i) / 2147483648 : data.readDoubleLE(i);
+        const scaled = Math.round(val * gain * 8388608);
+        if (!Number.isSafeInteger(scaled) || scaled < -8388608 || scaled > 8388607) throw previewProblem();
+        out.writeIntLE(scaled, outOffset, 3);
+        peak = Math.max(peak, Math.abs(scaled) / 8388608);
+      }
+      await handle.write(out, 0, out.length);
+    };
+
+    for await (const chunk of processHandle.stdout) {
+      if (failed || signal.aborted) throw previewProblem();
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (!width) {
+        headerBuf = headerBuf.length ? Buffer.concat([headerBuf, buf]) : buf;
+        const newline = headerBuf.indexOf(10);
+        if (newline < 0) {
+          if (headerBuf.length > 16384) throw previewProblem();
+          continue;
+        }
+        if (newline < 1 || newline > 16384) throw previewProblem();
+        const meta = JSON.parse(headerBuf.toString('utf8', 0, newline));
+        width = meta.streamFormat === 'S32LE' ? 4 : meta.streamFormat === 'F64LE' ? 8 : 0;
+        if (!width || width !== expectedWidth || meta.streamRate !== rate ||
+            meta.gstreamer !== row.measurement.gstreamer ||
+            JSON.stringify(meta.source.layout) !== JSON.stringify(row.source.layout)) {
+          throw previewProblem();
+        }
+        const tail = headerBuf.subarray(newline + 1);
+        headerBuf = Buffer.alloc(0);
+        await consumePcm(tail);
+      } else {
+        await consumePcm(buf);
+      }
+    }
+
+    const exit = await exited;
+    if (exit !== 0 || failed || signal.aborted || !width ||
+        pcmBytesSeen !== expectedPcmBytes || remainder.length !== 0 ||
+        hash.digest('hex') !== row.measuredPcmSha256) {
+      throw previewProblem();
+    }
+    if (padded) await handle.write(Buffer.alloc(1), 0, 1);
+    return {peak};
+  } catch (error) {
+    stop();
+    await exited;
+    throw error?.code === 'ABX_PREVIEW_FAILED' ? error : previewProblem();
+  } finally {
+    clearTimeout(timeout);
+    if (killTimer) clearTimeout(killTimer);
+    signal.removeEventListener('abort', stop);
+    await handle.close().catch(() => {});
+  }
 }
 
-function packPreviewWave({pcm, width}, {rate, channels, gain}) {
-  const bytes = Buffer.alloc(44 + (pcm.length / width) * 3);
-  bytes.write('RIFF', 0); bytes.writeUInt32LE(bytes.length - 8, 4);
-  bytes.write('WAVEfmt ', 8); bytes.writeUInt32LE(16, 16);
-  bytes.writeUInt16LE(1, 20); bytes.writeUInt16LE(channels, 22);
-  bytes.writeUInt32LE(rate, 24); bytes.writeUInt32LE(rate * channels * 3, 28);
-  bytes.writeUInt16LE(channels * 3, 32); bytes.writeUInt16LE(24, 34);
-  bytes.write('data', 36); bytes.writeUInt32LE(bytes.length - 44, 40);
-  let peak = 0;
-  for (let input = 0, output = 44; input < pcm.length; input += width, output += 3) {
-    const source = width === 4 ? pcm.readInt32LE(input) / 2147483648 : pcm.readDoubleLE(input);
-    const value = Math.round(source * gain * 8388608);
-    if (!Number.isSafeInteger(value) || value < -8388608 || value > 8388607) throw previewProblem();
-    bytes.writeIntLE(value, output, 3);
-    peak = Math.max(peak, Math.abs(value) / 8388608);
-  }
-  // RIFF pads an odd-length final chunk; the chunk size itself excludes the pad.
-  if (bytes.length % 2) {
-    const padded = Buffer.concat([bytes, Buffer.alloc(1)]);
-    padded.writeUInt32LE(padded.length - 8, 4);
-    return {bytes: padded, peak};
-  }
-  return {bytes, peak};
-}
+const ABX_MIN_DURATION_SECONDS = 0.2;
+const ABX_MAX_DURATION_SECONDS = 10;
 
 function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, readRoute, reserveOutput,
   peakLimitDbfs = -12, previewSpawn, offlineTest = false, chooseX, onPreviewProof} = {}) {
@@ -1352,20 +1448,20 @@ function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, rea
 
   async function analyzePair({a, b, range, signal}) {
     const route = await readRoute();
-    if (!route || route.mode !== 'wasapi-exclusive' || !validVolume(route.volume)) throw previewProblem();
+    if (!route || route.mode !== 'wasapi-exclusive' || !validVolume(route.volume) || route.volume <= 0) throw previewProblem();
     const ar = await privateAnalysis.analyze(a, {signal}), br = await privateAnalysis.analyze(b, {signal});
     const rate = ar.source.rate;
     const layout = JSON.stringify(ar.source.layout);
     if (rate !== br.source.rate || layout !== JSON.stringify(br.source.layout) ||
-        ![1, 2].includes(ar.source.channels) || range.endFrame - range.startFrame < Math.ceil(rate / 5) ||
-        range.endFrame - range.startFrame > rate * 10) throw previewProblem();
+        ![1, 2].includes(ar.source.channels) || range.endFrame - range.startFrame < Math.ceil(rate * ABX_MIN_DURATION_SECONDS) ||
+        range.endFrame - range.startFrame > rate * ABX_MAX_DURATION_SECONDS) throw previewProblem();
     const sourceClip = (source, row) => {
       if (range.endFrame > row.range.frames) throw previewProblem();
       const first = row.range.startFrame + range.startFrame, last = row.range.startFrame + range.endFrame;
       return {...source, startNs: timeAt(first, rate), stopNs: timeAt(last, rate)};
     };
     const clipA = sourceClip(a, ar), clipB = sourceClip(b, br);
-    const comparison = await privateAnalysis.compare(clipA, clipB, {signal});
+    const comparison = await privateAnalysis.compare(clipA, clipB, {signal, alignmentMode: 'abx'});
     if (!['equal', 'different'].includes(comparison.status) || comparison.offsetFrames !== 0 ||
         comparison.alignment.unmatchedA !== 0 || comparison.alignment.unmatchedB !== 0) throw previewProblem();
     const select = (source, row) => ({source: {source, row, route}, sampleRate: row.source.rate, channels: row.source.channels,
@@ -1396,9 +1492,8 @@ function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, rea
         const {source, row, route} = clip.source;
         const gain = route.volume * 10 ** ((gainDb[index === 0 ? 'a' : 'b'] - 0.25) / 20);
         if (!validVolume(gain)) throw previewProblem();
-        const raw = await scanPreview({executable, environment, source, row, signal});
-        const packed = packPreviewWave(raw, {rate: clip.sampleRate, channels: clip.channels, gain});
-        await fs.writeFile(files[index], packed.bytes, {flag: 'wx', mode: 0o600});
+        const packed = await writePreviewWave({executable, environment, source, row, outputPath: files[index],
+          rate: clip.sampleRate, channels: clip.channels, gain, signal});
         const inspected = await reader.inspect(files[index]);
         const asset = Object.freeze({path: inspected.path, witness: inspected.identity, rate: clip.sampleRate,
           channels: clip.channels, route, routeKey, frames: previewFrameCount});
@@ -1518,8 +1613,22 @@ function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, rea
         return;
       }
       await delay(20, undefined, {signal});
+      if (operation.ended && !lease.failed && !signal.aborted) {
+        onPreviewProof?.({stage: 'start-ended', session: host.sessionId, token: operation.token, epoch: operation.epoch});
+        return;
+      }
       row = inspectPreviewState(await host.request('state', [], {timeoutMs: 3000}));
+      if (row.token === operation.token && row.state === 'stopped' && row.released && !lease.failed) {
+        operation.ended = true;
+        operation.epoch = Math.max(operation.epoch, row.epoch);
+        onPreviewProof?.({stage: 'start-ended', session: host.sessionId, token: row.token, epoch: row.epoch});
+        return;
+      }
       if (row.token !== operation.token || row.epoch !== operation.epoch) throw previewProblem();
+    }
+    if (operation.ended && !lease.failed && !signal.aborted) {
+      onPreviewProof?.({stage: 'start-ended', session: host.sessionId, token: operation.token, epoch: operation.epoch});
+      return;
     }
     throw previewProblem();
   }
@@ -1566,7 +1675,17 @@ function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, rea
         if (activeLease !== lease || !op || op.ended || !!op.paused === paused ||
             core.state().sessionId !== sessionId || core.state().trial !== trial) return;
         if (paused) {
-          const state = inspectPreviewState(await lease.host.request('pause', [], {timeoutMs: 4000}));
+          if (!lease.host) return;
+          let state;
+          try {
+            state = inspectPreviewState(await lease.host.request('pause', [], {timeoutMs: 4000}));
+          } catch (error) {
+            if (error?.code === 'NO_PLAYBACK' && error?.released === true) {
+              op.ended = true;
+              return;
+            }
+            throw error;
+          }
           if (state.token !== op.token || state.epoch <= op.epoch || state.state !== 'paused' ||
               !integer(state.positionNs, 0)) throw previewProblem();
           op.epoch = state.epoch;
@@ -1585,4 +1704,4 @@ function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, rea
 }
 
 
-module.exports = {createGStreamerService, createGStreamerAbxPreview};
+module.exports = {createGStreamerService, createGStreamerAbxPreview, ABX_MIN_DURATION_SECONDS, ABX_MAX_DURATION_SECONDS};

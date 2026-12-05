@@ -10,12 +10,12 @@ const {test} = require('node:test');
 const {normalizePcmPreferences, pcmMeasurementProfile, projectPcmMeasurement, resolvePcmPolicy,
   encodePcmPlan, pcmPlansCanContinue} = require('../src/main/hifi-pcm-policy');
 
-const fixtureDevice = 'wasapi:{0.0.0.00000000}.{fixture-device}';
+const dx5 = 'wasapi:{0.0.0.00000000}.{dx5}';
 const other = 'wasapi:{0.0.0.00000000}.{other}';
 const fixed = (deviceId, sourceRate, targetRate) => ({deviceId, sourceRate, mode: 'fixed', targetRate});
 const preferences = (rateRules = [], mode = 'off', targetLufs = -18, truePeakDbtp = -1) =>
   ({version: 1, rateRules, loudness: {mode, targetLufs, truePeakDbtp}});
-const route = (settings, more) => resolvePcmPolicy({preferences: settings, deviceId: fixtureDevice, sourceRate: 44100, ...more});
+const route = (settings, more) => resolvePcmPolicy({preferences: settings, deviceId: dx5, sourceRate: 44100, ...more});
 const db = value => 20 * Math.log10(value);
 const hash = value => createHash('sha256').update(value).digest('hex');
 
@@ -32,8 +32,8 @@ function analyzed({witness, startNs = 0, stopNs = -1, sourceRate = 48000, measur
 }
 
 test('matches stable device and actual source rate without using another device or a default rule', () => {
-  const saved = preferences([fixed(fixtureDevice, 44100, 48000), fixed(fixtureDevice, 48000, 96000), fixed(other, 44100, 192000)]);
-  for (const [deviceId, sourceRate, expected] of [[fixtureDevice, 44100, 48000], [fixtureDevice, 48000, 96000], [other, 44100, 192000]]) {
+  const saved = preferences([fixed(dx5, 44100, 48000), fixed(dx5, 48000, 96000), fixed(other, 44100, 192000)]);
+  for (const [deviceId, sourceRate, expected] of [[dx5, 44100, 48000], [dx5, 48000, 96000], [other, 44100, 192000]]) {
     const plan = route(saved, {deviceId, sourceRate});
     assert.deepEqual(plan.rate, {status: 'pending-open', sourceRate, targetRate: expected, quality: 10});
     assert.equal(plan.measurementProfile, pcmMeasurementProfile(expected));
@@ -48,7 +48,7 @@ test('persists normalized rule and normalization settings across independent rea
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'still-pcm-prefs-'));
   const file = path.join(folder, 'preferences.json');
   t.after(() => {fs.rmSync(file, {force: true}); fs.rmdirSync(folder);});
-  const original = normalizePcmPreferences(preferences([fixed(fixtureDevice, 44100, 48000)], 'album', -69.6, -1));
+  const original = normalizePcmPreferences(preferences([fixed(dx5, 44100, 48000)], 'album', -69.6, -1));
   fs.writeFileSync(file, JSON.stringify(original));
   const restarted = normalizePcmPreferences(JSON.parse(fs.readFileSync(file, 'utf8')));
   assert.deepEqual(restarted, original);
@@ -58,24 +58,24 @@ test('persists normalized rule and normalization settings across independent rea
 });
 
 test('reports conflicting and malformed rules, unavailable or changed endpoints, and disabled rules', () => {
-  assert.equal(route(preferences([fixed(fixtureDevice, 44100, 48000), fixed(fixtureDevice, 44100, 96000)])).errorCode,
+  assert.equal(route(preferences([fixed(dx5, 44100, 48000), fixed(dx5, 44100, 96000)])).errorCode,
     'PCM_CONFLICTING_RULES');
-  for (const bad of [fixed(fixtureDevice, '44100', 48000), fixed(fixtureDevice, 44100, NaN), fixed('default', 44100, 48000),
-    {deviceId: fixtureDevice, sourceRate: 44100, mode: 'off', targetRate: 48000}])
+  for (const bad of [fixed(dx5, '44100', 48000), fixed(dx5, 44100, NaN), fixed('default', 44100, 48000),
+    {deviceId: dx5, sourceRate: 44100, mode: 'off', targetRate: 48000}])
     assert.equal(route(preferences([bad])).errorCode, 'PCM_INVALID_RULE');
-  const saved = preferences([fixed(fixtureDevice, 44100, 48000)]);
+  const saved = preferences([fixed(dx5, 44100, 48000)]);
   assert.equal(route(saved, {endpoint: {id: other}}).errorCode, 'PCM_DEVICE_CHANGED');
-  assert.equal(route(saved, {endpoint: {id: fixtureDevice, available: false}}).errorCode, 'PCM_DEVICE_CHANGED');
-  assert.equal(route(saved, {endpoint: {id: fixtureDevice, supportedRates: [44100]}}).errorCode, 'PCM_TARGET_RATE_UNSUPPORTED');
-  assert.equal(route(saved, {endpoint: {id: fixtureDevice, supportedRates: [48000]}}).rate.status, 'pending-open');
-  const disabled = route(preferences([{deviceId: fixtureDevice, sourceRate: 44100, mode: 'off'}]));
+  assert.equal(route(saved, {endpoint: {id: dx5, available: false}}).errorCode, 'PCM_DEVICE_CHANGED');
+  assert.equal(route(saved, {endpoint: {id: dx5, supportedRates: [44100]}}).errorCode, 'PCM_TARGET_RATE_UNSUPPORTED');
+  assert.equal(route(saved, {endpoint: {id: dx5, supportedRates: [48000]}}).rate.status, 'pending-open');
+  const disabled = route(preferences([{deviceId: dx5, sourceRate: 44100, mode: 'off'}]));
   assert.equal(disabled.rate.status, 'disabled');
   assert.equal(encodePcmPlan(disabled), null);
-  assert.equal(encodePcmPlan(route(preferences([fixed(fixtureDevice, 44100, 44100)]))), null);
+  assert.equal(encodePcmPlan(route(preferences([fixed(dx5, 44100, 44100)]))), null);
 });
 
 test('bypasses PCM policy for native DSD and DoP, and tracks a pending unity-gain measurement', () => {
-  const saved = preferences([fixed(fixtureDevice, 44100, 48000)], 'track');
+  const saved = preferences([fixed(dx5, 44100, 48000)], 'track');
   for (const transport of ['dsd', 'dop']) assert.equal(route(saved, {transport}).status, 'not-pcm');
   const srcOnly = route(saved);
   assert.equal(srcOnly.loudness.status, 'pending-measurement');
@@ -98,7 +98,7 @@ test('only grants measured gain to a matching witness, half-open CUE range and d
     {analysis: {...analysis, range: {...analysis.range, startFrame: 0}}}]) {
     assert.equal(projectPcmMeasurement({...argumentsFor, ...wrong}), null);
   }
-  const saved = preferences([fixed(fixtureDevice, 44100, 48000)], 'track', -18, -1);
+  const saved = preferences([fixed(dx5, 44100, 48000)], 'track', -18, -1);
   const options = {measurement, sourceKey: measurement.sourceKey};
   const protectedRoute = route(saved, options);
   assert.equal(protectedRoute.loudness.requestedGainDb, 17);
@@ -109,7 +109,7 @@ test('only grants measured gain to a matching witness, half-open CUE range and d
 });
 
 test('uses the same gain for the ordered mixed-profile album and disallows DSP across a queue boundary', () => {
-  const saved = preferences([fixed(fixtureDevice, 44100, 48000)], 'album', -69.6);
+  const saved = preferences([fixed(dx5, 44100, 48000)], 'album', -69.6);
   const tracks = [analyzed({witness: 'one', sourceRate: 44100, measuredRate: 48000,
     integratedLufs: -65, truePeakDbtp: -65}), analyzed({witness: 'two', sourceRate: 96000,
     integratedLufs: -61, truePeakDbtp: -61})];
@@ -394,7 +394,7 @@ function copyFixture(manifest, id) {
 }
 
 function native(label, input, wire, {start = 0, stop = -1, bits = 24, mode = 'file', endpointBits = 0,
-  device = fixtureDevice} = {}) {
+  device = dx5} = {}) {
   const raw = `${label}.f64le`;
   const stats = JSON.parse(loggedRun(label, contract,
     [input, raw, wire, String(start), String(stop), String(bits), String(mode), String(endpointBits), device]));
@@ -441,7 +441,7 @@ function maxRescalingError(source, output, gain) {
 test('native SRC matches independent F64 q10 output from the frozen source and checks the actual format', offlineOptions, () => {
   const manifest = corpusManifest();
   const source = copyFixture(manifest, 'm441-wav');
-  const plan = route(preferences([fixed(fixtureDevice, 44100, 48000)]));
+  const plan = route(preferences([fixed(dx5, 44100, 48000)]));
   const wire = encodePcmPlan(plan);
   const actual = native('src-output', source.path, wire);
   assert.equal(actual.stats.status, 'OK');
@@ -509,7 +509,7 @@ test('native SRC matches independent F64 q10 output from the frozen source and c
 test('native applied gain on a CUE range uses precisely that frozen half-open source interval', offlineOptions, () => {
   const manifest = corpusManifest();
   const source = copyFixture(manifest, 'm441-wav');
-  const cue = manifest.cases['same-source-cue'].tracks[1];
+  const cue = manifest.cases['dx5-same-cue'].tracks[1];
   const measurement = analyzed({witness: source.sha256, startNs: cue.startNs, stopNs: cue.stopNs,
     sourceRate: source.sampleRate, integratedLufs: -60, truePeakDbtp: -60, totalFrames: source.frames});
   const projected = projectPcmMeasurement({mode: 'track', analysis: measurement,
@@ -526,7 +526,7 @@ test('native applied gain on a CUE range uses precisely that frozen half-open so
   assert.equal(actual.stats.appliedGain, 1);
   assert.equal(actual.stats.appliedSrc, 0);
   assert(maxRescalingError(expected, actual.bytes, policy.loudness.gain) < 1e-15);
-  const fixedSettings = preferences([fixed(fixtureDevice, 44100, 48000)], 'track', -65);
+  const fixedSettings = preferences([fixed(dx5, 44100, 48000)], 'track', -65);
   const srcAnalysis = analyzed({witness: source.sha256, startNs: cue.startNs, stopNs: cue.stopNs,
     sourceRate: source.sampleRate, measuredRate: 48000, integratedLufs: -60, truePeakDbtp: -60, totalFrames: source.frames});
   const srcEvidence = projectPcmMeasurement({mode: 'track', analysis: srcAnalysis,
@@ -582,7 +582,7 @@ test('native peak protection attenuates measured intersample overs, and quantiza
     const quantizedDbtp = db(peak(reconstructed));
     assert(quantizedDbtp <= -1);
     assert(Math.abs(quantizedDbtp - afterDbtp) < 0.001);
-    const hotPlan = route(preferences([fixed(fixtureDevice, 48000, 192000)]), {sourceRate: 48000});
+    const hotPlan = route(preferences([fixed(dx5, 48000, 192000)]), {sourceRate: 48000});
     const hot = native('peak-unprotected-src', source.path, encodePcmPlan(hotPlan));
     assert.equal(hot.stats.status, 'OK');
     assert(hot.stats.outOver > 0 && hot.stats.sourceOver === 0);

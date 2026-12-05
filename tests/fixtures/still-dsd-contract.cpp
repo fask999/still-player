@@ -49,14 +49,13 @@ int main(int argc, char **argv)
     GstElement *guard = still_dop_guard_new();
     CHECK(guard);
     gst_object_unref(guard);
-    const auto path = std::filesystem::absolute("link-pcm.wav");
+    const auto path = std::filesystem::absolute("link-pcm.wav").u8string();
     write_file(path, {'R', 'I', 'F', 'F'});
-    const auto utf8 = path.u8string();
     StillDsdError error{};
     StillDsdInfo source{};
-    CHECK(still_dsd_win_probe(utf8.c_str(), &source, &error) == STILL_DSD_PROBE_PCM);
+    CHECK(still_dsd_win_probe(path.c_str(), &source, &error) == STILL_DSD_PROBE_PCM);
     StillDsdRequest request{};
-    request.path_utf8 = utf8.c_str();
+    request.path_utf8 = path.c_str();
     CHECK(!still_dsd_win_open(&request, &error) && error.code == STILL_DSD_ERROR_SOURCE);
     StillDsdState state{};
     CHECK(!still_dsd_win_state(nullptr, &state, &error) && error.code == STILL_DSD_ERROR_STATE);

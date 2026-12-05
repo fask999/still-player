@@ -7,8 +7,12 @@ const path = require('node:path');
 const {pathToFileURL} = require('node:url');
 const {isMainThread, parentPort, Worker, workerData} = require('node:worker_threads');
 const {createMediaFileReader} = require('./media-file-safety');
+const {childEnvironment} = require('./gstreamer-transport');
 
 const VERSION = 'still-pcm-analysis-v1';
+const MIN_WAVEFORM_CORRELATION = 0.75;
+const WORKER_TERMINATE_GRACE_MS = 2000;
+const CHILD_SIGKILL_GRACE_MS = 1500;
 const MAX_FILE_BYTES = 8589934592n;
 const MAX_REQUEST_FRAMES = 400_000_000;
 const MAX_ALBUM_SECONDS = 8 * 3600;
@@ -16,6 +20,7 @@ const MAX_OFFSET = 16384;
 const MAX_SCAN_MS = 600_000;
 const DEFAULT_OFFSET = 4096;
 const PROFILE = 'gst-pcm-v1:f64:q10:';
+const NS = 1_000_000_000;
 const INT_SCALE = 2147483648;
 const ABS_GATE = 10 ** ((-70 + 0.691) / 10);
 const BAND_EDGES = [0, 20, 60, 250, 500, 2000, 4000, 8000, 12000, 16000, 20000, 22050, 24000, 40000, 80000, 160000, 384000];
@@ -460,7 +465,106 @@ class CompareCursor {
   }
 }
 
-async function compareScans(a, b, limit) {
+function fftInPlace(real, imag, inverse) {
+  const n = real.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    while (j & bit) { j ^= bit; bit >>= 1; }
+    j ^= bit;
+    if (i < j) {
+      let tmp = real[i]; real[i] = real[j]; real[j] = tmp;
+      tmp = imag[i]; imag[i] = imag[j]; imag[j] = tmp;
+    }
+  }
+  const sign = inverse ? 1 : -1;
+  for (let len = 2; len <= n; len <<= 1) {
+    const half = len >> 1;
+    const angle = (sign * 2 * Math.PI) / len;
+    const wCos = Math.cos(angle), wSin = Math.sin(angle);
+    for (let base = 0; base < n; base += len) {
+      let curCos = 1, curSin = 0;
+      for (let j = 0; j < half; j++) {
+        const left = base + j, right = left + half;
+        const re = curCos * real[right] - curSin * imag[right];
+        const im = curSin * real[right] + curCos * imag[right];
+        real[right] = real[left] - re;
+        imag[right] = imag[left] - im;
+        real[left] += re;
+        imag[left] += im;
+        const nextCos = curCos * wCos - curSin * wSin;
+        curSin = curSin * wCos + curCos * wSin;
+        curCos = nextCos;
+      }
+    }
+  }
+  if (inverse) {
+    for (let i = 0; i < n; i++) { real[i] /= n; imag[i] /= n; }
+  }
+}
+
+function monoFrames(bytes, format, channels) {
+  const step = format === 'S32LE' ? 4 : 8;
+  const frameBytes = channels * step;
+  const count = Math.floor(bytes.length / frameBytes);
+  const out = new Float64Array(count);
+  for (let f = 0, offset = 0; f < count; f++) {
+    let sum = 0;
+    for (let c = 0; c < channels; c++, offset += step) sum += sampleAt(bytes, offset, format);
+    out[f] = sum / channels;
+  }
+  return out;
+}
+
+function waveformAlignedOffset(prefixA, prefixB, formatA, formatB, channels, limit) {
+  const a = monoFrames(prefixA, formatA, channels);
+  const b = monoFrames(prefixB, formatB, channels);
+  const na = a.length, nb = b.length, minLen = Math.min(na, nb);
+  if (minLen < 64) return null;
+  const maxLag = Math.min(limit, Math.floor(minLen / 2));
+  const pa = new Float64Array(na + 1), pa2 = new Float64Array(na + 1);
+  for (let i = 0; i < na; i++) { pa[i + 1] = pa[i] + a[i]; pa2[i + 1] = pa2[i] + a[i] * a[i]; }
+  const pb = new Float64Array(nb + 1), pb2 = new Float64Array(nb + 1);
+  for (let i = 0; i < nb; i++) { pb[i + 1] = pb[i] + b[i]; pb2[i + 1] = pb2[i] + b[i] * b[i]; }
+  let m = 1;
+  while (m < na + nb) m <<= 1;
+  const ar = new Float64Array(m), ai = new Float64Array(m);
+  const br = new Float64Array(m), bi = new Float64Array(m);
+  ar.set(a); br.set(b);
+  fftInPlace(ar, ai, false);
+  fftInPlace(br, bi, false);
+  for (let k = 0; k < m; k++) {
+    const re = ar[k] * br[k] + ai[k] * bi[k];
+    const im = ai[k] * br[k] - ar[k] * bi[k];
+    ar[k] = re; ai[k] = im;
+  }
+  fftInPlace(ar, ai, true);
+  let bestAbs = -1, bestOffset = 0, bestR = 0, r0 = null, hasEnergy = false;
+  for (let d = -maxLag; d <= maxLag; d++) {
+    const a0 = d >= 0 ? d : 0;
+    const b0 = d >= 0 ? 0 : -d;
+    const L = Math.min(na - a0, nb - b0);
+    if (L < 32) continue;
+    const sumA = pa[a0 + L] - pa[a0], sumA2 = pa2[a0 + L] - pa2[a0];
+    const sumB = pb[b0 + L] - pb[b0], sumB2 = pb2[b0 + L] - pb2[b0];
+    const varA = sumA2 - (sumA * sumA) / L;
+    const varB = sumB2 - (sumB * sumB) / L;
+    if (varA <= 1e-18 || varB <= 1e-18) continue;
+    hasEnergy = true;
+    const dot = ar[d >= 0 ? d : m + d];
+    const r = (dot - (sumA * sumB) / L) / Math.sqrt(varA * varB);
+    const absR = Math.abs(r);
+    if (d === 0) r0 = r;
+    if (absR > bestAbs) { bestAbs = absR; bestOffset = d; bestR = r; }
+  }
+  if (!hasEnergy) return {silentPrefix: true};
+  if (bestAbs < MIN_WAVEFORM_CORRELATION) return null;
+  if (r0 !== null && Math.abs(r0) >= MIN_WAVEFORM_CORRELATION && Math.abs(r0) >= bestAbs - 1e-5) {
+    return {offset: 0, correlation: r0};
+  }
+  return {offset: bestOffset, correlation: bestR};
+}
+
+async function compareScans(a, b, limit, alignmentMode = 'exact') {
   const first = a.meta.source, second = b.meta.source;
   const compatible = first.rate === second.rate && first.channels === second.channels &&
     !first.layout.includes('UNKNOWN') && first.layout.every((position, i) => position === second.layout[i]);
@@ -473,29 +577,44 @@ async function compareScans(a, b, limit) {
   }
 
   const [prefixA, prefixB] = await Promise.all([a.prefix(limit + 8192), b.prefix(limit + 8192)]);
-  const candidate = alignedOffset(integers ? prefixA : promotePrefix(a, prefixA),
+  const exactCandidate = alignedOffset(integers ? prefixA : promotePrefix(a, prefixA),
     integers ? prefixB : promotePrefix(b, prefixB), first.channels * (integers ? 4 : 8), limit);
+  const waveform = alignmentMode === 'abx' && exactCandidate === null
+    ? waveformAlignedOffset(prefixA, prefixB, a.meta.streamFormat, b.meta.streamFormat, first.channels, limit)
+    : null;
+  const candidate = exactCandidate ?? (waveform && !waveform.silentPrefix ? waveform.offset : null);
   const ca = new CompareCursor(a, prefixA), cb = new CompareCursor(b, prefixB);
   const skipA = Math.max(candidate ?? 0, 0), skipB = Math.max(-(candidate ?? 0), 0);
   await Promise.all([ca.skip(skipA), cb.skip(skipB)]);
   const stepA = a.meta.streamFormat === 'S32LE' ? 4 : 8;
   const stepB = b.meta.streamFormat === 'S32LE' ? 4 : 8;
   let overlapFrames = 0, differingFrames = 0, differingSamples = 0, peakDifference = 0, squared = 0;
+  let sumMonoA = 0, sumMonoB = 0, sumMonoA2 = 0, sumMonoB2 = 0, sumMonoAB = 0;
   for (;;) {
     await Promise.all([ca.refill(), cb.refill()]);
     const frames = Math.min(ca.available(), cb.available());
     if (!frames) break;
     let ia = ca.index, ib = cb.index;
     for (let f = 0; f < frames; f++) {
-      let differs = false;
+      let differs = false, monoA = 0, monoB = 0;
       for (let c = 0; c < first.channels; c++, ia += stepA, ib += stepB) {
-        const delta = sampleAt(ca.chunk, ia, a.meta.streamFormat) - sampleAt(cb.chunk, ib, b.meta.streamFormat);
+        const sa = sampleAt(ca.chunk, ia, a.meta.streamFormat);
+        const sb = sampleAt(cb.chunk, ib, b.meta.streamFormat);
+        monoA += sa;
+        monoB += sb;
+        const delta = sa - sb;
         if (delta !== 0) {
           differingSamples++;
           peakDifference = Math.max(peakDifference, Math.abs(delta));
           squared += delta * delta;
           differs = true;
         }
+      }
+      if (alignmentMode === 'abx') {
+        monoA /= first.channels; monoB /= first.channels;
+        sumMonoA += monoA; sumMonoB += monoB;
+        sumMonoA2 += monoA * monoA; sumMonoB2 += monoB * monoB;
+        sumMonoAB += monoA * monoB;
       }
       differingFrames += Number(differs);
     }
@@ -507,12 +626,32 @@ async function compareScans(a, b, limit) {
   const equal = differingFrames === 0 && skipA === 0 && skipB === 0 && left.frames === right.frames;
   const ratio = differingFrames / overlapFrames;
   // Sparse anchor coincidences alone cannot prove a shared timeline. Reject
-  // alignment if exact agreement across the proposed overlap is below 90%.
-  const aligned = candidate !== null && ratio <= 0.1;
-  const status = equal ? 'equal' : !aligned ? 'unaligned' : candidate ? 'offset' : 'different';
-  return {status, offsetFrames: equal ? 0 : aligned ? candidate : null, comparedOffsetFrames: candidate ?? 0,
+  // exact alignment if exact agreement across the proposed overlap is below 90%.
+  const exactAligned = exactCandidate !== null && ratio <= 0.1;
+  let waveformAligned = false, waveformOffset = null;
+  if (!exactAligned && alignmentMode === 'abx') {
+    if (waveform && !waveform.silentPrefix) {
+      waveformAligned = true;
+      waveformOffset = waveform.offset;
+    } else if (waveform?.silentPrefix && skipA === 0 && skipB === 0 && left.frames === right.frames && overlapFrames >= 64) {
+      const varA = sumMonoA2 - (sumMonoA * sumMonoA) / overlapFrames;
+      const varB = sumMonoB2 - (sumMonoB * sumMonoB) / overlapFrames;
+      if (varA > 1e-18 && varB > 1e-18) {
+        const fullR = (sumMonoAB - (sumMonoA * sumMonoB) / overlapFrames) / Math.sqrt(varA * varB);
+        if (Math.abs(fullR) >= MIN_WAVEFORM_CORRELATION) {
+          waveformAligned = true;
+          waveformOffset = 0;
+        }
+      }
+    }
+  }
+  const aligned = exactAligned || waveformAligned;
+  const resolvedOffset = equal ? 0 : exactAligned ? exactCandidate : waveformAligned ? waveformOffset : null;
+  const status = equal ? 'equal' : !aligned ? 'unaligned' : resolvedOffset ? 'offset' : 'different';
+  return {status, offsetFrames: resolvedOffset, comparedOffsetFrames: resolvedOffset ?? candidate ?? 0,
     a: baseRow(a, left), b: baseRow(b, right), precision: integers ? 'canonical-s32' : 'decoded-f64',
-    alignment: {method: 'exact-frame-anchors', maxOffsetFrames: limit,
+    alignment: {method: exactAligned || alignmentMode !== 'abx' ? 'exact-frame-anchors' : 'normalized-cross-correlation',
+      maxOffsetFrames: limit,
       reason: equal || aligned ? null : candidate === null ? 'no-unique-offset' : 'insufficient-overlap-agreement',
       aRange: [skipA, skipA + overlapFrames], bRange: [skipB, skipB + overlapFrames],
       unmatchedA: left.frames - overlapFrames, unmatchedB: right.frames - overlapFrames},
@@ -536,10 +675,23 @@ function albumRow(tracks, powers, supported) {
 
 async function perform(engine, request) {
   const children = new Set();
+  const killTimers = new Set();
   let cancelled = null;
+  function terminateChild(decoder) {
+    try { decoder.child.kill(); } catch {}
+    if (process.platform !== 'win32') {
+      const timer = setTimeout(() => {
+        killTimers.delete(timer);
+        try { decoder.child.kill('SIGKILL'); } catch {}
+      }, CHILD_SIGKILL_GRACE_MS);
+      timer.unref?.();
+      killTimers.add(timer);
+      decoder.closed.then(() => { clearTimeout(timer); killTimers.delete(timer); });
+    }
+  }
   function onCancel(reason) {
     cancelled = reason;
-    for (const child of children) child.child.kill();
+    for (const child of children) terminateChild(child);
   }
   parentPort.on('message', onCancel);
   async function open(segment, rate) {
@@ -552,9 +704,13 @@ async function perform(engine, request) {
   }
   try {
     const {segments, targetRates, job} = request;
+    if (job === 'probe') {
+      const decoder = await open(segments[0], null);
+      return {source: decoder.meta.source, range: decoder.meta.range};
+    }
     if (job === 'compare') {
       const [a, b] = await Promise.all(segments.map(segment => open(segment, null)));
-      return await compareScans(a, b, request.maxOffsetFrames);
+      return await compareScans(a, b, request.maxOffsetFrames, request.alignmentMode);
     }
     const tracks = [], powers = [];
     let supported = true, remaining = MAX_ALBUM_SECONDS;
@@ -572,9 +728,13 @@ async function perform(engine, request) {
   } finally {
     parentPort.off('message', onCancel);
     await Promise.all(Array.from(children, decoder => {
-      decoder.child.kill();
+      decoder.child.stdout?.destroy();
+      decoder.child.stderr?.destroy();
+      terminateChild(decoder);
       return decoder.closed;
     }));
+    for (const timer of killTimers) clearTimeout(timer);
+    killTimers.clear();
   }
 }
 
@@ -589,10 +749,17 @@ function runWorker(engine, request, signal) {
   checkCancelled(signal);
   return new Promise((resolve, reject) => {
     const worker = new Worker(__filename, {workerData: {stillHifiAnalysis: VERSION, engine, request}});
-    let aborted = null, message = null, workerError = null;
+    let aborted = null, message = null, workerError = null, terminateTimer = null;
     function cancel(reason) {
       aborted ??= reason;
-      worker.postMessage(aborted);
+      try { worker.postMessage(aborted); } catch {}
+      if (!terminateTimer) {
+        terminateTimer = setTimeout(() => {
+          terminateTimer = null;
+          void worker.terminate().catch(() => {});
+        }, WORKER_TERMINATE_GRACE_MS);
+        terminateTimer.unref?.();
+      }
     }
     const abort = () => cancel('CANCELLED');
     signal?.addEventListener('abort', abort, {once: true});
@@ -601,6 +768,7 @@ function runWorker(engine, request, signal) {
     worker.once('error', error => { workerError = error; });
     worker.once('exit', code => {
       clearTimeout(timer);
+      if (terminateTimer) { clearTimeout(terminateTimer); terminateTimer = null; }
       signal?.removeEventListener('abort', abort);
       if (aborted) reject(failure(aborted));
       else if (workerError || code !== 0 || !message) reject(failure('UNAVAILABLE', workerError));
@@ -619,11 +787,7 @@ function checkedRate(rate) {
 function createHifiAnalysis({executable, runtimeEnvironment = {}} = {}) {
   const reader = createMediaFileReader();
   const cache = new Map();
-  const env = {...process.env};
-  for (const [key, value] of Object.entries(runtimeEnvironment)) {
-    if (value === undefined) delete env[key];
-    else env[key] = value;
-  }
+  const env = childEnvironment(runtimeEnvironment);
   const engine = {executable, env};
   let active = 0;
 
@@ -645,10 +809,11 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}} = {}) {
   }
 
   async function run(job, requested, options = {}) {
-    const {signal, dsp, maxOffsetFrames = DEFAULT_OFFSET} = options;
+    const {signal, dsp, maxOffsetFrames = DEFAULT_OFFSET, alignmentMode = 'exact'} = options;
     checkCancelled(signal);
     if (!Array.isArray(requested) || requested.length < 1 || requested.length > 100 ||
         !Number.isInteger(maxOffsetFrames) || maxOffsetFrames < 0 || maxOffsetFrames > MAX_OFFSET ||
+        !['exact', 'abx'].includes(alignmentMode) ||
         dsp && (job === 'compare' || typeof dsp !== 'object' || Array.isArray(dsp) ||
           Object.keys(dsp).some(key => key !== 'targetRate' && key !== 'targetRates')))
       throw failure('REQUEST');
@@ -664,7 +829,7 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}} = {}) {
       const rawSegments = structuredClone(requested);
       const segments = [];
       for (const segment of rawSegments) { checkCancelled(signal); segments.push(await verify(segment)); }
-      const request = {job, segments, targetRates, maxOffsetFrames};
+      const request = {job, segments, targetRates, maxOffsetFrames, ...(job === 'compare' && alignmentMode !== 'exact' ? {alignmentMode} : {})};
       let helper;
       try { helper = await stat(executable, {bigint: true}); } catch (cause) { throw failure('UNAVAILABLE', cause); }
       if (!helper.isFile()) throw failure('UNAVAILABLE');
@@ -684,6 +849,7 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}} = {}) {
   }
 
   return {
+    probe: (segment, options) => run('probe', [segment], options),
     analyze: (segment, options) => run('track', [segment], options),
     analyzeAlbum: (segments, options) => run('album', segments, options),
     compare: (a, b, options) => run('compare', [a, b], options)

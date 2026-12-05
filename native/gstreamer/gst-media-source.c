@@ -95,7 +95,14 @@ read_identity(MediaSource *source, MediaIdentity *identity)
 static gboolean
 open_media(MediaSource *source, const gchar *filename)
 {
-  gchar *extended_path = g_strconcat("\\\\?\\", filename, NULL);
+  gchar *extended_path;
+  if (g_str_has_prefix(filename, "\\\\?\\")) {
+    extended_path = g_strdup(filename);
+  } else if (g_str_has_prefix(filename, "\\\\")) {
+    extended_path = g_strconcat("\\\\?\\UNC\\", filename + 2, NULL);
+  } else {
+    extended_path = g_strconcat("\\\\?\\", filename, NULL);
+  }
   gunichar2 *wide_path;
   for (gchar *cursor = extended_path + 4; *cursor != '\0'; cursor++) {
     if (*cursor == '/')
@@ -115,8 +122,10 @@ open_media(MediaSource *source, const gchar *filename)
 static void
 close_media(MediaSource *source)
 {
-  if (source->file != INVALID_HANDLE_VALUE)
+  if (source->file != NULL && source->file != INVALID_HANDLE_VALUE) {
     CloseHandle(source->file);
+    source->file = INVALID_HANDLE_VALUE;
+  }
 }
 
 static gboolean
@@ -372,7 +381,8 @@ read_source(GstAppSrc *appsrc, guint requested, gpointer data)
   g_mutex_lock(&reader->lock);
   start = reader->offset;
   generation = reader->seek_generation;
-  length = (gsize) MIN((guint64) requested, source->identity.size - start);
+  const guint64 want = requested ? (guint64) requested : 65536u;
+  length = (gsize) MIN(MIN(want, (guint64) max_read), source->identity.size - start);
   const gboolean at_end = start == source->identity.size;
   if (at_end) {
     valid = identity_matches(source);
@@ -448,6 +458,11 @@ open_verified_media(const gchar *uri, const gchar *file_witness, GError **error)
     return NULL;
   }
   source = g_new0(MediaSource, 1);
+#ifdef _WIN32
+  source->file = INVALID_HANDLE_VALUE;
+#else
+  source->file = -1;
+#endif
   source->references = 1;
   if (!open_media(source, filename) || !read_identity(source, &source->identity) ||
       source->identity.inode == 0 || source->identity.size == 0 || source->identity.size > G_MAXINT64) {
@@ -626,6 +641,10 @@ StillMediaSequence *
 still_media_sequence_bind(GstElement *pipeline, const StillMediaEntry *entries, guint count,
     StillMediaPcm *pcm, GError **error)
 {
+  if (!entries || count == 0 || count > STILL_MEDIA_WINDOW) {
+    g_set_error_literal(error, GST_RESOURCE_ERROR, GST_RESOURCE_ERROR_OPEN_READ, "The media sequence count is invalid.");
+    return NULL;
+  }
   MediaSource *source = open_verified_media(entries[0].uri, entries[0].witness, error);
   if (!source)
     return NULL;

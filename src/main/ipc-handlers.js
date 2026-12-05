@@ -3,6 +3,7 @@ const path = require('node:path');
 const fs = require('node:fs/promises');
 const {randomUUID} = require('node:crypto');
 const {createMediaFileReader} = require('./media-file-safety');
+const {emptySpectrum} = require('./empty-spectrum');
 const {createPlaybackCoordinator} = require('./playback-coordinator');
 const {createPlaybackContextService, canonicalPlaybackContextPath} = require('./playback-context');
 const {dataFields, readOwn} = require('./dac-identity');
@@ -64,7 +65,7 @@ function validateDiagnosticLayout(value) {
 }
 function registerApplicationSchemes(protocol) {
   protocol.registerSchemesAsPrivileged(['still-cover', 'still-online-art'].map(scheme => ({scheme,
-    privileges: {standard: true, secure: true, supportFetchAPI: true}})));
+    privileges: {standard: true, secure: true, supportFetchAPI: true, corsEnabled: true}})));
 }
 function isTrustedApplicationSender(event, mainWindow, expectedUrl) {
   const contents = mainWindow?.webContents;
@@ -213,12 +214,14 @@ async function safeCoverPath(urlText, coverDir) {
   const url = new URL(urlText);
   if (url.protocol !== 'still-cover:' || url.hostname !== 'art' || url.username || url.password || url.port || url.search || url.hash) throw new Error('Invalid cover URL');
   const relative = decodeURIComponent(url.pathname).replace(/^\//, '');
-  if (!relative || relative.includes('\\') || relative.split('/').includes('..') || path.isAbsolute(relative)) throw new Error('Invalid cover path');
+  if (!/^[a-f0-9]{64}\.(?:jpg|jpeg|png|webp|gif|avif)$/i.test(relative)) throw new Error('Invalid cover path');
   const base = await fs.realpath(coverDir);
-  const file = await fs.realpath(path.join(base, relative));
+  const candidate = path.join(base, relative);
+  const lstat = await fs.lstat(candidate, {bigint: true});
+  if (lstat.isSymbolicLink() || !lstat.isFile() || lstat.nlink !== 1n) throw new Error('Cover access denied');
+  const file = await fs.realpath(candidate);
   const resolved = path.relative(base, file);
-  if (resolved.startsWith('..') || path.isAbsolute(resolved) || !/\.(jpg|jpeg|png|webp|gif|avif)$/i.test(file)) throw new Error('Cover access denied');
-  if (!(await fs.stat(file)).isFile()) throw new Error('Cover is not a file');
+  if (resolved.startsWith('..') || path.isAbsolute(resolved) || resolved !== relative) throw new Error('Cover access denied');
   return file;
 }
 function windowSize(workArea) {
@@ -480,6 +483,76 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
     const value = await observePlayerState(await fn(payload));
     emit('player', value); return value;
   };
+  async function finalizeLibraryImport(kind, {importSelection, ...update}) {
+    const {locations, playlist, indexedCount} = importSelection;
+    const importReport = {indexedCount, playlist, backendPrepared: false, warnings: []};
+    if (!locations.length) {
+      importReport.warnings.push('所选位置没有可加入播放列表的曲目。');
+      if (kind === 'folder') importReport.warnings.push('文件夹已登记，可以刷新曲库以扫描新增音乐。');
+    } else {
+      if (indexedCount > locations.length) importReport.warnings.push(`${indexedCount - locations.length} 项索引已保留在曲库，暂未加入播放列表。`);
+      if (localEngine) importReport.backendPrepared = true;
+      else try {
+        checkWritable();
+        if (prepareLibraryPaths) {
+          const prepared = await prepareLibraryPaths(locations);
+          importReport.pending = prepared.pending === true;
+          importReport.restartRequired = prepared.restartRequired === true;
+        }
+        if (importReport.pending) importReport.warnings.push('新目录将在下次开始本地播放时应用。');
+        else if (typeof localPlayback.prepareLocations === 'function') {
+          const prepared = await localPlayback.prepareLocations({locations});
+          importReport.backendPrepared = true;
+          if (Array.isArray(prepared?.warnings)) importReport.warnings.push(...prepared.warnings.map(String));
+        } else importReport.warnings.push('当前后端未提供路径校验，能否访问音频仍需在播放时确认。');
+      } catch (error) {importReport.warnings.push(`音乐索引已保存，本地播放内核尚未确认可访问音频。${error.message}`);}
+    }
+    return {...libraryMutationResult(update), importReport};
+  }
+  async function importLibraryPaths(rawPaths, {strictPaths = false} = {}) {
+    checkWritable();
+    const seen = new Set();
+    const regularFiles = [];
+    const directories = [];
+    for (const entry of rawPaths) {
+      const value = string(entry, 'file path');
+      if (/[\u0000-\u001f\u007f]/u.test(value) || !path.isAbsolute(value) || (process.platform === 'win32' && /^(?:\\\\|\/\/)/u.test(value))) {
+        if (strictPaths) throw new Error('拖放导入文件路径无效。');
+        continue;
+      }
+      const resolved = path.resolve(value);
+      const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      try {
+        const stat = await fs.lstat(resolved);
+        if (stat.isSymbolicLink()) continue;
+        if (stat.isFile()) {
+          await mediaReader.inspect(resolved);
+          regularFiles.push(resolved);
+        } else if (stat.isDirectory()) {
+          await mediaReader.assertDirectory(resolved);
+          directories.push(resolved);
+        }
+      } catch { continue; }
+    }
+    if (!regularFiles.length && !directories.length) throw new Error('未检测到可导入的本地音频文件或文件夹。');
+    const options = {createPlaylist: true};
+    if (!regularFiles.length && directories.length === 1) {
+      return finalizeLibraryImport('folder', await library.importFolder(directories[0], options));
+    }
+    if (directories.length && typeof library.importDropped === 'function') {
+      return finalizeLibraryImport(regularFiles.length ? 'files' : 'folder',
+        await library.importDropped({files: regularFiles, folders: directories}, options));
+    }
+    if (directories.length) {
+      let lastUpdate = null;
+      for (const folder of directories) lastUpdate = await library.importFolder(folder, options);
+      if (regularFiles.length) lastUpdate = await library.importFiles(regularFiles, options);
+      return finalizeLibraryImport(regularFiles.length ? 'files' : 'folder', lastUpdate);
+    }
+    return finalizeLibraryImport('files', await library.importFiles(regularFiles, options));
+  }
   const h = {
     ...Object.fromEntries([['backend:setupStatus', 'status'], ['backend:setupBegin', 'begin'], ['backend:setupComplete', 'complete'], ['backend:setupCancel', 'cancel']].map(([channel, method]) =>
       [channel, async p => {
@@ -531,33 +604,14 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
       const extensions = [...require('./library').AUDIO_EXTENSIONS].map(extension => extension.slice(1));
       const result = await dialog.showOpenDialog(window(), p.kind === 'folder' ? {title: '导入音乐文件夹', properties: ['openDirectory']} : {title: '导入音乐', properties: ['openFile', 'multiSelections'], filters: [{name: '音乐', extensions} ]});
       if (result.canceled || !result.filePaths.length) return libraryReturnsDeltas ? null : snapshot();
-      checkWritable();
-      const options = {createPlaylist: true};
-      const {importSelection, ...update} = await (p.kind === 'folder' ? library.importFolder(result.filePaths[0], options) : library.importFiles(result.filePaths, options));
-      const {locations, playlist, indexedCount} = importSelection;
-      const importReport = {indexedCount, playlist, backendPrepared: false, warnings: []};
-      if (!locations.length) {
-        importReport.warnings.push('所选位置没有可加入播放列表的曲目。');
-        if (p.kind === 'folder') importReport.warnings.push('文件夹已登记，可以刷新曲库以扫描新增音乐。');
-      } else {
-        if (indexedCount > locations.length) importReport.warnings.push(`${indexedCount - locations.length} 项索引已保留在曲库，暂未加入播放列表。`);
-        if (localEngine) importReport.backendPrepared = true;
-        else try {
-          checkWritable();
-          if (prepareLibraryPaths) {
-            const prepared = await prepareLibraryPaths(locations);
-            importReport.pending = prepared.pending === true;
-            importReport.restartRequired = prepared.restartRequired === true;
-          }
-          if (importReport.pending) importReport.warnings.push('新目录将在下次开始本地播放时应用。');
-          else if (typeof localPlayback.prepareLocations === 'function') {
-            const prepared = await localPlayback.prepareLocations({locations});
-            importReport.backendPrepared = true;
-            if (Array.isArray(prepared?.warnings)) importReport.warnings.push(...prepared.warnings.map(String));
-          } else importReport.warnings.push('当前后端未提供路径校验，能否访问音频仍需在播放时确认。');
-        } catch (error) {importReport.warnings.push(`音乐索引已保存，本地播放内核尚未确认可访问音频。${error.message}`);}
-      }
-      return {...libraryMutationResult(update), importReport};
+      return importLibraryPaths(result.filePaths);
+    },
+    'library:importDropped': async p => {
+      const input = record(p);
+      if (Reflect.ownKeys(input).some(key => key !== 'paths')) throw new Error('拖放导入不接受额外参数。');
+      const rawPaths = Object.getOwnPropertyDescriptor(input, 'paths')?.value;
+      if (!Array.isArray(rawPaths) || !rawPaths.length || rawPaths.length > 5000) throw new Error('未检测到可导入的本地文件。');
+      return importLibraryPaths(rawPaths, {strictPaths: true});
     },
     'library:refresh': mutateLibrary(() => library.refresh()),
     'library:remove': mutateLibrary(p => library.remove(ids(p.ids))),
@@ -710,16 +764,36 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
     }),
     'hifi:choose': async p => {
       hifiInput(p, []);
-      needAnalysis();
+      const analysis = needAnalysis();
       const {canceled, filePaths} = await dialog.showOpenDialog(window(), {title: '选择音频样本',
         properties: ['openFile'], filters: [{name: 'WAV / FLAC', extensions: ['wav', 'flac']}]});
       if (canceled) return null;
       if (!filePaths?.[0] || !/^\.(?:wav|flac)$/iu.test(path.extname(filePaths[0]))) throw new Error('请选择 WAV 或 FLAC 音频文件。');
       const file = await mediaReader.inspect(filePaths[0]).catch(() => {throw new Error('无法安全打开此音频文件。');});
+      const segment = {path: file.path, witness: file.identity, startNs: 0, stopNs: -1};
+      const probeController = new AbortController();
+      const probeTimer = setTimeout(() => probeController.abort(), 15000);
+      probeTimer.unref?.();
+      let probed = null;
+      try {
+        probed = typeof analysis.probe === 'function' ? await analysis.probe(segment, {signal: probeController.signal}).catch(() => null) : null;
+      } finally { clearTimeout(probeTimer); }
+      const sampleRate = Number.isInteger(probed?.source?.rate) && probed.source.rate > 0 ? probed.source.rate : null;
+      const totalFrames = Number.isSafeInteger(probed?.range?.frames) && probed.range.frames > 0
+        ? probed.range.frames
+        : (Number.isSafeInteger(probed?.source?.totalFrames) && probed.source.totalFrames > 0 ? probed.source.totalFrames : null);
       const id = randomUUID();
-      chosenMedia.set(id, {path: file.path, witness: file.identity, startNs: 0, stopNs: -1});
+      chosenMedia.set(id, segment);
       if (chosenMedia.size > 16) chosenMedia.delete(chosenMedia.keys().next().value);
-      return {kind: 'file', id, label: path.basename(file.path)};
+      return {
+        kind: 'file',
+        id,
+        label: path.basename(file.path),
+        ...(sampleRate ? {sampleRate} : {}),
+        ...(Number.isInteger(probed?.source?.channels) ? {channels: probed.source.channels} : {}),
+        ...(totalFrames ? {totalFrames} : {}),
+        ...(sampleRate && totalFrames ? {duration: totalFrames / sampleRate} : {})
+      };
     },
     'hifi:cancelAnalysis': p => {hifiInput(p, []); cancelHifi(); return {cancelled: true};},
     'hifi:analyze': p => {

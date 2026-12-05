@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {mkdtemp, open as openFile, readFile, rm, stat, unlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {basename, dirname, join, resolve} from 'node:path';
+import {join, resolve} from 'node:path';
 import {createInterface} from 'node:readline';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -38,8 +38,8 @@ function wavFixture() {
   return wave;
 }
 
-function native(t, args = ['--test-audio-sink'], cwd) {
-  const child = spawn(executable, args, {windowsHide: true, cwd});
+function native(t, args = ['--test-audio-sink']) {
+  const child = spawn(executable, args, {windowsHide: true});
   const events = [];
   const responses = new Map();
   let errors = '';
@@ -160,7 +160,7 @@ async function writeSigned32Fixture(t) {
 test('retains every nonzero S32LE sample through the shared sink while monitoring F32',
   {skip: !executable, timeout: 7_000}, async (t) => {
     const {capture, witness, uri, pcm, format} = await writeSigned32Fixture(t);
-    const runtime = native(t, ['--test-audio-capture', basename(capture)], dirname(capture));
+    const runtime = native(t, ['--test-audio-capture', capture]);
     const hello = await runtime.command('hello');
     assert.equal(hello.capabilities.signalPath, true);
     const opened = await runtime.command('open', 1, uri, 0, -1, encode('default'), 1, witness);
@@ -180,7 +180,7 @@ test('retains every nonzero S32LE sample through the shared sink while monitorin
 test('continues witnessed CUE ranges on one clock with exact adjacent PCM and stale seek fencing',
   {skip: !executable, timeout: 7_000}, async (t) => {
     const {capture, witness, uri, pcm, time} = await writeSigned32Fixture(t);
-    const runtime = native(t, ['--test-exclusive-audio-capture', basename(capture)], dirname(capture));
+    const runtime = native(t, ['--test-exclusive-audio-capture', capture]);
     assert.equal((await runtime.command('hello')).capabilities.contiguousCue, true);
     const [start, first, second, stop] = [3136, 25789, 44931, 70889];
     const continuation = `2:${time(first)}:${time(second)},3:${time(second)}:${time(stop)}`;
@@ -210,7 +210,7 @@ test('continues witnessed CUE ranges on one clock with exact adjacent PCM and st
 test('clears a future CUE range in place and drains the exact current range',
   {skip: !executable, timeout: 7_000}, async (t) => {
     const {capture, witness, uri, pcm, time} = await writeSigned32Fixture(t);
-    const runtime = native(t, ['--test-audio-capture', basename(capture)], dirname(capture));
+    const runtime = native(t, ['--test-audio-capture', capture]);
     const [start, stop] = [3136, 47887];
     const opened = await runtime.command('open', 17, uri, time(start), time(stop), encode('default'), 1,
       witness, `29:${time(stop)}:-1`);

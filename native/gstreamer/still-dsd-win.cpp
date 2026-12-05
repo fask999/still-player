@@ -876,7 +876,9 @@ bool open_asio_driver(const StillDsdRequest &request, AsioDriver **out, StillDsd
         CLSIDFromString(registered, &actual) != S_OK || !IsEqualGUID(expected, actual))
         return fail(error, STILL_DSD_ERROR_NO_DRIVER, "asio-clsid",
             "The x64 ASIO registration CLSID disagrees with the verified hardware driver.");
-    const std::wstring server_key = L"SOFTWARE\\Classes\\CLSID\\" + clsid + L"\\InprocServer32";
+    const std::wstring clsid_key = L"SOFTWARE\\Classes\\CLSID\\" + clsid;
+    const std::wstring server_key = clsid_key + L"\\InprocServer32";
+    const std::wstring treat_as_key = clsid_key + L"\\TreatAs";
     wchar_t server[4096]{};
     size = sizeof(server);
     status = RegGetValueW(HKEY_LOCAL_MACHINE, server_key.c_str(), nullptr,
@@ -884,8 +886,15 @@ bool open_asio_driver(const StillDsdRequest &request, AsioDriver **out, StillDsd
     if (status != ERROR_SUCCESS || !server[0])
         return fail(error, status == ERROR_ACCESS_DENIED ? STILL_DSD_ERROR_DEVICE : STILL_DSD_ERROR_NO_DRIVER,
             "asio-server", "The selected CLSID has no accessible x64 in-process hardware driver.", status);
+    HKEY hklm_treat_as = nullptr;
+    status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, treat_as_key.c_str(), 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &hklm_treat_as);
+    if (status == ERROR_SUCCESS)
+        RegCloseKey(hklm_treat_as);
+    if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND)
+        return fail(error, STILL_DSD_ERROR_NOT_AUTHORIZED, "asio-treat-as",
+            "The selected ASIO hardware driver CLSID has an unverified TreatAs redirection.", status);
     HKEY user_key = nullptr;
-    status = RegOpenKeyExW(HKEY_CURRENT_USER, server_key.c_str(), 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &user_key);
+    status = RegOpenKeyExW(HKEY_CURRENT_USER, clsid_key.c_str(), 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &user_key);
     if (status == ERROR_SUCCESS)
         RegCloseKey(user_key);
     if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND)
@@ -1189,6 +1198,10 @@ void Asio::switch_buffer(long index)
         std::memset(buffer + count, lsb_ ? quiet_lsb : quiet_msb, packet_bytes_ - count);
     }
     consumed_.store(read + count, std::memory_order_release);
+    uint8_t prefix[24]{};
+    const size_t prefix_len = (std::min)(packet_bytes_, sizeof(prefix));
+    if (prefix_len)
+        std::memcpy(prefix, buffers_[0].memory[index], prefix_len);
     bool submitted = true;
     if (output_ready_ && driver_->output_ready() != asio_ok) {
         callback_fault.store(17);
@@ -1196,7 +1209,7 @@ void Asio::switch_buffer(long index)
     }
     if (submitted)
         record_submission(state_, packet_bytes_, start_bit, (std::min)(remaining, uint64_t{count} * 8),
-            static_cast<const uint8_t *>(buffers_[0].memory[index]), packet_bytes_);
+            prefix, prefix_len);
     if (count < want)
         callback_fault.store(18);
     if (active && !remaining)
@@ -1449,8 +1462,9 @@ void StillDsdWin::run()
 {
     const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     for (;;) {
-        HANDLE signals[] = {control.value, wasapi ? wasapi->event() : wake.value};
-        const DWORD ready = MsgWaitForMultipleObjectsEx(2, signals, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        HANDLE signals[] = {control.value, (!poisoned && wasapi) ? wasapi->event() : wake.value};
+        const DWORD signal_count = (poisoned || !signals[1]) ? 1u : 2u;
+        const DWORD ready = MsgWaitForMultipleObjectsEx(signal_count, signals, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (ready == WAIT_OBJECT_0) {
             reply = {};
             try {
@@ -1461,7 +1475,7 @@ void StillDsdWin::run()
             } catch (const std::bad_alloc &) {
                 fail(reply, STILL_DSD_ERROR_DEVICE, "dsd-memory", "Could not allocate the DSD output buffers.");
             }
-            if (reply.code && (command == Command::open || command == Command::playing ||
+            if (reply.code && !state.released && (command == Command::open || command == Command::playing ||
                 (command == Command::seek && std::strcmp(reply.stage, "dsd-seek") != 0))) {
                 StillDsdError cleanup{};
                 fault = reply;
@@ -1475,19 +1489,22 @@ void StillDsdWin::run()
             SetEvent(complete.value);
             if (quit)
                 break;
-        } else if (ready == WAIT_OBJECT_0 + 2) {
+        } else if (ready == WAIT_OBJECT_0 + signal_count) {
             MSG message{};
             for (unsigned n = 0; n < 32 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++n) {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
         } else if (ready == WAIT_FAILED) {
-            fail(fault, STILL_DSD_ERROR_DEVICE, "dsd-wait", "Could not wait for a DSD playback operation.",
-                static_cast<int32_t>(GetLastError()));
+            if (!fault.code)
+                fail(fault, STILL_DSD_ERROR_DEVICE, "dsd-wait", "Could not wait for a DSD playback operation.",
+                    static_cast<int32_t>(GetLastError()));
             StillDsdError cleanup{};
-            close(cleanup);
+            if (!close(cleanup))
+                poisoned = true;
+            Sleep(10);
         }
-        pump(ready == WAIT_OBJECT_0 + 1);
+        pump(signal_count == 2u && ready == WAIT_OBJECT_0 + 1);
     }
     if (SUCCEEDED(initialized))
         CoUninitialize();

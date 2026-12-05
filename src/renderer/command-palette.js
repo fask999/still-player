@@ -1,0 +1,302 @@
+'use strict';
+
+(() => {
+  function createCommandPalette({app, extensions}) {
+    const {$, node, icon, clean, invoke} = app;
+    const lifecycle = typeof AbortController === 'function' ? new AbortController() : null;
+    const opts = lifecycle ? {signal: lifecycle.signal} : undefined;
+    let isOpen = false;
+    let activeIndex = 0;
+    let currentItems = [];
+    let returnFocus = null;
+
+    const backdrop = () => $('commandPaletteBackdrop');
+    const input = () => $('commandPaletteInput');
+    const list = () => $('commandPaletteList');
+
+    function buildCommands() {
+      const playing = app.state.player.state === 'playing';
+      const theme = app.state.settings?.appearance?.theme || 'obsidian';
+      const accentMode = app.state.settings?.appearance?.accentMode || 'none';
+      const canSave = app.state.capabilities?.persistUIState === true;
+      const commands = [
+        {id: 'cmd:albums', group: '导航', icon: 'album', title: '专辑', sub: '', hint: '', run: () => app.setView('albums', {persist: true})},
+        {id: 'cmd:library', group: '导航', icon: 'library', title: '曲目', sub: '', hint: '', run: () => app.setView('library', {persist: true})},
+        {id: 'cmd:artists', group: '导航', icon: 'artist', title: '艺术家', sub: '', hint: '', run: () => app.setView('artists', {persist: true})},
+        {id: 'cmd:playlists', group: '导航', icon: 'playlist', title: '列表', sub: '', hint: '', run: () => app.setView('playlists', {persist: true})},
+        {id: 'cmd:lab', group: '导航', icon: 'lab', title: '音频实验室', sub: '', hint: '', run: () => app.setView('lab')},
+        {id: 'cmd:signal', group: '音频', icon: 'signal', title: '信号路径', sub: '', hint: '', run: () => extensions.drawer?.open('signal')},
+        {id: 'cmd:queue', group: '音频', icon: 'queue', title: '播放队列', sub: '', hint: '', run: () => extensions.drawer?.open('queue')},
+        {id: 'cmd:inspector', group: '音频', icon: 'status', title: '曲目规格', sub: '', hint: '', run: () => extensions.drawer?.open('inspector')},
+        {id: 'cmd:immersive', group: '播放', icon: 'lyrics', title: app.state.immersive ? '退出听音室' : '听音室', sub: '', hint: 'L', run: () => app.state.immersive ? extensions.features?.leaveImmersive?.() : extensions.features?.enterImmersive?.()},
+        {id: 'cmd:toggle', group: '播放', icon: playing ? 'pause' : 'play', title: playing ? '暂停' : '播放', sub: '', hint: 'Space', run: () => app.commandTransport('toggle')},
+        {id: 'cmd:next', group: '播放', icon: 'next', title: '下一曲', sub: '', hint: 'Ctrl →', run: () => app.commandTransport('next')},
+        {id: 'cmd:prev', group: '播放', icon: 'previous', title: '上一曲', sub: '', hint: 'Ctrl ←', run: () => app.commandTransport('previous')},
+        {id: 'cmd:settings', group: '音频', icon: 'settings', title: '音频与设置', sub: '', hint: '', run: () => extensions.features?.showAudioSettings?.('audio')},
+        {id: 'cmd:import-folder', group: '曲库', icon: 'folder', title: '导入文件夹', sub: '', hint: '', run: () => app.importMusic('folder')},
+        {id: 'cmd:import-files', group: '曲库', icon: 'plus', title: '导入文件', sub: '', hint: '', run: () => app.importMusic('files')},
+        {id: 'cmd:refresh', group: '曲库', icon: 'refresh', title: '刷新曲库', sub: '', hint: '', run: () => app.refreshLibrary()}
+      ];
+      if (canSave) {
+        commands.push(
+          {id: 'cmd:theme-obsidian', group: '主题', icon: 'palette', title: '黑曜石', sub: '', hint: theme === 'obsidian' ? '当前' : '', run: () => invoke('settings:update', {patch: {appearance: {theme: 'obsidian'}}}).then(res => res && app.applySettings(res))},
+          {id: 'cmd:theme-warm', group: '主题', icon: 'palette', title: '暖石墨', sub: '', hint: theme === 'warm-studio' ? '当前' : '', run: () => invoke('settings:update', {patch: {appearance: {theme: 'warm-studio'}}}).then(res => res && app.applySettings(res))},
+          {id: 'cmd:theme-paper', group: '主题', icon: 'palette', title: '宣纸', sub: '', hint: theme === 'paper-light' ? '当前' : '', run: () => invoke('settings:update', {patch: {appearance: {theme: 'paper-light'}}}).then(res => res && app.applySettings(res))},
+          {id: 'cmd:cover-mode', group: '主题', icon: 'album', title: accentMode === 'none' ? '单色影调' : '原色封面', sub: '', hint: '', run: () => invoke('settings:update', {patch: {appearance: {accentMode: accentMode === 'none' ? 'color' : 'none'}}}).then(res => res && app.applySettings(res))}
+        );
+      }
+      return commands;
+    }
+
+    function queryItems(rawQuery) {
+      const q = String(rawQuery || '').trim().toLocaleLowerCase();
+      const results = [];
+      const commands = buildCommands();
+      const matchedCmds = q
+        ? commands.filter(c => `${c.title} ${c.sub} ${c.group} ${c.hint}`.toLocaleLowerCase().includes(q))
+        : commands.slice(0, 10);
+      results.push(...matchedCmds);
+
+      if (q) {
+        const allTracks = app.tracks();
+        const albumSet = new Map();
+        const artistSet = new Map();
+        const trackHits = [];
+        for (let i = 0; i < allTracks.length; i++) {
+          const track = allTracks[i];
+          const title = clean(track.title, '');
+          const artist = clean(track.artist, '');
+          const album = clean(track.album, '');
+          if (trackHits.length < 8 && (`${title} ${artist} ${album}`).toLocaleLowerCase().includes(q)) {
+            trackHits.push({
+              id: `track:${track.id}`,
+              group: '曲目',
+              icon: 'play',
+              title: title || '未知标题',
+              sub: [artist, album].filter(Boolean).join(' · '),
+              hint: track.codec ? String(track.codec).toUpperCase() : '播放',
+              run: () => {
+                if (track.valid === false || track.supported === false) return;
+                app.playRequest(document.body, {source: 'local', trackId: track.id, trackIds: [track.id], startIndex: 0});
+              }
+            });
+          }
+          if (album && albumSet.size < 5 && album.toLocaleLowerCase().includes(q)) {
+            const key = `${track.album || ''}\u0000${track.albumArtist || track.artist || ''}`;
+            if (!albumSet.has(key)) {
+              albumSet.set(key, {
+                id: `album:${key}`,
+                group: '专辑',
+                icon: 'album',
+                title: album,
+                sub: clean(track.albumArtist || track.artist, '未知艺术家'),
+                hint: '查看',
+                run: () => {
+                  app.setView('albums');
+                  app.openDetail({type: 'album', key, title: album, subtitle: clean(track.albumArtist || track.artist, '未知艺术家')});
+                }
+              });
+            }
+          }
+          if (artist && artistSet.size < 4 && artist.toLocaleLowerCase().includes(q)) {
+            if (!artistSet.has(artist)) {
+              artistSet.set(artist, {
+                id: `artist:${artist}`,
+                group: '艺术家',
+                icon: 'artist',
+                title: artist,
+                sub: '查看艺术家全部曲目',
+                hint: '查看',
+                run: () => {
+                  app.setView('artists');
+                  app.openDetail({type: 'artist', key: String(track.artist || ''), title: artist, subtitle: ''});
+                }
+              });
+            }
+          }
+        }
+        results.push(...trackHits, ...albumSet.values(), ...artistSet.values());
+      }
+      return results;
+    }
+
+    function syncActiveHighlight() {
+      const host = list();
+      const inp = input();
+      if (!host) return;
+      const buttons = host.querySelectorAll('.cmd-item');
+      let activeId = '';
+      buttons.forEach((el, idx) => {
+        const active = idx === activeIndex;
+        el.classList.toggle('is-active', active);
+        el.setAttribute('aria-selected', String(active));
+        if (active) {
+          activeId = el.id || '';
+          if (typeof el.scrollIntoView === 'function') el.scrollIntoView({block: 'nearest'});
+        }
+      });
+      if (inp) {
+        if (activeId) inp.setAttribute('aria-activedescendant', activeId);
+        else inp.removeAttribute('aria-activedescendant');
+      }
+    }
+
+    function renderResults() {
+      const host = list();
+      const inp = input();
+      if (!host || !inp) return;
+      currentItems = queryItems(inp.value);
+      activeIndex = currentItems.length ? 0 : -1;
+      host.replaceChildren();
+      if (!currentItems.length) {
+        inp.removeAttribute('aria-activedescendant');
+        host.append(node('p', 'context-empty', '没有匹配的命令或曲目'));
+        return;
+      }
+      let lastGroup = '';
+      currentItems.forEach((item, idx) => {
+        if (item.group !== lastGroup) {
+          lastGroup = item.group;
+          host.append(node('div', 'cmd-group-label', item.group));
+        }
+        const row = node('button', `cmd-item${idx === activeIndex ? ' is-active' : ''}`);
+        row.id = `cmd-item-${idx}`;
+        row.type = 'button';
+        row.setAttribute('role', 'option');
+        row.setAttribute('aria-selected', String(idx === activeIndex));
+        const copy = node('span', 'cmd-item-copy');
+        copy.append(node('span', 'cmd-item-title', item.title));
+        if (item.sub) copy.append(node('span', 'cmd-item-sub', item.sub));
+        row.append(icon(item.icon || 'search'), copy);
+        if (item.hint) row.append(node('span', 'cmd-item-hint', item.hint));
+        row.addEventListener('pointerenter', () => {
+          activeIndex = idx;
+          syncActiveHighlight();
+        });
+        row.addEventListener('click', () => executeIndex(idx));
+        host.append(row);
+      });
+      if (activeIndex >= 0) inp.setAttribute('aria-activedescendant', `cmd-item-${activeIndex}`);
+      else inp.removeAttribute('aria-activedescendant');
+    }
+
+    function executeIndex(idx) {
+      const item = currentItems[idx];
+      if (!item) return;
+      close(false);
+      try { void item.run?.(); } catch {}
+    }
+
+    function open() {
+      const el = backdrop();
+      const inp = input();
+      if (!el || !inp || isOpen) return;
+      if ($('dialog')?.open) return;
+      app.closeOrderMenu?.();
+      returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      isOpen = true;
+      el.hidden = false;
+      inp.setAttribute('role', 'combobox');
+      inp.setAttribute('aria-controls', 'commandPaletteList');
+      inp.setAttribute('aria-expanded', 'true');
+      inp.value = '';
+      renderResults();
+      inp.focus({preventScroll: true});
+    }
+
+    function close(restore = true) {
+      if (!isOpen) return;
+      isOpen = false;
+      const el = backdrop();
+      if (el) el.hidden = true;
+      const inp = input();
+      inp?.setAttribute('aria-expanded', 'false');
+      inp?.removeAttribute('aria-activedescendant');
+      currentItems = [];
+      activeIndex = -1;
+      const target = restore ? returnFocus : null;
+      returnFocus = null;
+      if (target && target.isConnected && typeof target.focus === 'function') target.focus({preventScroll: true});
+    }
+
+    $('commandTrigger')?.addEventListener('click', () => open(), opts);
+    $('commandPaletteClose')?.addEventListener('click', () => close(true), opts);
+    backdrop()?.addEventListener('pointerdown', event => {
+      if (event.target === backdrop()) close(true);
+    }, opts);
+    backdrop()?.addEventListener('keydown', event => {
+      if (!isOpen) return;
+      if (event.key === 'Tab') {
+        const container = backdrop();
+        const focusables = container ? Array.from(container.querySelectorAll('input:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])')).filter(el => !el.hidden) : [];
+        if (focusables.length) {
+          const current = focusables.indexOf(document.activeElement);
+          const next = current < 0 ? 0 : (event.shiftKey ? (current - 1 + focusables.length) % focusables.length : (current + 1) % focusables.length);
+          event.preventDefault();
+          focusables[next].focus({preventScroll: true});
+        }
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation?.();
+        close(true);
+      }
+    }, opts);
+    input()?.addEventListener('input', renderResults, opts);
+    input()?.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation?.();
+        close(true);
+        return;
+      }
+      if (!currentItems.length) return;
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        activeIndex = (activeIndex + 1) % currentItems.length;
+        syncActiveHighlight();
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        activeIndex = (activeIndex - 1 + currentItems.length) % currentItems.length;
+        syncActiveHighlight();
+      } else if (event.key === 'Home') {
+        event.preventDefault();
+        activeIndex = 0;
+        syncActiveHighlight();
+      } else if (event.key === 'End') {
+        event.preventDefault();
+        activeIndex = currentItems.length - 1;
+        syncActiveHighlight();
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        executeIndex(activeIndex >= 0 ? activeIndex : 0);
+      }
+    }, opts);
+
+    document.addEventListener('keydown', event => {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        if (isOpen) close(true);
+        else open();
+      }
+    }, opts);
+
+    function handleEscape() {
+      if (!isOpen) return false;
+      close(true);
+      return true;
+    }
+
+    function dispose() {
+      close(false);
+      lifecycle?.abort();
+    }
+
+    return Object.freeze({open, close, isOpen: () => isOpen, handleEscape, dispose});
+  }
+
+  if (typeof window !== 'undefined') {
+    (window.StillModules ||= []).push({name: 'commandPalette', create: createCommandPalette});
+  }
+})();

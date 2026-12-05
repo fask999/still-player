@@ -28,13 +28,11 @@ const fixtureOutput = 'wasapi:still-hifi-offline';
 const reader = createMediaFileReader();
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const encode = encodeNativeText;
-
-async function readCorpus() {
-  return JSON.parse(await fs.readFile(path.join(corpus, 'manifest.json'), 'utf8'));
-}
+const HIFI_SRC = '008f2513261adaa61c054b366ff4fda11eb83031382618f6e2d1cc9b3f8aca4f';
+const CUE_SRC = 'cf3cdff5d7b401a0056d2b681f8156d31f866a6b49991f8ca28d70abda0fe8bb';
 
 async function location(id, startNs = 0, stopNs = -1) {
-  const manifest = await readCorpus();
+  const manifest = JSON.parse(await fs.readFile(path.join(corpus, 'manifest.json'), 'utf8'));
   const file = manifest.files[id];
   assert.ok(file, id);
   const verified = await reader.inspect(path.join(corpus, file.path));
@@ -49,12 +47,12 @@ function oneShot() {
     dispose() {if (watchdog) clearTimeout(watchdog);}};
 }
 
-async function native(t, args, cwd) {
+async function native(t, args) {
   const transcript = [], errors = [], terminal = oneShot();
   terminal.promise.catch(() => {});
   let child;
   const host = createGStreamerTransport({executable: helper,
-    spawnImpl: (exe, _, options) => {child = spawn(exe, args, {...options, cwd}); child.stderr.on('data', bytes => errors.push(bytes)); return child;},
+    spawnImpl: (exe, _, options) => {child = spawn(exe, args, options); child.stderr.on('data', bytes => errors.push(bytes)); return child;},
     onEvent(row) {if (row.event !== 'spectrum') transcript.push({event: row}); if (['end', 'error'].includes(row.event)) terminal.notify(row);}});
   t.after(async () => {
     terminal.dispose();
@@ -87,7 +85,7 @@ async function evidenceDirectory(t, prefix) {
 
 async function capture(t, work, id, source, {extensions = [], output = fixtureOutput, frames, hash, rate, requireSrc, compareGain} = {}) {
   const capturePath = path.join(work, id + '.pcm');
-  const host = await native(t, ['--test-exclusive-audio-capture', path.basename(capturePath)], work);
+  const host = await native(t, ['--test-exclusive-audio-capture', capturePath]);
   const ready = await host.command('hello');
   assert.equal(ready.capabilities.pcmProcessing, 1);
   const started = await host.command('open', ...argsFor(1, source, output, ...extensions));
@@ -148,14 +146,11 @@ test('joint helper wire rejects malformed options and unproved DSD without a PCM
 test('actual selected PCM SRC produces verified reference output and the no-rule path preserves source', controlled, async t => {
   const dir = await evidenceDirectory(t, 'still-product-src-');
   const wav = await location('m441-wav');
-  const manifest = await readCorpus();
-  const wholeReference = manifest.files['src-f64-reference'];
-  const cueReference = manifest.files['cue-f64-reference'];
   await capture(t, dir, 'whole-q10', wav, {extensions: [plan(fixtureOutput, 44100, 48000)],
-    frames: wholeReference.frames, hash: wholeReference.sha256, rate: 48000, requireSrc: true});
+    frames: 46244, hash: HIFI_SRC, rate: 48000, requireSrc: true});
   const cue = await location('m441-wav', Math.round(14700 * 1e9 / 44100), Math.round(27636 * 1e9 / 44100));
   await capture(t, dir, 'cue-q10', cue, {extensions: [plan(fixtureOutput, 44100, 48000)],
-    frames: cueReference.frames, hash: cueReference.sha256, rate: 48000, requireSrc: true});
+    frames: 14079, hash: CUE_SRC, rate: 48000, requireSrc: true});
   const source = await capture(t, dir, 'no-rule', wav, {output: 'default', frames: 42487, rate: 44100});
   const gain = 10 ** (-7 / 20);
   for (const mode of ['track', 'album']) {
@@ -297,7 +292,7 @@ test('typed PCM settings drive the verified processing wire and real per-track a
     resolveGStreamerLocation: input => input.path === quiet.path ? quiet : loud};
   const app = createGStreamerService({dataDir: dir, executable: helper, analysis, resolveLocation: library.resolveGStreamerLocation,
     resolveAlbum: track => resolveHifiAlbum(library, track),
-    spawnImpl: (exe, _, options) => withFixtureOutput(exe, ['--test-exclusive-audio-capture', path.basename(file)], {...options, cwd: dir}, fixtureOutput)});
+    spawnImpl: (exe, _, options) => withFixtureOutput(exe, ['--test-exclusive-audio-capture', file], options, fixtureOutput)});
   await app.initialize();
   t.after(() => app.close());
   const handlers = createHandlers({library, localEngine: app});

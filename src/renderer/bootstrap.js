@@ -41,8 +41,16 @@
     const app = registry.get('app')({readonly, extensions, libraryState, coverPool, popover});
     const glass = registry.get('glass')({app, extensions});
     extensions.glass = glass;
-    const features = registry.get('features')({app, timeline, glass});
+    const features = registry.get('features')({app, timeline, glass, extensions});
     extensions.features = features;
+    const drawer = registry.has('drawer') ? registry.get('drawer')({app, extensions}) : null;
+    if (drawer) extensions.drawer = drawer;
+    const acousticStage = registry.has('acousticStage') ? registry.get('acousticStage')({app, extensions}) : null;
+    if (acousticStage) extensions.acousticStage = acousticStage;
+    const hifiLab = registry.has('hifiLab') ? registry.get('hifiLab')({app, extensions}) : null;
+    if (hifiLab) extensions.hifiLab = hifiLab;
+    const commandPalette = registry.has('commandPalette') ? registry.get('commandPalette')({app, extensions}) : null;
+    if (commandPalette) extensions.commandPalette = commandPalette;
     const desktopModule = desktopControls?.createModule({app, features});
     if (desktopModule) features.registerSettingsSection('desktop', ctx => desktopModule.render(ctx));
     const dacModule = dacAuthorization?.createModule({app});
@@ -53,11 +61,15 @@
       if (disposed) return;
       disposed = true;
       desktopModule?.dispose?.();
+      commandPalette?.dispose?.();
+      hifiLab?.dispose?.();
+      acousticStage?.dispose?.();
+      drawer?.dispose?.();
       features.dispose?.();
       glass.dispose?.();
       app.dispose?.();
     }
-    return Object.freeze({app, glass, features, timeline, dispose, start() { if (initialized) return; initialized = true; glass.init(); return app.start(); }});
+    return Object.freeze({app, glass, features, timeline, drawer, acousticStage, hifiLab, commandPalette, dispose, start() { if (initialized) return; initialized = true; glass.init(); return app.start(); }});
   }
 
   if (typeof module === 'object' && module.exports) module.exports = {createReadonlyView, createRuntime};

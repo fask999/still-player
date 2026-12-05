@@ -41,7 +41,9 @@ const CODES = new Set(['STILL_BACKEND_STARTUP_UNCERTAIN', 'STILL_RUNTIME_FATAL',
   'STILL_HTTP_READ_FAILED', 'STILL_HTTP_READ_TIMEOUT', 'reader-unavailable', 'component-not-connected',
   'malformed-frame', 'reader-cooldown']);
 const LEVELS = new Set(['debug', 'info', 'warning', 'error']);
-const FILES = new Set(['main.js', 'preload.js', 'index.html', 'app.js', 'features.js', 'glass.js', 'spectrum-client.js']);
+const FILES = new Set(['main.js', 'preload.js', 'index.html', 'bootstrap.js', 'app.js', 'features.js', 'glass.js',
+  'hifi-lab.js', 'acoustic-stage.js', 'drawer.js', 'popover.js', 'command-palette.js', 'desktop-controls.js',
+  'cover-pool.js', 'library-state.js', 'timeline.js', 'spectrum-client.js']);
 const CONTROL_OPERATIONS = new Set(['play-item', 'play', 'resume', 'stop', 'pause', 'next', 'previous', 'seek', 'output',
   'playlist-create', 'playlist-remove', 'playlist-copy', 'playlist-add-items', 'queue-add', 'queue-remove', 'queue-clear', 'other-write']);
 const CONTROL_PHASES = new Set(['dispatch', 'headers', 'settled', 'failed', 'verify-start', 'verify-complete', 'verify-timeout']);

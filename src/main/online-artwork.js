@@ -11,14 +11,15 @@ const {createBoundedSerialFetch} = require('./bounded-serial-fetch');
 // persistent cache accesses only the explicitly supplied cache directory.
 const LIMITS = Object.freeze({maxResponseBytes: 2 * 1024 * 1024, timeoutMs: 8000,
   maxConcurrent: 4, maxQueued: 32, maxWaiters: 128, maxCacheBytes: 32 * 1024 * 1024,
-  maxCacheEntries: 128, maxRegisteredUrls: 512, maxDimension: 2048, maxPixels: 4_000_000,
+  maxCacheEntries: 128, maxRegisteredUrls: 8192, maxDimension: 2048, maxPixels: 4_000_000,
   maxDiskBytes: 128 * 1024 * 1024, maxDiskEntries: 512});
 const LOCAL_URL = /^still-online-art:\/\/art\/([a-f0-9]{64})$/;
 const UUID = '[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}';
 const CAA_ENTRY = new RegExp(`^https://coverartarchive\\.org(?::443)?/release/(${UUID})/front-500$`);
 const SECURITY_HEADERS = Object.freeze({'cache-control': 'no-store',
   'content-security-policy': "default-src 'none'; sandbox", 'x-content-type-options': 'nosniff',
-  'cross-origin-resource-policy': 'cross-origin', 'referrer-policy': 'no-referrer'});
+  'cross-origin-resource-policy': 'cross-origin', 'access-control-allow-origin': '*',
+  'referrer-policy': 'no-referrer'});
 
 function normalizePublicUrl(value) {
   if (typeof value !== 'string' || value.length > 2048 || /[\s\\%?#]/.test(value)) return '';

@@ -1,6 +1,52 @@
 # 更新日志（CHANGELOG）
 
 
+## [1.1.3 源码更新] - 2026-12-05
+
+- 改善本地切歌与音量调节的并发行为。选曲等待盲听输出释放时，随后提交的静音设置可以继续生效。
+- 统一文件选择器和拖放的本地导入预检。刷新曲库时重新核验音频文件和目录身份，常规元数据读取失败仍允许播放可用音频。
+- 将响度增益计算的量化余量与原生 PCM 处理对齐。
+- Ubuntu 打包保留主进程依赖的设备标识模块，并增加入口加载回归测试。
+- 本地测试 250 项通过、18 项跳过。Windows 安装版的 GStreamer 离线联动另有 4 项通过、1 项跳过。
+
+## [1.1.3 审查缺陷修复] - 2026-12-03
+
+- **#1 ABX 盲听结果展示**（`src/renderer/hifi-lab.js`）：零作答（`completedTrials === 0` 或 `pValue == null`）仅展示“未作答，无统计结果”，不再将 `Number(null)` 误判为 `0.000 / 显著`；提前结束且已有作答时明确标注“探索性结果”；正常完成会话保留有效 p-value 与显著性结论展示。
+- **#2 插播队列过期令牌保护**（`src/renderer/drawer.js`）：移除插播项时使用渲染该行时取得的 `selectionToken`，不再预先拉取新队列令牌绕过过期校验；遇到版本过期自动刷新队列，不以新令牌重试旧行号。
+- **#3 外部文件 ABX 采样率换算**（`src/main/hifi-analysis.js`、`src/main/ipc-handlers.js`、`src/renderer/hifi-lab.js`）：为 `hifi-analysis` 新增仅解码文件头的 `probe` 能力（并同步在清理阶段销毁子进程 stdio 防止挂起），`hifi:choose` 返回实际解码采样率与帧数；渲染端彻底移除 `44100` 硬编码猜测，直接选择外部 96 kHz 文件即可按真实采样率换算帧区间。
+- **#4 ABX 默认选段与前后端时长上限统一**（`src/main/gstreamer.js`、`src/renderer/hifi-lab.js`）：前后端统一 `ABX_MAX_DURATION_SECONDS = 10`（及下限 `0.2s`），逐帧对比后默认选段同时受 10 秒与样本实际重叠时长约束；手工输入超长或越界区间时在提交前给出明确限制提示并拦截。
+- **#5 拖放音频文件直接导入**（`src/main/preload.js`、`src/main/ipc-handlers.js`、`src/renderer/app.js`）：通过受限 `window.still.importDroppedFiles`（基于 Electron `webUtils.getPathForFile`）经独立通道 `library:importDropped` 复用主进程符号链接校验、扩展名过滤与 `library.importFiles` 管线直接导入拖入文件，不再误弹文件选择框，同时保留原有“选择文件导入”按钮功能。
+- **#6 不兼容样本对比结果展示**（`src/renderer/hifi-lab.js`）：针对 `status: 'unsupported'` 单独展示采样率或声道布局不匹配原因及 A/B 实际格式规格，不再渲染 `0.000%` 差异比例或 `NaN / NaN`。
+- **#7 Bit-Perfect 状态灯与设备独占解耦**（`src/renderer/drawer.js`）：区分设备独占输出与样本未经修改，WASAPI 独占下降低数字音量、静音、音量渐变或应用 TPDF 抖动时不再点亮 Bit-Perfect 指示灯；100% 音量无 DSP/抖动的直通场景保持 Bit-Perfect 点亮。
+- **回归测试**（`tests/renderer/review-fixes.test.js`、`tests/review-fixes-main.test.js`）：为 #1–#7 补充 13 项前后端回归测试，全量递归运行 15 个测试文件共 233 项测试（215 通过、0 失败、18 跳过）。
+
+## [Acoustic Gallery 2.0] - 2026-12-02
+
+### UI 架构与视觉体系重做（静室声学画廊 2.0）
+
+- **Design System 2.0 与三套精选主题**（`tokens.css`、`styles.css`、`room.css`、`desktop-controls.css`、`main/settings.js`）：
+  - 彻底拆除历史双层 CSS 覆盖栈，合并为单一令牌架构；总 CSS 体积由 `165 KB` 精简至 `90.43 KB`（**-45.2%**）。
+  - 新增三套精选主题：**黑曜石画廊 (`obsidian`)**、**暖石墨工作台 (`warm-studio`)**、**宣纸画廊 (`paper-light`)**（浅色模式下进入沉浸听音室仍保持暗色声学画布）。
+  - 更改默认外观为**封面真实原色 (`accentMode: 'none'`)** 并默认开启听音页音质规格 (`showAudioSpecs: true`)。
+- **播放器主控台 2.0 与非阻塞右侧抽屉**（`drawer.js`、`index.html`）：
+  - 底栏新增实时可点击**信号路径胶囊 (`#signalPathPill`)** 与 100% 比特精确数字直通指示灯 (`#volumeBitPerfectDot`)，按 `Bit-Perfect / DSD / SRC / Warn / Shared` 语义着灯。
+  - 新增非阻塞式右侧滑出抽屉 (`#stillDrawer`)，整合**统一队列**、仿 Roon 5 节点**可视化音频信号路径**（源音频 → 解码输出 → 应用 DSP → 数字音量与抖动 → 硬件驱动端点）与**曲目技术规格检视器**；按 `Escape` 遵循分层关闭优先级。
+- **音频实验室独立全屏工作台**（`hifi-lab.js`）：
+  - 将原藏于深层弹窗的 WAV/FLAC 响度与频段分析、A/B 逐帧样本对比、WASAPI 独占 ABX 双盲工作台升格为顶栏一级视图（`data-view="lab"`），提供 BS.1770 LUFS / True Peak / 峰均比仪表盘、Canvas 对数频段能量柱状图及基于秒数与快捷键（`1/2/3/A/B/P`）的 ABX 盲听台。
+- **沉浸听音室 2.0 与声学舞台**（`acoustic-stage.js`、`glass.js`、`features.js`）：
+  - 基于 20×20 离屏采样提取封面动态主色调注入全局环境光；新增第三舱室标签 **声学舞台 (`#cabinAcoustic`)**，提供 48 段 Hann FFT 实时柱状图+峰值保持、对数包络曲线、镜像声波 3 种可视化模式。
+  - 歌词区新增悬停浮现的**环境控制坞 (`#lyricAmbientDock`)**（一键译文切换、`±0.1s` 偏移微调、歌词搜索与设置）以及沉浸全屏切换按钮 (`#immersiveFullscreen`)。
+- **曲库工作台、全局命令面板与两栏设置中心 2.0**（`app.js`、`command-palette.js`、`features.js`）：
+  - 新增 `Ctrl+K` 全局命令面板（模糊检索命令与本地曲库曲目/专辑/艺术家）、顶栏常驻 `+ 导入` 快捷菜单、全窗口拖拽导入浮层 (`#dropOverlay`)。
+  - 曲库新增音质分面筛选（`全部 / Hi-Res / DSD / 无损 / CUE`）、可排序表头、曲目序号与规格胶囊、专辑角标、多碟专辑 Disc 分隔条与技术摘要；设置中心升级为左侧导航+右侧面板两栏布局，内置三套主题与封面模式一键切换卡片。
+- **精简界面文字、超高密度平滑频谱、底栏歌名右侧实时歌词与竖屏深度适配**：
+  - 移除曲目列表中的序号列（`#` / `.track-index`）与规格列（`.track-spec-cell` / `FLAC 16b/44.1k` 等）、专辑详情页中的格式胶囊组（`.detail-tech-pills`），并彻底删除听音室歌词区悬停浮窗（`#lyricAmbientDock`）；修复窄屏/竖屏（`<= 720px`）详情列表网格优先级覆盖导致歌名列宽度归零的问题，全界面精简冗余说明与辅助文案（总 CSS 精简至 `89.4 KB`，较旧版 `-45.8%`）。
+  - 根治原生频谱“1 秒一跳”问题并升级为**真 20Hz 采样 + 超高密度平滑频谱**（`native/gstreamer/still-gstreamer.c`、`acoustic-stage.js`、`glass.js`）：修复监控分支 `still-pcm-queue` 因 `800ms + leaky=downstream` 与时钟同步 `appsink` 形成的 ~1s 丢帧共振循环（扩容至 `512 帧 / 4s` 并改为 `leaky=upstream`），接入 `audiobuffersplit`（`1/20s = 50ms` 精确切片）并调整 `PCM_INTERVAL_US = 35000`，重新编译 `still-gstreamer.exe` 实测 WAV 与 FLAC 均稳定输出 **20.0 次/秒（50ms）** 实时频谱；渲染端 IPC 轮询提速至 12ms，时间域采用解析临界阻尼二阶弹簧物理（60–240Hz 连续过渡），空间域以 5 点高斯核 + Catmull-Rom 三次样条做 10× 视觉过采样（最高 360 条极细垂直渐变丝线 + 480 点连续脊线）；底栏进度条同步提升至最高 320 条空间平滑精细波形。
+  - 重做并收紧底栏主控台排版（`index.html`、`drawer.js`、`features.js`、`styles.css`、`room.css`）：横屏与竖屏均将当前句歌词（`#footerLyric`）置于歌名右侧，以极细竖线分隔并带右侧渐隐过渡，点击直接进入听音室歌词页；压缩底栏高度（横屏 `86px → 74px`、竖屏 `114px → 102px`）、缩小首列留白并加宽中间波形进度条、紧凑化按钮尺寸与间距；原实时信号路径指示收敛为底栏右侧工具区的极简发光状态灯按钮（`#signalPathPill`）。
+  - 全面优化竖屏布局（`360×640` / `480×800` / `1080×1920`）：右侧抽屉切换为高不透明底部弹出 Sheet、单行不换行横向筛选栏、设置中心紧凑三列主题色卡，以及横竖屏统一的歌名右侧实时歌词布局。
+- **自动化验证与多视口视觉审计**（`tests/renderer/redesign-v2.test.js`）：
+  - 90/90 前端测试（含 82 项既有回归 + 8 项 v2 KPI 验收）与 112/112 后端 Hi-Fi 测试全部通过；无头 Edge 在 `360×640` 至 `1920×1080` 及竖屏 `1080×1920` 共 8 种视口下 0 横向溢出、0 控制台错误。
+
 ## Windows Hi-Fi 候选
 
 - 增加音频工具，可分析 WAV／FLAC、比较样本、按曲目或专辑测量，并在具备读回能力的独占输出上进行 ABX。
@@ -36,8 +82,8 @@
 - 进度条、方向键和歌词行携带本次播放的标识。曲库中同一首歌连续播放时，也能拒绝上一次播放发来的定位请求。
 - 系统默认输出的 12 轨连播和手动切歌验证中，设备枚举由 13 次减至 1 次。刷新未改动的外置 CUE 时复用已保存的时长，测试中两份 WAV 音源的元数据打开次数由 2 次减至 0 次。
 - **对标 foobar2000 重构 Windows WASAPI 独占与共享音频引擎**（`still-wasapi-exclusive.hpp`、`prepare-gstreamer-wasapi2.ps1`、`build-gstreamer-windows.ps1`、`still-gstreamer.c`、`gst-output.c`、`gst-output.h`、`gst-media-source.c`）：
-  - **独占事件周期与流标志对齐**：将 WASAPI 独占 Event 模式缓冲周期从硬编码 `40 ms` 改为按 `IAudioClient::GetDevicePeriod` 默认硬件周期协商，移除独占模式下非法的 `AUDCLNT_STREAMFLAGS_NOPERSIST`，补齐 `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` 128 字节硬件对齐重试，以及 Intel SST / RME ADI-2 Pro（Push `100 ms`）与 FOSTEX（Event `50 ms`）设备兼容分支。
-  - **无损线格式协商与跨分段拼接**：按 `PCM 32/32 → 32/24 → 24/24 → 16/16` 优先级协商 `WAVEFORMATEXTENSIBLE`，修复 `S32LE`/`F64LE` 与无掩码多声道协商失败问题；恢复独占暂存缓冲跨分段拼接与瞬态 `S_FALSE` 保留机制，消除定位或恢复播放后半包补零造成的断音与电流声。
+  - **独占事件周期与流标志对齐**：将 WASAPI 独占 Event 模式缓冲周期从硬编码 `40 ms` 改为按 `IAudioClient::GetDevicePeriod` 默认硬件周期（`DX5 II` 实测 `10.0 ms`）协商，移除独占模式下非法的 `AUDCLNT_STREAMFLAGS_NOPERSIST`，补齐 `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` 128 字节硬件对齐重试，以及 Intel SST / RME ADI-2 Pro（Push `100 ms`）与 FOSTEX（Event `50 ms`）设备兼容分支。
+  - **无损线格式协商与跨分段拼接**：按 `PCM 32/32 → 32/24 → 24/24 → 16/16` 优先级协商 `WAVEFORMATEXTENSIBLE`（`DX5 II` 全采样率走 `EXT 32/32` 无损容器），修复 `S32LE`/`F64LE` 与无掩码多声道协商失败问题；恢复独占暂存缓冲跨分段拼接与瞬态 `S_FALSE` 保留机制，消除定位或恢复播放后半包补零造成的断音与电流声。
   - **零丢帧暂停恢复与高精度硬件时钟**：独占与共享模式暂停仅调用 `IAudioClient::Stop()`（非跳转清空时不调用 `Reset()`），消除暂停恢复丢帧与静音预填；修复 `exact_sink_gain` 激活时暂停调音量误触发 `FLUSH | ACCURATE` 重定位的问题；引入 `IAudioClock::GetPosition` + QPC 亚毫秒插值时钟，修复共享模式 `delay() == 0` 与独占模式阶梯时钟抖动。
   - **15 ms 正弦 S 曲线音量渐变、反规格化刷新与实时线程优化**：引入 `15 ms` 正弦平滑音量渐变消除调音爆音，启用 `_controlfp_s(_DN_FLUSH)` 消除静音尾段反规格化浮点尖峰，将 TPDF 抖动严格限制在 `≤ 24-bit` 量化路径（`100%` 音量保持 100% 比特精确透传）；共享模式接入 `IAudioStreamVolume`；环形缓冲扩容至 `1000 ms`，渲染线程启用 `Pro Audio` MMCSS + `TIME_CRITICAL`，关闭独占播放期 `15 ms` `monitor_timer` 轮询改用 `2000 ms` 超时看门狗，并将 `appsrc` 块大小提升至 `64 KB`、解码队列扩容至 `64 buffers / 400 ms`（重新编译部署 `still-gstreamer.exe` 与 `gstwasapi2.dll`）。
 

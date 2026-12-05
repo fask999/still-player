@@ -58,8 +58,9 @@ function createQqLyricsClient({ fetchImpl = globalThis.fetch, timeoutMs = 10000,
         if (response.status === 429) {
           const retry = response.headers.get('retry-after');
           const seconds = retry && /^\d+(?:\.\d+)?$/.test(retry.trim()) ? Number(retry) : NaN;
-          const until = Number.isFinite(seconds) ? Date.now() + seconds * 1000 : Date.parse(retry);
-          retryAt = Math.min(8640000000000000, Number.isFinite(until) && until > Date.now() ? until : Date.now() + 60000);
+          const now = Date.now();
+          const until = Number.isFinite(seconds) ? now + seconds * 1000 : Date.parse(retry);
+          retryAt = Math.min(now + 30 * 60 * 1000, Number.isFinite(until) && until > now ? until : now + 60000);
           await context.cancelBody(response);
           throw error('QQ Music 请求受限，请稍后重试。', 'network-error', 'RATE_LIMITED');
         }

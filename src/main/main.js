@@ -12,13 +12,15 @@ const {createRuntimePoll, comparablePlayer, comparableSources} = require('./runt
 const {createShutdownCoverGc, retainedPlayerCoverUrls} = require('./shutdown-cover-gc');
 const {createSettingsService} = require('./settings');
 const {createPlaybackCoordinator} = require('./playback-coordinator');
-const {emptySpectrum} = require('./player-spectrum');
+const {emptySpectrum} = require('./empty-spectrum');
+const {createMediaFileReader} = require('./media-file-safety');
+const {COVER_LIMITS} = require('./local-covers');
 const {createHifiAnalysis} = require('./hifi-analysis');
 const {createNativeCoverTransform} = require('./native-cover-transform');
 const {createDesktopIntegration, desktopWindowOptions} = require('./desktop-integration');
 const {createDesktopArtworkReader} = require('./desktop-artwork');
-const {readDesktopMediaRuntimeAssets} = require('./backend-job');
 const {appDataDirectory, gstreamerRuntime} = require('./gstreamer-runtime');
+const dacContextChanged = () => Object.assign(new Error('当前设备或会话已改变，请重新发起 DAC 授权。'), {code: 'STILL_DAC_CONTEXT_CHANGED'});
 function sameDacState(left, right) {
   return Boolean(left && right && left.session === right.session && left.selectionEpoch === right.selectionEpoch &&
     left.output.typeId === right.output.typeId && left.output.deviceId === right.output.deviceId && left.output.endpoint === right.output.endpoint);
@@ -287,15 +289,19 @@ async function run({runtimeBoundary} = {}) {
     return caughtFailureWork;
   };
   try {
-  const {app, BrowserWindow, ipcMain, protocol, net, session, dialog, shell, Menu, screen, nativeTheme, nativeImage, powerSaveBlocker, globalShortcut} = require('electron');
+  const {app, BrowserWindow, ipcMain, protocol, net, session, dialog, shell, Menu, screen, safeStorage, nativeTheme, nativeImage, powerSaveBlocker, globalShortcut} = require('electron');
   runtimeApp = app;
   registerApplicationSchemes(protocol);
   const root = path.resolve(__dirname, '../..');
   const runtimeRoot = app.isPackaged ? path.dirname(app.getPath('exe')) : root;
-  const {readPublicInstallation, publicInstallationPaths, assertPublicDataPaths} = require('./public-installation');
-  const publicInstallation = process.platform === 'win32' ? await readPublicInstallation(root) : null; assertActive();
-  const publicPaths = publicInstallation ? publicInstallationPaths({marker: publicInstallation,
-    localAppData: process.env.LOCALAPPDATA, dataOverride: process.env.STILL_DATA_DIR}) : null;
+  let publicInstallation = null, publicPaths = null, assertPublicDataPaths = null;
+  if (process.platform === 'win32') {
+    const pub = require('./public-installation');
+    assertPublicDataPaths = pub.assertPublicDataPaths;
+    publicInstallation = await pub.readPublicInstallation(root); assertActive();
+    publicPaths = publicInstallation ? pub.publicInstallationPaths({marker: publicInstallation,
+      localAppData: process.env.LOCALAPPDATA, dataOverride: process.env.STILL_DATA_DIR}) : null;
+  }
   const dataDir = appDataDirectory({publicDataDir: publicPaths?.dataDir, runtimeRoot});
   if (publicInstallation) {await assertPublicDataPaths(dataDir); assertActive();}
   // Keep Chromium cache and user preferences portable too.
@@ -455,13 +461,30 @@ async function run({runtimeBoundary} = {}) {
   await lyrics.initialize(); assertActive();
   async function retryLocalBackend() {
     if (shuttingDown || shutdownFailure || failures.isFatal()) throw new Error('程序正在关闭，不能重连播放内核。');
-    await coordinator.cancelPending();
-    await local.retry();
+    await coordinator.withNormalOutput(async () => {
+      await coordinator.cancelPending();
+      await local.retry();
+    });
     return getBackendInfo();
   }
+  const coverReader = createMediaFileReader();
+  const COVER_MIME = {jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif', avif: 'image/avif'};
   protocol.handle('still-cover', async request => {
-    try {return await net.fetch(pathToFileURL(await safeCoverPath(request.url, path.join(dataDir, 'covers'))).href);}
-    catch {return new Response('Cover unavailable', {status: 404});}
+    try {
+      if (request.method && request.method !== 'GET') return new Response('Method Not Allowed', {status: 405});
+      const file = await safeCoverPath(request.url, path.join(dataDir, 'covers'));
+      const {bytes} = await coverReader.read(file, {maxBytes: COVER_LIMITS.maxSourceBytes});
+      const ext = path.extname(file).slice(1).toLowerCase();
+      return new Response(bytes, {status: 200, headers: {
+        'content-type': COVER_MIME[ext] || 'application/octet-stream',
+        'cache-control': 'no-store',
+        'content-security-policy': "default-src 'none'; sandbox",
+        'x-content-type-options': 'nosniff',
+        'cross-origin-resource-policy': 'cross-origin',
+        'access-control-allow-origin': '*',
+        'referrer-policy': 'no-referrer'
+      }});
+    } catch {return new Response('Cover unavailable', {status: 404});}
   });
   Menu.setApplicationMenu(null);
   const placement = desktopWindowOptions({settings: settings.get(), screen});
@@ -513,10 +536,14 @@ async function run({runtimeBoundary} = {}) {
   closePlaybackContext = handlers.closePlaybackContext;
   invalidatePlaybackContext = handlers.invalidatePlaybackContext;
   const readRuntimeStatus = handlers.readRuntimeStatus;
+  const cancelHifi = handlers.cancelHifi;
   const getActualPlayer = handlers['player:state'];
   let mediaManifestSha256;
   if (process.platform === 'win32') {
-    try {mediaManifestSha256 = (await readDesktopMediaRuntimeAssets(root)).desktopMediaManifest.sha256;}
+    try {
+      const {readDesktopMediaRuntimeAssets} = require('./backend-job');
+      mediaManifestSha256 = (await readDesktopMediaRuntimeAssets(root)).desktopMediaManifest.sha256;
+    }
     catch (error) {runtimeLog.record('desktop-integration', {code: safeRuntimeErrorCode(error) || 'STILL_DESKTOP_RUNTIME_ASSET_UNVERIFIED'});}
   }
   assertActive();
@@ -575,25 +602,37 @@ async function run({runtimeBoundary} = {}) {
     }
   });
   let shutdownWork = null, normalShutdownResult;
-  const beginShutdown = () => {
+  const closeReadServices = () => waitForShutdownServices(
+    closeMetadataCovers(), closeOnlineArtwork(), library.close(), lyrics.close(), closePublicFetch()
+  );
+  const beginShutdown = ({forceCloseReadServices = false} = {}) => {
     if (!shutdownWork) {
-      handlers.cancelHifi();
+      const desktopDone = desktop?.beginShutdown();
       const coordinated = coordinator.beginShutdown().settled;
       const localExit = Promise.resolve().then(() => local.close());
       shutdownWork = (async () => {
-        const drained = await settleWithin(waitForShutdownServices(coordinated, localExit, desktop?.beginShutdown(),
-          closeMetadataCovers(), closeOnlineArtwork(), settings.close(), library.close(), lyrics.close(), closePublicFetch()), 10000);
+        cancelHifi?.();
+        const settingsDone = Promise.resolve(desktopDone).catch(() => {}).then(() => settings.close());
+        const core = forceCloseReadServices
+          ? waitForShutdownServices(coordinated, localExit, desktopDone, settingsDone, closeReadServices())
+          : waitForShutdownServices(coordinated, localExit, desktopDone, settingsDone);
+        const drained = await settleWithin(core, 10000);
         if (!drained.settled) throw new Error('GStreamer 与数据服务尚未完全退出。');
         if (drained.error) throw drained.error;
         const result = await localExit;
         if (result?.released !== true || !result.evidence) throw new Error('GStreamer 音频输出的退出状态尚未确认。');
+        if (!forceCloseReadServices) {
+          const readDrained = await settleWithin(closeReadServices(), 5000);
+          if (!readDrained.settled) throw new Error('数据与封面服务尚未完全退出。');
+          if (readDrained.error) throw readDrained.error;
+        }
         return result;
       })().finally(() => {shutdownWork = null;});
     }
     return shutdownWork;
   };
-  fatalCleanup = beginShutdown;
-  caughtCleanup = beginShutdown;
+  fatalCleanup = () => beginShutdown({forceCloseReadServices: true});
+  caughtCleanup = () => beginShutdown({forceCloseReadServices: true});
   app.on('before-quit', event => {
     if (shutdownComplete) return;
     event.preventDefault();
@@ -641,7 +680,7 @@ async function run({runtimeBoundary} = {}) {
     let report;
     try {
       const plan = process.env.STILL_SMOKE_PLAN ? JSON.parse(await fs.readFile(path.resolve(process.env.STILL_SMOKE_PLAN), 'utf8')) : undefined;
-      report = await runDesktopSmoke({mainWindow, dataDir, version: app.getVersion(), getState: handlers['player:state'], getActualState: getActualPlayer, simulatedUIFixture, diagnostics: runtimeLog.snapshot().entries, plan});
+      report = await runDesktopSmoke({mainWindow, dataDir, version: app.getVersion(), getState: handlers['player:state'], getActualState: getActualPlayer, simulatedUIFixture, getDiagnostics: () => runtimeLog.snapshot().entries, plan});
       runtimeLog.record('smoke-complete', {level: report.passed ? 'info' : 'error'});
     } catch (error) {
       report = {passed: false, error: '界面只读检查失败。', diagnostics: runtimeLog.snapshot().entries};

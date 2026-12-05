@@ -21,8 +21,9 @@ static void append_json_string(GString *json, const gchar *value)
         return;
     }
 
+    gchar *valid = g_utf8_make_valid(value, -1);
     g_string_append_c(json, '"');
-    for (const guchar *p = (const guchar *) value; *p; p++) {
+    for (const guchar *p = (const guchar *) valid; *p; p++) {
         if (*p == '"' || *p == '\\') {
             g_string_append_c(json, '\\');
             g_string_append_c(json, (gchar) *p);
@@ -33,6 +34,7 @@ static void append_json_string(GString *json, const gchar *value)
         }
     }
     g_string_append_c(json, '"');
+    g_free(valid);
 }
 
 static void append_output(GString *json, const gchar *id, const gchar *name,

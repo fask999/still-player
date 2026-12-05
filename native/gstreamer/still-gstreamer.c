@@ -33,9 +33,9 @@
 #define MAX_CONTINUATIONS 98
 #define MAX_SEQUENCE_FILES STILL_MEDIA_WINDOW
 #define FILE_CLOCK_SLOTS (2 * STILL_MEDIA_WINDOW)
-#define MAX_PCM_QUEUE 8
-#define MAX_MONITOR_QUEUE 48
-#define PCM_INTERVAL_US 50000
+#define MAX_PCM_QUEUE 32
+#define MAX_MONITOR_QUEUE 512
+#define PCM_INTERVAL_US 35000
 #define PCM_STALE_US 250000
 #define POLL_US 10000
 #define STATE_TIMEOUT_US (8 * G_USEC_PER_SEC)
@@ -390,6 +390,8 @@ wire_shutdown(Wire *wire)
 static gchar *
 json_string(const gchar *text)
 {
+    if (!text)
+        return g_strdup("null");
     gchar *valid = g_utf8_make_valid(text, -1);
     GString *escaped = g_string_new("\"");
 
@@ -1288,6 +1290,7 @@ create_audio_bin(Playback *playback, const gchar *output_id, gdouble volume, gbo
     GstElement *range_caps = gst_element_factory_make("capsfilter", "still-input-caps");
     GstElement *layout_convert = gst_element_factory_make("audioconvert", "still-input-layout");
     GstElement *monitor_volume = gst_element_factory_make("volume", "still-monitor-volume");
+    GstElement *monitor_split = gst_element_factory_make("audiobuffersplit", "still-monitor-split");
     GstElement *pcm_queue = gst_element_factory_make("queue", "still-pcm-queue");
     GstElement *appsink = gst_element_factory_make("appsink", "still-pcm-reader");
     GstElement *elements[] = { native, convert, capsfilter, tee, audio_queue, pcm_queue, appsink,
@@ -1301,6 +1304,14 @@ create_audio_bin(Playback *playback, const gchar *output_id, gdouble volume, gbo
         } else if (!gst_bin_add(GST_BIN(bin), elements[i])) {
             gst_object_unref(elements[i]);
             complete = FALSE;
+        }
+    }
+    if (monitor_split) {
+        if (!gst_bin_add(GST_BIN(bin), monitor_split)) {
+            gst_object_unref(monitor_split);
+            monitor_split = NULL;
+        } else {
+            gst_util_set_object_arg(G_OBJECT(monitor_split), "output-buffer-duration", "1/20");
         }
     }
     if (!complete) {
@@ -1326,14 +1337,15 @@ create_audio_bin(Playback *playback, const gchar *output_id, gdouble volume, gbo
                  "max-size-time", (guint64) (400 * GST_MSECOND), NULL);
     if (out_resample)
         g_object_set(out_resample, "quality", 10, NULL);
-    /* The monitor must absorb the clocked output queue and a buffer in each
-     * converter without losing every other PCM window. It stays leaky so a
-     * slow or unrepresentable monitor stream never blocks audio. */
+    /* The monitor must absorb the full clocked output queue + hardware sink
+     * ring buffer without starving appsink. Keep generous headroom and leak
+     * upstream (future buffers) so the current-time head buffer is never
+     * discarded into a ~1s resonant sleep cycle. */
     g_object_set(pcm_queue, "max-size-buffers", (guint) MAX_MONITOR_QUEUE,
-                 "max-size-bytes", 16u * 1024u * 1024u, "max-size-time",
-                 (guint64) (800 * GST_MSECOND), NULL);
-    gst_util_set_object_arg(G_OBJECT(pcm_queue), "leaky", "downstream");
-    g_object_set(appsink, "sync", TRUE, "async", TRUE, "max-buffers", 2u,
+                 "max-size-bytes", 32u * 1024u * 1024u, "max-size-time",
+                 (guint64) (4 * GST_SECOND), NULL);
+    gst_util_set_object_arg(G_OBJECT(pcm_queue), "leaky", "upstream");
+    g_object_set(appsink, "sync", TRUE, "async", TRUE, "max-buffers", 4u,
                  "drop", TRUE, "wait-on-eos", FALSE, "enable-last-sample", FALSE, NULL);
     if (playback->test_audio_sink)
         g_object_set(native, "sync", TRUE, "async", TRUE, "enable-last-sample", FALSE, NULL);
@@ -1357,8 +1369,11 @@ create_audio_bin(Playback *playback, const gchar *output_id, gdouble volume, gbo
             return NULL;
         }
     }
+    const gboolean monitor_linked = monitor_split
+        ? gst_element_link_many(tee, pcm_queue, convert, capsfilter, monitor_volume, monitor_split, appsink, NULL)
+        : gst_element_link_many(tee, pcm_queue, convert, capsfilter, monitor_volume, appsink, NULL);
     const gboolean linked = gst_element_link_many(dop_guard, layout_convert, range_caps, tee, NULL) &&
-        gst_element_link_many(tee, pcm_queue, convert, capsfilter, monitor_volume, appsink, NULL) &&
+        monitor_linked &&
         (plan ? gst_element_link_many(tee, audio_queue, processing_element, native, NULL)
               : exact ? gst_element_link_many(tee, audio_queue, native, NULL)
                       : gst_element_link_many(tee, audio_queue, out_convert, out_resample, native, NULL));
@@ -1451,6 +1466,7 @@ playback_release(Playback *playback)
         StillDsdState released = {0};
         still_dsd_win_state(playback->dsd, &released, &error);
         playback->dsd_state = released;
+        playback->position_ns = (gint64) released.position_ns;
         if (!stopped || !released.released) {
             playback->teardown_failed = TRUE;
             return FALSE;
@@ -1800,7 +1816,7 @@ update_file_position(Playback *playback, gboolean drained)
     boundary = file_boundary(playback->file_timeline, playback->current_file);
     if (drained && playback->duration_ns >= 0) {
         playback->position_ns = playback->duration_ns;
-    } else if (GST_CLOCK_TIME_IS_VALID(boundary) && running >= boundary &&
+    } else if (GST_CLOCK_TIME_IS_VALID(running) && GST_CLOCK_TIME_IS_VALID(boundary) && running >= boundary &&
                running - boundary <= (GstClockTime) MAX_WIRE_INTEGER) {
         const gint64 position = (gint64) (running - boundary);
         playback->position_ns = playback->duration_ns >= 0 ? MIN(position, playback->duration_ns) : position;
@@ -2064,13 +2080,18 @@ submission_matches_track(Playback *playback, gboolean has_range, guint64 start, 
         if (!GST_CLOCK_TIME_IS_VALID(upper) && GST_CLOCK_TIME_IS_VALID(lower) && playback->duration_ns > 0 &&
             (guint64) playback->duration_ns < GST_CLOCK_TIME_NONE - lower)
             upper = lower + (guint64) playback->duration_ns;
-    } else if (playback->plan.count > 0 && playback->stop_ns >= 0) {
+    } else if (playback->plan.count > 0) {
         GstSegment segment;
         g_mutex_lock(&playback->guard->lock);
         gst_segment_copy_into(&playback->guard->segment, &segment);
         g_mutex_unlock(&playback->guard->lock);
         lower = cue_running_time(&segment, MAX((guint64) playback->start_ns, segment.time));
-        upper = cue_running_time(&segment, (guint64) playback->stop_ns);
+        if (playback->stop_ns >= 0) {
+            upper = cue_running_time(&segment, (guint64) playback->stop_ns);
+        } else {
+            return has_range && GST_CLOCK_TIME_IS_VALID(lower) &&
+                start >= gst_util_uint64_scale_ceil(lower, (guint64) rate, GST_SECOND);
+        }
     } else {
         /* This physical stream has no other logical track in its ring. */
         return TRUE;
@@ -2271,6 +2292,7 @@ send_state_at_position(Playback *playback, gint64 id)
 }
 
 #ifdef G_OS_WIN32
+static void snapshot_dsd_progress(Playback *playback);
 static void update_dsd_progress(Playback *playback);
 #endif
 
@@ -2278,7 +2300,7 @@ static void
 send_state(Playback *playback, gint64 id)
 {
 #ifdef G_OS_WIN32
-    update_dsd_progress(playback);
+    snapshot_dsd_progress(playback);
 #endif
     update_position(playback);
     advance_cue_ranges(playback);
@@ -2311,7 +2333,8 @@ fail_and_release(Playback *playback, gint64 id, const gchar *code, const gchar *
     const gchar *pcm_code = still_pcm_error_code(playback->pipeline_error);
     const gchar *reason = playback->pipeline_error_code ? playback->pipeline_error_code : pcm_code ? pcm_code : code;
     if (playback->pipeline_error && playback->pipeline_error->domain == STILL_DOP_GUARD_ERROR)
-        reason = "EXCLUSIVE_DSD_UNSUPPORTED";
+        reason = playback->pipeline_error->code == STILL_DOP_GUARD_MALFORMED
+            ? "DSD_DOP_MALFORMED" : "EXCLUSIVE_DSD_UNSUPPORTED";
     pcm_enable(playback->feed, FALSE);
     const gboolean released = playback_release(playback);
     send_error(playback, id, released ? reason : "RELEASE_FAILED", detail);
@@ -2319,6 +2342,20 @@ fail_and_release(Playback *playback, gint64 id, const gchar *code, const gchar *
 }
 
 #ifdef G_OS_WIN32
+static void
+snapshot_dsd_progress(Playback *playback)
+{
+    if (!playback->dsd || playback->teardown_failed)
+        return;
+    StillDsdError error = {0};
+    StillDsdState observed = {0};
+    if (still_dsd_win_state(playback->dsd, &observed, &error) != 0) {
+        playback->dsd_state = observed;
+        playback->position_ns = (gint64) observed.position_ns;
+        playback->playing = observed.playing != 0;
+    }
+}
+
 static void
 update_dsd_progress(Playback *playback)
 {
@@ -2664,10 +2701,15 @@ open_dsd_if_needed(Playback *playback, gint64 id, gint64 token, const gchar *uri
     }
     if (kind == STILL_DSD_PROBE_ERROR) {
         g_free(filename);
-        if (!wire && witness && !has_dsd_extension(uri) && g_str_equal(error.stage, "file-open"))
-            send_error(playback, id, media_error_code(start, stop), error.message);
-        else
-            fail_dsd(playback, id, &error);
+        if (!wire && !has_dsd_extension(uri)) {
+            if (!witness)
+                return FALSE;
+            if (g_str_has_prefix(error.stage, "file-")) {
+                send_error(playback, id, media_error_code(start, stop), error.message);
+                return TRUE;
+            }
+        }
+        fail_dsd(playback, id, &error);
         return TRUE;
     }
     if (!wire || !witness || playback->test_audio_sink || conflicting ||
@@ -2811,7 +2853,9 @@ open_audio(Playback *playback, gint64 id, gint64 token, const gchar *uri,
         return;
     }
     if (pcm) {
-        still_pcm_processing_set_source_valid_bits(playback->processing, playback->guard->media_pcm.valid_bits);
+        const guint verified_int_bits = (playback->guard->media_pcm.format == STILL_MEDIA_PCM_WAVE ||
+            playback->guard->media_pcm.format == STILL_MEDIA_PCM_FLAC) ? playback->guard->media_pcm.valid_bits : 0u;
+        still_pcm_processing_set_source_valid_bits(playback->processing, verified_int_bits);
         still_pcm_processing_expect_range(playback->processing, position_ns, stop_ns);
     }
     const gint64 deadline = g_get_monotonic_time() + STATE_TIMEOUT_US;
@@ -3041,6 +3085,7 @@ handle_pause_resume(Playback *playback, gint64 id, gboolean play)
             /* A sink can already be holding one attenuated preroll buffer.
              * Refresh it at the same playback position before resuming. */
             update_position(playback);
+            advance_cue_ranges(playback);
             if (playback->file_sequence && !detach_file_continuation(playback)) {
                 restart_current_file(playback, id, playback->position_ns, TRUE);
                 return;
@@ -3093,11 +3138,16 @@ handle_seek(Playback *playback, gint64 id, const gchar *text, const gchar *expec
 #ifdef G_OS_WIN32
     if (playback->dsd) {
         StillDsdError error = {0};
-        playback_invalidate(playback);
         if (!still_dsd_win_seek_ns(playback->dsd, (guint64) position_ns, &error)) {
+            if (g_str_equal(error.stage, "dsd-seek")) {
+                send_error(playback, id, "INVALID_RANGE", error.message);
+                return;
+            }
+            playback_invalidate(playback);
             fail_dsd(playback, id, &error);
             return;
         }
+        playback_invalidate(playback);
         send_state(playback, id);
         return;
     }
@@ -3252,6 +3302,7 @@ handle_command(Playback *playback, const InputLine *line)
     const gchar *command = count >= 2 ? args[1] : "";
     gint64 id = 0;
     gboolean quit = FALSE;
+    dispatch_terminal(playback);
     update_continuation(playback);
 
     if (count == 0 || !parse_nonnegative(args[0], &id) || id == 0) {

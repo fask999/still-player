@@ -27,21 +27,25 @@ function createPlaybackCoordinator({engines, defaultSource = 'local', prepareApp
   const states = new Map(), reads = new Map(), publishedReads = new Map();
   const outputOwners = new Set([defaultSource]);
   const operations = new Set();
-  let generation = 0, epoch = 0, revision = 0, intent = null, closed = false, shutdown = null;
+  let generation = 0, epoch = 0, revision = 0, intent = null, volumeIntent = null, closed = false, shutdown = null;
   let transition = Promise.resolve(), ownerSource = defaultSource, lastSource = null;
   let navigation = null, normalOperations = 0, previewLease = null;
 
-  function withNormalOutput(action) {
+  function withNormalOutput(action, context) {
     if (closed) return Promise.reject(cancelled());
-    if (!preemptPreview) return Promise.resolve().then(action);
+    const proceed = () => {
+      if (closed) throw cancelled();
+      context?.check();
+      return action();
+    };
+    if (!preemptPreview) return Promise.resolve().then(proceed);
     normalOperations++;
     const work = Promise.resolve().then(async () => {
       if (closed) throw cancelled();
       const release = await preemptPreview();
       if (release?.released !== true || previewLease)
         throw errorWith('ABX_RELEASE_UNVERIFIED', '盲听音频输出尚未释放。');
-      if (closed) throw cancelled();
-      return action();
+      return proceed();
     });
     return work.finally(() => {normalOperations--;});
   }
@@ -79,16 +83,22 @@ function createPlaybackCoordinator({engines, defaultSource = 'local', prepareApp
     if (!value) throw new Error(`此来源尚未提供可用的播放引擎：${source}`);
     return value;
   }
-  function beginIntent(hint = {intent: 'cancel'}) {
-    if (closed) throw new Error('Playback coordinator has been closed');
-    intent?.controller.abort();
-    navigation = null;
-    const controller = new AbortController(), id = ++generation;
+  function makeContext() {
+    const controller = new AbortController(), id = generation;
     const interrupted = new Promise((_resolve, reject) => {
       controller.signal.addEventListener('abort', () => reject(cancelled()), {once: true});
     });
     interrupted.catch(() => {});
-    const barriers = new Map();
+    return {generation: id, controller, signal: controller.signal, barriers: new Map(), interrupted,
+      check() {if (closed || controller.signal.aborted || id !== generation) throw cancelled();}};
+  }
+  function beginIntent(hint = {intent: 'cancel'}) {
+    if (closed) throw new Error('Playback coordinator has been closed');
+    intent?.controller.abort();
+    volumeIntent?.controller.abort();
+    navigation = null;
+    generation++;
+    const context = makeContext(), {barriers} = context;
     for (const [source, engine] of adapters) {
       // Invoke synchronously: a newer play/stop must cancel old pending commits
       // before any asynchronous library lookup, release probe or transport wait.
@@ -96,11 +106,15 @@ function createPlaybackCoordinator({engines, defaultSource = 'local', prepareApp
       catch (error) { barriers.set(source, Promise.reject(error)); }
       barriers.get(source).catch(() => {});
     }
-    const context = {generation: id, controller, signal: controller.signal, barriers, interrupted,
-      check() {if (closed || controller.signal.aborted || id !== generation) throw cancelled();}};
     intent = context;
     epoch++;
     return context;
+  }
+  function beginVolume() {
+    if (closed) throw cancelled();
+    // Supersede only volume requests; a selected track may still be opening.
+    volumeIntent?.controller.abort();
+    return volumeIntent = makeContext();
   }
   function run(context, action) {
     const work = Promise.resolve().then(() => {context.check(); return action();});
@@ -286,7 +300,7 @@ function createPlaybackCoordinator({engines, defaultSource = 'local', prepareApp
         } finally {
           for (const previous of preparedHandoffs) await previous.finishOutputHandoff?.(context);
         }
-      }));
+      }, context));
     },
     commandForCurrentSource(source, expectedGeneration, method, ...args) {
       try {checkCurrentSource(source, expectedGeneration);} catch (error) {return Promise.reject(error);}
@@ -348,14 +362,15 @@ function createPlaybackCoordinator({engines, defaultSource = 'local', prepareApp
             return {released: true, evidence: release.evidence, state};
           });
         } finally {if (prepared) await engine.finishOutputHandoff?.(context);}
-      })).finally(() => signal?.removeEventListener('abort', cancel));
+      }, context)).finally(() => signal?.removeEventListener('abort', cancel));
     },
     command(method, ...args) {
-      let context, engine, lane;
+      const adjustsVolume = method === 'setVolume';
+      let context, engine, lane, source;
       try {
-        const source = ownerSource || lastSource || defaultSource;
+        source = ownerSource || lastSource || defaultSource;
         const movesCursor = source === 'local' && (method === 'next' || method === 'previous');
-        context = (movesCursor && navigation?.context) || beginIntent({intent: 'command', source, method});
+        context = adjustsVolume ? beginVolume() : (movesCursor && navigation?.context) || beginIntent({intent: 'command', source, method});
         engine = adapter(source);
         if (typeof engine[method] !== 'function') throw new Error(`当前播放引擎不支持此操作：${method}`);
         if (movesCursor) lane = navigation ||= {context, tail: null, pending: 0};
@@ -364,13 +379,17 @@ function createPlaybackCoordinator({engines, defaultSource = 'local', prepareApp
       // State reads can finish separately, including a slow Apple readback.
       const previous = lane?.tail, committed = lane && Promise.withResolvers();
       if (lane) {lane.tail = committed.promise; lane.pending++;}
-      const begin = preemptPreview ? withNormalOutput : action => action();
+      const begin = preemptPreview ? action => withNormalOutput(action, context) : action => action();
       const task = run(context, () => begin(async () => {
         let reading;
         try {
           if (previous) {await previous; context.check();}
           await engine[method](...args, context);
-          context.check(); epoch++;
+          context.check();
+          if (!adjustsVolume) {
+            if (method !== 'stop') {ownerSource = source; lastSource = source;}
+            epoch++;
+          }
           reading = getState();
         } finally {committed?.resolve();}
         const value = await reading; context.check(); return value;
@@ -383,7 +402,7 @@ function createPlaybackCoordinator({engines, defaultSource = 'local', prepareApp
     },
     beginShutdown() {
       if (shutdown) return shutdown;
-      closed = true; intent?.controller.abort(); navigation = null; generation++; epoch++;
+      closed = true; intent?.controller.abort(); volumeIntent?.controller.abort(); navigation = null; generation++; epoch++;
       const barriers = [...adapters.values()].map(engine => {
         try {return engine.cancelPending?.({intent: 'quit'});} catch (error) {return Promise.reject(error);}
       });

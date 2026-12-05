@@ -16,12 +16,18 @@
     return linear[0] * .2126 + linear[1] * .7152 + linear[2] * .0722;
   }
   function contrast(first, second) { const a = luminance(first), b = luminance(second); return (Math.max(a, b) + .05) / (Math.min(a, b) + .05); }
-  function deriveAccent(value) {
+  function deriveAccent(value, surface = 'dark') {
     const raw = normalize(value) || DEFAULT_ACCENT, components = rgb(raw);
-    // Conservative upper bound for the composited dark glass surfaces.
     let readable = raw;
-    for (let step = 1; contrast(readable, '#465161') < 4.5 && step <= 100; step++) readable = hex(components.map(c => c + (255 - c) * step / 100));
-    const ink = contrast(raw, '#11151D') >= 4.5 ? '#11151D' : contrast(raw, '#FFFFFF') >= 4.5 ? '#FFFFFF' : '#000000';
+    if (surface === 'light') {
+      for (let step = 1; contrast(readable, '#F4F2ED') < 4.5 && step <= 100; step++) readable = hex(components.map(c => c * (1 - step / 100)));
+    } else {
+      // Conservative upper bound for the composited dark glass surfaces.
+      for (let step = 1; contrast(readable, '#465161') < 4.5 && step <= 100; step++) readable = hex(components.map(c => c + (255 - c) * step / 100));
+    }
+    const ink = surface === 'light'
+      ? (contrast(readable, '#FFFFFF') >= 4.5 ? '#FFFFFF' : '#141822')
+      : (contrast(raw, '#11151D') >= 4.5 ? '#11151D' : contrast(raw, '#FFFFFF') >= 4.5 ? '#FFFFFF' : '#000000');
     return {raw, readable, ink, rgb: components.join(', '), readableRgb: rgb(readable).join(', ')};
   }
   function createAccentController({initial = DEFAULT_ACCENT, initialMode = 'color', save, paint, onCommit = () => {}, onError = () => {}}) {
@@ -281,8 +287,14 @@
     playbackMotions.set(slot, motion);
     motion.finished.then(() => { if (playbackMotions.get(slot) === motion) playbackMotions.delete(slot); }, () => { if (playbackMotions.get(slot) === motion) playbackMotions.delete(slot); });
   }
+  function isLightSurface() {
+    return document.body?.dataset?.theme === 'paper-light' && !document.body.classList.contains('listening');
+  }
   function paintAccent(value, mode = 'color') {
-    const selected = normalize(value) || DEFAULT_ACCENT, color = deriveAccent(mode === 'none' ? '#C7CDD6' : selected), style = document.body.style;
+    const light = isLightSurface();
+    const selected = normalize(value) || DEFAULT_ACCENT;
+    const baseHex = mode === 'none' ? (light ? '#3B56C2' : '#C7CDD6') : selected;
+    const color = deriveAccent(baseHex, light ? 'light' : 'dark'), style = document.body.style;
     const accentChanged = cachedAccentReadable !== color.readable || cachedAccentReadableRgb !== color.readableRgb;
     cachedAccentReadable = color.readable;
     cachedAccentReadableRgb = color.readableRgb;
@@ -303,7 +315,7 @@
   function controller() {
     if (!accentController) accentController = createAccentController({
       initial: app().state.settings.appearance?.accentColor,
-      initialMode: app().state.settings.appearance?.accentMode,
+      initialMode: app().state.settings.appearance?.accentMode ?? 'none',
       paint: paintAccent,
       save: (color, mode) => app().invoke('settings:update', {patch: {appearance: {accentColor: color, accentMode: mode}}}, {quiet: true}),
       onCommit: (color, _result, mode) => { app().actions.acceptAppearance({accentColor: color, accentMode: mode}); },
@@ -381,7 +393,12 @@
           .filter(item => item.index !== backdropFront).sort((a, b) => a.visible - b.visible)[0].index;
         const layer = layers[next];
         cancelLayerCleanup(next);
-        layer.style.zIndex = String(++backdropOrder);
+        backdropOrder = (backdropOrder % 900) + 1;
+        layers.forEach((other, index) => {
+          if (index === next) other.style.zIndex = '3';
+          else if (index === backdropFront) other.style.zIndex = '2';
+          else other.style.zIndex = '1';
+        });
         opacity(layer, 0, true); layer.replaceChildren(image);
         // Commit the decoded image while invisible, then crossfade only opacity.
         void layer.offsetWidth;
@@ -429,11 +446,25 @@
     backdrop().update({key, url, retry, reducedMotion: motionReduced()});
   };
   api.retryArtwork = () => { api.updateBackdrop(undefined, true); app().retryVisibleArtwork(); };
-  api.settingsChanged = settings => { controller().receive(settings.appearance?.accentColor, settings.appearance?.accentMode); if (motionReduced()) cancelPlaybackMotions(); syncSpectrum(); api.updateBackdrop(); };
+  api.refreshTheme = () => {
+    const draft = controller().snapshotTheme().draft;
+    paintAccent(draft.accentColor, draft.accentMode);
+  };
+  api.settingsChanged = settings => {
+    const theme = ['obsidian', 'warm-studio', 'paper-light'].includes(settings.appearance?.theme) ? settings.appearance.theme : 'obsidian';
+    document.body.dataset.theme = theme;
+    controller().receive(settings.appearance?.accentColor, settings.appearance?.accentMode ?? 'none');
+    api.refreshTheme();
+    if (motionReduced()) cancelPlaybackMotions();
+    syncSpectrum();
+    api.updateBackdrop();
+  };
   api.playerChanged = player => {
     sleeveGesture?.cancelIfChanged(gestureKey());
     syncSpectrum();
     api.updateBackdrop();
+    extensions.acousticStage?.playerChanged?.(player);
+    extensions.drawer?.playerChanged?.(player);
     document.body.classList.toggle('is-playing', player.state === 'playing' && player.available === true);
     document.body.classList.toggle('has-listening-track', !!(player.currentTrackId || player.currentTrack) && ['playing', 'paused'].includes(player.state));
     const id = player.currentTrackId || player.currentTrack?.id || '', source = player.source || player.lastSource || '';
@@ -543,28 +574,43 @@
     if (!Number.isFinite(max) || !Number.isFinite(val) || max <= min) return 0;
     return Math.max(0, Math.min(1, (val - min) / (max - min)));
   }
+  const spectrumSmoothBuf = new Float32Array(SPECTRUM_BANDS);
   function getSpectrumGradients(ctx, height, spectrumMaxHeight) {
+    const light = isLightSurface();
     if (spectrumGradients && spectrumGradients.height === height && spectrumGradients.spectrumMaxHeight === spectrumMaxHeight &&
-        spectrumGradients.accent === cachedAccentReadable && spectrumGradients.accentRgb === cachedAccentReadableRgb) {
+        spectrumGradients.accent === cachedAccentReadable && spectrumGradients.accentRgb === cachedAccentReadableRgb &&
+        spectrumGradients.light === light) {
       return spectrumGradients;
     }
     const top = (height - spectrumMaxHeight) / 2, bottom = top + spectrumMaxHeight;
-    let played = cachedAccentReadable, unplayed = 'rgba(255, 254, 250, 0.44)';
+    let played = cachedAccentReadable, unplayed = light ? 'rgba(20, 24, 34, 0.24)' : 'rgba(255, 254, 250, 0.44)';
     if (typeof ctx.createLinearGradient === 'function') {
       const playedGrad = ctx.createLinearGradient(0, top, 0, bottom);
-      playedGrad.addColorStop(0, `rgba(${cachedAccentReadableRgb}, 0.55)`);
-      playedGrad.addColorStop(0.4, cachedAccentReadable);
-      playedGrad.addColorStop(0.5, '#FFFFFF');
-      playedGrad.addColorStop(0.6, cachedAccentReadable);
-      playedGrad.addColorStop(1, `rgba(${cachedAccentReadableRgb}, 0.55)`);
+      if (light) {
+        playedGrad.addColorStop(0, `rgba(${cachedAccentReadableRgb}, 0.42)`);
+        playedGrad.addColorStop(0.5, cachedAccentReadable);
+        playedGrad.addColorStop(1, `rgba(${cachedAccentReadableRgb}, 0.42)`);
+      } else {
+        playedGrad.addColorStop(0, `rgba(${cachedAccentReadableRgb}, 0.28)`);
+        playedGrad.addColorStop(0.32, cachedAccentReadable);
+        playedGrad.addColorStop(0.5, '#FFFFFF');
+        playedGrad.addColorStop(0.68, cachedAccentReadable);
+        playedGrad.addColorStop(1, `rgba(${cachedAccentReadableRgb}, 0.28)`);
+      }
       played = playedGrad;
       const unplayedGrad = ctx.createLinearGradient(0, top, 0, bottom);
-      unplayedGrad.addColorStop(0, 'rgba(220, 229, 246, 0.14)');
-      unplayedGrad.addColorStop(0.5, 'rgba(255, 254, 250, 0.44)');
-      unplayedGrad.addColorStop(1, 'rgba(220, 229, 246, 0.14)');
+      if (light) {
+        unplayedGrad.addColorStop(0, 'rgba(20, 24, 34, 0.12)');
+        unplayedGrad.addColorStop(0.5, 'rgba(20, 24, 34, 0.34)');
+        unplayedGrad.addColorStop(1, 'rgba(20, 24, 34, 0.12)');
+      } else {
+        unplayedGrad.addColorStop(0, 'rgba(210, 222, 242, 0.10)');
+        unplayedGrad.addColorStop(0.5, 'rgba(246, 249, 255, 0.42)');
+        unplayedGrad.addColorStop(1, 'rgba(210, 222, 242, 0.10)');
+      }
       unplayed = unplayedGrad;
     }
-    spectrumGradients = {played, unplayed, height, spectrumMaxHeight, accent: cachedAccentReadable, accentRgb: cachedAccentReadableRgb};
+    spectrumGradients = {played, unplayed, height, spectrumMaxHeight, accent: cachedAccentReadable, accentRgb: cachedAccentReadableRgb, light};
     return spectrumGradients;
   }
   function addRoundedBar(ctx, x, y, w, h, r) {
@@ -586,15 +632,40 @@
     }
     ctx.rect?.(x, y, w, h);
   }
+  function sampleSpectrumSmooth(levels, frac) {
+    const pos = Math.max(0, Math.min(SPECTRUM_BANDS - 1, frac * (SPECTRUM_BANDS - 1)));
+    const i1 = Math.floor(pos), t = pos - i1;
+    const p0 = Math.max(0, Math.min(1, Number(levels[Math.max(0, i1 - 1)]) || 0));
+    const p1 = Math.max(0, Math.min(1, Number(levels[i1]) || 0));
+    const p2 = Math.max(0, Math.min(1, Number(levels[Math.min(SPECTRUM_BANDS - 1, i1 + 1)]) || 0));
+    const p3 = Math.max(0, Math.min(1, Number(levels[Math.min(SPECTRUM_BANDS - 1, i1 + 2)]) || 0));
+    const t2 = t * t, t3 = t2 * t;
+    return Math.max(0, Math.min(1, 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3)));
+  }
   function traceSpectrumBars(ctx, levels, width, height, spectrumMaxHeight) {
-    const count = SPECTRUM_BANDS;
-    const barWidth = Math.max(1, Math.min(5, (width - count * 2) / count));
+    const dense = width > 360;
+    const count = dense ? Math.min(320, Math.max(SPECTRUM_BANDS, Math.round(width / 2.4))) : SPECTRUM_BANDS;
+    const pitch = count > 1 ? width / count : width;
+    const barWidth = dense ? Math.max(1.2, Math.min(2.0, pitch * 0.56)) : Math.max(1, Math.min(5, (width - count * 2) / count));
     const step = count > 1 ? Math.max(barWidth, (width - barWidth) / (count - 1)) : 0;
     const startX = Math.max(0, (width - (barWidth + step * (count - 1))) / 2);
     const centerY = height / 2;
+    let source = levels;
+    if (dense) {
+      const smoothed = spectrumSmoothBuf;
+      for (let i = 0; i < SPECTRUM_BANDS; i++) {
+        const l = Math.max(0, Math.min(1, Number(levels[Math.max(0, i - 1)]) || 0));
+        const c = Math.max(0, Math.min(1, Number(levels[i]) || 0));
+        const r = Math.max(0, Math.min(1, Number(levels[Math.min(SPECTRUM_BANDS - 1, i + 1)]) || 0));
+        smoothed[i] = l * 0.2 + c * 0.6 + r * 0.2;
+      }
+      source = smoothed;
+    }
     let drawn = false;
     for (let i = 0; i < count; i++) {
-      const level = Math.max(0, Math.min(1, Number(levels[i]) || 0));
+      const level = dense
+        ? sampleSpectrumSmooth(source, count > 1 ? i / (count - 1) : 0)
+        : Math.max(0, Math.min(1, Number(levels[i]) || 0));
       if (!(level > 0)) continue;
       const barHeight = level * spectrumMaxHeight;
       if (!(barHeight > 0)) continue;
@@ -674,6 +745,7 @@
       spectrumCanvas?.classList.toggle('spectrum-empty', !levels);
     }
     spectrumLevels = next;
+    extensions.acousticStage?.onSpectrumLevels?.(next === ZERO_LEVELS ? null : next);
     if (spectrumDisposed) return;
     if (next === ZERO_LEVELS) { clearSpectrumCanvas(); return; }
     renderSpectrumCanvas();
@@ -712,7 +784,7 @@
       if (spectrumAllowed()) spectrum().receive(frame, {owner, rttMs: Math.max(0, window.performance.now() - started)});
     } finally {
       spectrumInFlight = false;
-      if (spectrumAllowed() && spectrum().eligible() && spectrumTimer === null) spectrumTimer = setTimeout(pollSpectrum, Math.max(0, 50 - (window.performance.now() - started)));
+      if (spectrumAllowed() && spectrum().eligible() && spectrumTimer === null) spectrumTimer = setTimeout(pollSpectrum, Math.max(0, 33 - (window.performance.now() - started)));
     }
   }
   api.openAppearance = (options = {}) => {
@@ -739,10 +811,9 @@
       text.removeAttribute('aria-invalid'); if (appearanceControls) appearanceControls.textEditing = false; c.commit(text.value, 'color');
     };
     text.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); commitText(); } });
-    const row = node('div', 'custom-accent'); row.append(picker, text, button('应用颜色', 'button', commitText));
+    const row = node('div', 'custom-accent'); row.append(picker, text, button('应用', 'button', commitText));
     row.children[2].disabled = !canSave;
-    const note = node('p', 'dialog-note', canSave ? '拖动取色器即时预览，松开后保存。输入色值后按 Enter 或应用颜色。' : '当前只读模式无法保存外观。');
-    body.append(palette, row, note); openDialog('光线与外观', body, options);
+    body.append(palette, row); openDialog('外观', body, options);
     appearanceControls = {body, picker, text, swatches, modes, textEditing: false};
   };
   api.dialogChanging = () => { if (appearanceControls) { appearanceControls = null; accentController?.cancelPreview(); } };

@@ -111,7 +111,7 @@ function createBoundedSerialFetch({fetchImpl = globalThis.fetch, maxConcurrent =
       return record.cancellation;
     }
     function release(record) {
-      if (!record.reader || record.released || record.release) return record.release || Promise.resolve();
+      if (!record || !record.reader || record.released || record.release) return record?.release || Promise.resolve();
       record.release = hold(Promise.allSettled([...record.reads, ...(record.cancellation ? [record.cancellation] : [])]).then(() => {
         try {record.reader.releaseLock();} catch {}
         record.released = true;

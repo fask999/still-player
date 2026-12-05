@@ -1505,7 +1505,7 @@ gst_wasapi2_rbuf_commit (GstAudioRingBuffer *buf, guint64 *sample, guint8 *data,
 {
   const auto commit = GST_AUDIO_RING_BUFFER_CLASS (parent_class)->commit;
   auto priv = GST_WASAPI2_RBUF (buf)->priv;
-  if (!priv->committed || in_samples == 0)
+  if (!priv->committed || in_samples <= 0)
     return commit (buf, sample, data, in_samples, out_samples, accum);
 
   if (in_samples != out_samples || !priv->tracked_commit.load ()) {

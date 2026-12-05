@@ -11,9 +11,11 @@ const text = value => typeof value === 'string' ? value.slice(0, 500).replace(/[
 const integer = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 function canonicalPlaybackContextPath(value) {
   if (typeof value !== 'string') return '';
-  if (process.platform === 'win32') return value.replace(/^file:\/\//i, '').replace(/\//g, '\\').toLowerCase();
-  if (!/^file:\/\//i.test(value)) return value;
-  try {return fileURLToPath(value);} catch {return '';}
+  let resolved = value;
+  if (/^file:\/\//i.test(value)) {
+    try {resolved = fileURLToPath(value);} catch {return '';}
+  }
+  return process.platform === 'win32' ? resolved.replace(/\//g, '\\').toLowerCase() : resolved;
 }
 function locationKey(path, subsong) {
   const canonical = canonicalPlaybackContextPath(path);

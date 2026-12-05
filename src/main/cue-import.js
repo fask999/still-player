@@ -19,9 +19,20 @@ function decodeCue(bytes) {
   try {text = new TextDecoder(encoding, {fatal: true}).decode(bytes.subarray(offset));}
   catch {
     if (encoding !== 'utf-8' || offset) throw invalid('CUE text has invalid encoded bytes.');
-    encoding = 'gb18030';
-    try {text = new TextDecoder(encoding, {fatal: true}).decode(bytes);}
-    catch {throw invalid('CUE text is not valid UTF-8, BOM UTF-16 or GB18030.');}
+    const candidates = ['gb18030', 'shift_jis', 'windows-1252'];
+    let decoded = null;
+    for (const candidate of candidates) {
+      try {
+        const value = new TextDecoder(candidate, {fatal: true}).decode(bytes);
+        if (!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u0085\u2028\u2029]/u.test(value)) {
+          decoded = {text: value, encoding: candidate};
+          break;
+        }
+      } catch {}
+    }
+    if (!decoded) throw invalid('CUE text is not valid UTF-8, BOM UTF-16, GB18030, Shift-JIS or Windows-1252.');
+    text = decoded.text;
+    encoding = decoded.encoding;
   }
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u0085\u2028\u2029]/u.test(text)) throw invalid('CUE text contains control characters.');
   return {text, encoding};

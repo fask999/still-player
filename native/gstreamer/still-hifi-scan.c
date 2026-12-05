@@ -489,8 +489,8 @@ run_scan(const gchar *uri, const gchar *witness, Scan *scan)
   if (!gst_element_link(guard, sink)) {
     error = "UNAVAILABLE";
   } else if (!still_media_source_bind(decoder, uri, witness, &scan->pcm, &detail)) {
+    error = (detail && detail->domain == STILL_DOP_GUARD_ERROR) ? "DSD" : "FILE_CHANGED";
     g_clear_error(&detail);
-    error = "FILE_CHANGED";
   } else if (scan->pcm.format == STILL_MEDIA_PCM_UNKNOWN) {
     /* The same pinned handle supplies the header and appsrc. The RIFF/FLAC
      * allowlist excludes DSF/DFF signatures even under a disguised suffix. */

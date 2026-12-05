@@ -14,7 +14,7 @@
 
 WASAPI 独占按解码后的 PCM 原采样率、有效位深和声道布局向设备驱动请求格式。设备允许时，可无损调整 PCM 容器和声道排列，立体声设备可等电平复制单声道。驱动在打开时决定可用格式，PCM 原采样率高于 192 kHz 的音源也按实际格式查询。ALSA 硬件直通同样要求设备保留原采样率和精度。
 
-本地音量 100% 时绕过数字衰减，输出保留原样本值。其他音量在送入设备缓冲区前按设定衰减，0% 提交静音。调节过的本地音量会跨应用重启保存。频谱单独读取 PCM 副本。专用 DSD 路线需要明确启用和核验。PCM 路线会拦截原生 DSD 或可识别的 DoP 载波。
+本地音量 100% 时绕过数字衰减，输出保留原样本值。其他音量在送入设备缓冲区前按设定衰减，0% 提交静音。调节过的本地音量会跨应用重启保存。频谱单独读取 PCM 副本。WASAPI 独占当前处理 PCM，遇到原生 DSD 或可识别的 DoP 数据流时会报告格式不支持。
 
 ## Ubuntu 20.04 x64
 
@@ -44,6 +44,32 @@ FLAC 整轨文件内含标准二进制 CUESHEET 时，可直接导入该文件�
 
 已经导入过的 FLAC 整轨文件可通过刷新识别分轨。旧的播放列表保留原曲目和重复项。能核验分轨关系的旧内嵌子曲沿用原曲目 ID，其中旧的内嵌文本 CUE 可从可读取的 `CUESHEET` 标签恢复。
 
+## 重建
+
+Windows 使用 Visual Studio 2022 x64 C++ Build Tools。以下脚本下载并校验固定版本的 GStreamer，编译本机播放进程和支持精确 PCM 协商的 WASAPI2 插件，并部署应用自用运行时。已有同版的 MSVC x64 SDK 可用 `-SdkRoot` 传入。`-BuildOnly` 在构建目录保留播放进程和插件文件。
+
+```powershell
+powershell -NoProfile -File resources/app/scripts/build-gstreamer-windows.ps1
+```
+
+在 Ubuntu 20.04 上重新编译播放进程可运行以下命令。
+
+```sh
+sudo apt install build-essential pkg-config libgstreamer1.0-dev \
+  libgstreamer-plugins-base1.0-dev libasound2-dev
+sh resources/app/scripts/build-gstreamer-linux.sh
+```
+
+Linux 打包脚本使用官方的 `electron-v45.1.0-linux-x64.zip` 和已编译的 Linux x64 播放进程。
+
+```sh
+python3 resources/app/scripts/package-gstreamer-linux.py \
+  --electron-zip electron-v45.1.0-linux-x64.zip \
+  --output dist/Still-GStreamer-linux-x64.tar.gz
+```
+
+Windows 运行时各组件的许可证及版本清单位于 `resources/gstreamer/win32-x64/share`。WASAPI2 插件对应的上游源代码归档位于 `share/sources`，修改内容和上游归档校验值见 `resources/app/scripts/prepare-gstreamer-wasapi2.ps1`。 [GStreamer 1.28.9 发布归档](https://gstreamer.freedesktop.org/pkg/windows/1.28.9/msvc/) · [GStreamer 源代码模块](https://gstreamer.freedesktop.org/src/) · [Electron 45.1.0 发布](https://github.com/electron/electron/releases/tag/v45.1.0)
+
 连续播放、信号路径和直通输出的界面与行为参考了专业播放器的公开说明。 [foobar2000 功能](https://www.foobar2000.org/?page=Overview) · [Roon 信号路径](https://help.roonlabs.com/portal/en/kb/articles/signal-path) · [Audirvāna 独占输出](https://audirvana.com/exclusive-playback-technology/) · [GStreamer 连续播放](https://gstreamer.freedesktop.org/documentation/playback/streamsynchronizer.html) · [GStreamer 重采样](https://gstreamer.freedesktop.org/documentation/audioresample/index.html)
 
 
@@ -65,38 +91,11 @@ DSF 或未压缩 DFF 需要选中已核验的明确输出。WASAPI DoP 支持已
 
 独立验证端点/USB 绑定、支持的位率与实际打开参数后，将 `gstreamer-dsd-endpoints.json` 放在应用数据目录并重新启动。该文件是受信的本地端点资料，界面只读取可选路线，不能提交端点授权资料。根对象为 `{"version":1,"routes":[...]}`。DoP 条目字段为 `deviceId`（应用输出的完整 `wasapi:` ID）、`mode:"dop"`、`bitRate`、`wasapiMode:"event"|"push"` 和 `containerBits:24|32`。原生条目字段为 `deviceId`、`mode:"asio-native"`、匹配注册名 `driver` 和带花括号的 `clsid`。每个输出每个模式单一配置。播放时核对本次文件与路线并以驱动实际打开为准。确认配置出现后，在「音频」选择 DSD 路线并保存。选择关闭或移除该记录可撤回。应用的 PCM 音量和处理均不会改写 DSD 载荷。
 
+## 隔离回归
 
-## 从源码构建 Windows x64 播放组件
+Windows 候选在独立暂存目录调用 `scripts/build-gstreamer-windows.ps1 -BuildOnly`，用私有 GStreamer 1.28.9 SDK 和源归档校验。正常播放进程通过协议 1 握手，同一 helper 的 `--hifi-scan-v1` 在另一进程读取有见证的源。Linux 脚本编译通用分析、守卫和 PCM 源码。
 
-使用项目固定的 GStreamer 1.28.9 MSVC x64 开发 SDK 和 Visual Studio 2022 x64 C++ Build Tools。在源码根目录运行下面的命令，将 SDK 路径和缓存目录改为本机的绝对路径。
+在候选应用根目录运行 `node --test tests/hifi-product.test.js tests/hifi-p0.test.js tests/hifi-analysis.test.js tests/hifi-pcm-policy.test.js tests/hifi-abx.test.js`。产品联动用 `STILL_HIFI_PRODUCT_NATIVE`（联合 helper 绝对路径）和 `STILL_HIFI_PRODUCT_CORPUS`（固定语料目录），可设置已有隔离目录 `STILL_HIFI_PRODUCT_EVIDENCE` 保留原始回执和捕获。沿用候选私有 GStreamer 的 PATH、插件目录、扫描器和独立 registry。产品捕获测试走强制离线输出。若另有链接生产协议入口和模拟 COM 的隔离 helper，可设置 `STILL_HIFI_PRODUCT_DSD_PROTOCOL` 运行 DSF／DFF 的 typed IPC 与载波生命周期检查。硬件接收能力不由该夹具推断。
 
-```powershell
-powershell -NoProfile -File scripts/build-gstreamer-windows.ps1 -BuildOnly `
-  -SdkRoot $sdkRoot -CacheDirectory $buildCache
-```
-
-构建脚本校验固定的 gst-plugins-bad 源归档。首次下载后可将同 SHA-256 的归档放入缓存，供离线复建。脚本打印本次输出目录中的 helper 和 WASAPI2 DLL。安装包将两者分别放入以下路径。
-
-- `resources/app/native/gstreamer/bin/win32-x64/still-gstreamer.exe`
-- `resources/gstreamer/win32-x64/lib/gstreamer-1.0/gstwasapi2.dll`
-
-运行时从 `resources/gstreamer/win32-x64` 加载插件和扫描器。注册表缓存保存在独立用户数据目录。播放进程经标准输入与输出使用协议 1。兼容旧 helper 和未产生有效驱动提交的代际，信号页显示未知。文件分析以同一个 helper 的 `--hifi-scan-v1` 入口启动独立进程，核对已授权文件身份后再读取。
-
-## 运行公开合成回归
-
-在源码根目录准备锁定的 npm 依赖，运行以下几组测试。
-
-```powershell
-node --test tests/gstreamer-*.test.js tests/hifi-*.test.js
-```
-
-Windows 原生套件另用一次全新的工作目录。`$buildDir` 是上述 `-BuildOnly` 打印的目录。`$runtimeRoot` 是隔离的测试运行时，需包含上述同一次构建的 DLL、GStreamer 的 bin、插件库和扫描器。SDK 的 `gst-launch-1.0.exe` 与 `gst-inspect-1.0.exe` 仅用作测试工具。独立 PCM 参考需要 `rawaudioparse`。
-
-```powershell
-pwsh -NoProfile -File tests/hifi-native.ps1 -BuildDirectory $buildDir `
-  -SdkRoot $sdkRoot -RuntimeRoot $runtimeRoot -VcVars $vcVars `
-  -WorkDirectory $newTestDirectory
-```
-
-合成信号由 `tests/fixtures/hifi/make-corpus.cjs` 写到临时目录。在固定 GStreamer 上独立生成 FLAC 和 SRC 参考，测试使用 filesink 与模拟 COM 对象。语料涵盖 WAV、FLAC、CUE、DSF、未压缩 DFF、DoP 拦截、响度、真峰、量化及异常输入。内嵌 FLAC CUESHEET 夹具可用 FLAC 1.5.0 与 `tests/fixtures/hifi/make-embedded-cuesheet.cjs` 复建。原生套件保留每个命令的输出及退出码，回归覆盖实际 helper 的协议、受限 IPC 和 WASAPI2 位深合约。硬件 DoP 或 ASIO 接收、操作系统层输出和正式安装回滚需分别实测。
+实际端点冒烟使用绝对路径的 `STILL_DATA_DIR`，将 Electron 用户资料与 registry 也隔离在该目录中。设 `STILL_HIFI_ABX_PEAK_LIMIT_DBFS=-60` 收紧该进程的 ABX 上限。音频提交前用固定语料、区间和同配置完整捕获核对 PCM 峰值 ≤−60 dBFS，处理阶段保持不放大。DSD 端点冒烟采用固定合法静音、已核准的设备身份和专用路线。系统和设备音量由现场原设定保持。
 

@@ -35,9 +35,8 @@ function init() {
   if (hifi) return;
   const manifestBytes = fs.readFileSync(path.join(corpus, 'manifest.json'));
   const manifestHash = sha(manifestBytes);
+  assert.equal(manifestHash, 'e52c233a1a1c3a60ec4fe1f626fe70b480f64756162a0421d9cad23b9e43c238');
   manifest = JSON.parse(manifestBytes);
-  assert.equal(manifest.schemaVersion, 1);
-  assert.equal(manifest.gstreamerVersion, '1.28.9');
   const plugins = path.join(runtime, 'lib', 'gstreamer-1.0');
   const scanner = path.join(runtime, 'libexec', 'gstreamer-1.0',
     process.platform === 'win32' ? 'gst-plugin-scanner.exe' : 'gst-plugin-scanner');
@@ -157,7 +156,7 @@ test('main-only analysis rejects missing authorization and already-cancelled wor
   await assert.rejects(local.analyzeAlbum([{}], {dsp: {targetRates: [44100, 48000]}}), {code: 'ERR_HIFI_REQUEST'});
 });
 
-native('synthetic WAV/FLAC source PCM, exact offset and differences', async () => {
+native('frozen WAV/FLAC source PCM, exact offset and differences', async () => {
   const a = await request(source('m441-wav'));
   const b = await request(source('m441-flac'));
   const exact = await hifi.compare(a, b);
@@ -243,7 +242,7 @@ native('CUE half-open frames, pinned F64 SRC and explicit same-rate profile', as
   const lossless = source('m441-flac');
   const cases = manifest.cases;
   const rows = [];
-  for (const track of cases['same-source-cue'].tracks) {
+  for (const track of cases['dx5-same-cue'].tracks) {
     for (const input of [file, lossless]) {
       const segment = await request(input, {startNs: track.startNs, stopNs: track.stopNs});
       const row = await hifi.analyze(segment);
@@ -265,7 +264,7 @@ native('CUE half-open frames, pinned F64 SRC and explicit same-rate profile', as
   assert.equal(explicit.measurement.resampled, false);
   const resampled = await hifi.analyze(original, {dsp: {targetRate: 48000}});
   const ref = f64Reference(file, 44100, 48000, 'f64-src');
-  assert.equal(sha(ref), manifest.files['src-f64-reference'].sha256);
+  assert.equal(sha(ref), '008f2513261adaa61c054b366ff4fda11eb83031382618f6e2d1cc9b3f8aca4f');
   assert.equal(resampled.measuredPcmSha256, sha(ref));
   assert.equal(resampled.measurement.frames, ref.length / 16);
   assert.equal(resampled.source.rate, 44100);
@@ -276,11 +275,9 @@ native('CUE half-open frames, pinned F64 SRC and explicit same-rate profile', as
   assert.equal(resampled.measurement.gstreamer, '1.28.9');
   assert.equal(resampled.pcmSha256, null);
   assert.notEqual(resampled.key, plain.key);
-  let referencePeak = 0;
-  for (let i = 0; i < ref.length; i += 8) referencePeak = Math.max(referencePeak, Math.abs(ref.readDoubleLE(i)));
-  near(resampled.samplePeakDbfs, 20 * Math.log10(referencePeak), 1e-9);
+  near(resampled.samplePeakDbfs, -63.455877052838765, 1e-9);
 
-  const track = cases['same-source-cue'].tracks[1];
+  const track = cases['dx5-same-cue'].tracks[1];
   const cue = await request(lossless, {startNs: track.startNs, stopNs: track.stopNs});
   const bytes = fs.readFileSync(file);
   assert.equal(bytes.toString('ascii', 36, 40), 'data');

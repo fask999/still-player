@@ -177,9 +177,10 @@
       const label = element('label', 'desktop-controls__switch-label');
       const input = element('input'); input.type = 'checkbox';
       label.append(input, element('span', '', labelText));
-      const description = element('p', 'desktop-controls__note', detail);
       input.addEventListener('change', () => { if (current(token)) void patch(key, input.checked); });
-      wrap.append(label, description); return {wrap, input};
+      wrap.append(label);
+      if (detail) wrap.append(element('p', 'desktop-controls__note', detail));
+      return {wrap, input};
     }
     function createView() {
       const token = generation;
@@ -189,12 +190,12 @@
       const availability = element('p', 'desktop-controls__status');
       availability.setAttribute('role', 'status'); availability.setAttribute('aria-live', 'polite'); panel.append(availability);
       const content = element('div', 'desktop-controls__content'); panel.append(content);
-      const power = switchControl('播放时防止系统睡眠', '仅在播放时防止系统睡眠，显示器仍可自然熄屏。', 'preventSleep');
+      const power = switchControl('播放时防止系统睡眠', '', 'preventSleep');
       const powerStatus = element('p', 'desktop-controls__status'); power.wrap.append(powerStatus); content.append(power.wrap);
-      const media = switchControl('Windows 媒体卡片和媒体键', '在 Windows 媒体卡片中显示播放信息，并使用媒体键控制播放。', 'systemMediaControls');
+      const media = switchControl('Windows 媒体卡片和媒体键', '', 'systemMediaControls');
       const mediaStatus = element('p', 'desktop-controls__status'); media.wrap.append(mediaStatus); content.append(media.wrap);
       const timer = element('div', 'desktop-controls__group');
-      timer.append(element('h4', '', '定时停止'), element('p', 'desktop-controls__note', '到期后停止播放并释放音频；不会让电脑睡眠或关机。定时仅在本次会话内有效。'));
+      timer.append(element('h4', '', '定时停止'));
       const timerRow = element('div', 'desktop-controls__timer-row');
       const presetLabel = element('label', 'desktop-controls__field', '常用时长');
       const preset = element('select');
@@ -218,13 +219,12 @@
       const timerStatus = element('p', 'desktop-controls__status'); timerStatus.setAttribute('aria-live', 'off'); timer.append(timerStatus); content.append(timer);
       const shortcuts = element('div', 'desktop-controls__group');
       shortcuts.append(element('h4', '', '全局自定义快捷键'));
-      const enable = switchControl('启用全局快捷键', '默认关闭；未填写的操作不会设置快捷键。', 'globalShortcutsEnabled'); shortcuts.append(enable.wrap);
-      shortcuts.append(element('p', 'desktop-controls__note', '点击输入框直接按下组合键（或手动输入），例如 Control+Alt+P。请使用 Ctrl 或 Alt 组合键，不支持媒体键或单键；留空或点清除可取消。'));
+      const enable = switchControl('启用全局快捷键', '', 'globalShortcutsEnabled'); shortcuts.append(enable.wrap);
       const shortcutRows = [];
       for (const [action, key, title] of actions) {
         const row = element('div', 'desktop-controls__shortcut-row');
         const label = element('label', 'desktop-controls__field', title);
-        const input = element('input'); input.type = 'text'; input.maxLength = 64; input.placeholder = '点击并按下组合键，如 Control+Alt+P'; label.append(input);
+        const input = element('input'); input.type = 'text'; input.maxLength = 64; input.placeholder = '如 Control+Alt+P'; label.append(input);
         let dirty = false;
         input.addEventListener('input', () => { if (current(token)) dirty = true; });
         const commitShortcut = () => {
@@ -251,7 +251,6 @@
         const status = element('p', 'desktop-controls__status'); status.setAttribute('role', 'status'); row.append(label, save, clear, status); shortcuts.append(row);
         shortcutRows.push({action, key, input, save, clear, status, isDirty: () => dirty});
       }
-      shortcuts.append(element('p', 'desktop-controls__note', '单个快捷键启用失败时，其他播放器功能仍可使用。'));
       content.append(shortcuts);
       const feedbackNode = element('p', 'desktop-controls__feedback'); feedbackNode.setAttribute('role', 'alert'); panel.append(feedbackNode);
       return {panel, content, availability, power, powerStatus, media, mediaStatus, preset, presetGlass, minutes, start, cancel, timerStatus, enable, shortcutRows, feedbackNode};

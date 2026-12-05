@@ -5,7 +5,7 @@ const {constants} = require('node:fs');
 const path = require('node:path');
 const {createCueReader, cueTracks, decodeCue, localMediaPath, parseCue, CUE_LIMITS} = require('./cue-import');
 const {readFlacCuesheet} = require('./flac-cuesheet');
-const {createMediaFileReader} = require('./media-file-safety');
+const {createMediaFileReader, isWithin, normalized} = require('./media-file-safety');
 
 const CUE_REVALIDATION = 'STILL_CUE_PLAYBACK_REVALIDATION_REQUIRED';
 const ALLOCATION_LIMIT = 16 * 1024 * 1024;
@@ -16,13 +16,13 @@ function cueFailure(reason, cause) {
 }
 
 function withinExact(root, file) {
-  return file === root || file.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
+  return isWithin(root, file);
 }
 
 function validateCueAuthorization(prepared, authorizationRoot) {
   const {path: cue, references, authorizationRoot: root} = prepared.request;
   if (!withinExact(root, cue) || references.some(file => !withinExact(root, file) ||
-    (!authorizationRoot && path.dirname(file) !== path.dirname(cue)))) throw cueFailure('authorization-mismatch');
+    (!authorizationRoot && normalized(path.dirname(file)) !== normalized(path.dirname(cue))))) throw cueFailure('authorization-mismatch');
 }
 
 function matchCueTrack(prepared, record) {
@@ -47,8 +47,15 @@ function matchCueTrack(prepared, record) {
   return candidates.find(track => track.number === record.subsong) || null;
 }
 
-function toSegment({path, startNs, stopNs}, witness) {
-  return {path, startNs, stopNs, witness};
+function toSegment({path, startNs, stopNs, startSample, stopSample, sampleRate}, witness) {
+  const segment = {path, startNs, stopNs, witness};
+  if (Number.isSafeInteger(startSample) && Number.isSafeInteger(stopSample) && Number.isSafeInteger(sampleRate) && sampleRate > 0) {
+    Object.defineProperty(segment, 'sampleRange', {
+      value: Object.freeze({startSample, stopSample, sampleRate}),
+      enumerable: false
+    });
+  }
+  return segment;
 }
 
 function cueMetadata(prepared, track, sourceDuration) {
@@ -210,7 +217,9 @@ function createGStreamerCueResolver({fileSystem = fs, inspectCue = createCueRead
       throw cueFailure('invalid-cue-snapshot');
     }
     const root = record._cueAuthorizationRoot;
-    if (root !== undefined && root !== '' && (!localMediaPath(root) || path.resolve(root) !== root || !folders.includes(root) || !withinExact(root, cuePath))) {
+    const normalizedRoot = typeof root === 'string' && root ? normalized(root) : '';
+    if (root !== undefined && root !== '' && (!localMediaPath(root) || path.resolve(root) !== root ||
+        !folders.some(folder => normalized(folder) === normalizedRoot) || !withinExact(root, cuePath))) {
       throw cueFailure('authorization-mismatch');
     }
     return root;

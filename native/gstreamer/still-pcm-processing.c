@@ -211,7 +211,7 @@ static GstPadProbeReturn read_source_caps(GstPad *pad, GstPadProbeInfo *probe, g
     const guint depth = (guint) GST_AUDIO_INFO_DEPTH(&info);
     const guint hint = processing->verified_source_bits;
     if ((!floating && !GST_AUDIO_INFO_IS_INTEGER(&info)) || !depth ||
-        (hint && (floating || hint > depth)))
+        (hint && (floating ? hint != depth : hint > depth)))
         return reject_pcm(processing, PCM_SOURCE_CHANGED, "The decoded PCM does not match the verified source precision.");
     g_mutex_lock(&processing->lock);
     if (processing->stats.source_rate && !gst_audio_info_is_equal(&processing->source_info, &info)) {

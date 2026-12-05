@@ -14,6 +14,10 @@ const HANDOFF_CODES = new Set(['STILL_HANDOFF_BUSY', 'STILL_HANDOFF_DRAIN_UNVERI
   'STILL_HANDOFF_SESSION_UNVERIFIED', 'STILL_HANDOFF_OUTPUT_SCOPE_UNVERIFIED', 'STILL_HANDOFF_QUIET_RESTART_UNVERIFIED', 'STILL_HANDOFF_NOT_STOPPED', 'STILL_HANDOFF_EXIT_UNVERIFIED',
   'STILL_HANDOFF_RESTORE_REQUIRED', 'STILL_HANDOFF_RESTORE_CONFLICT', 'STILL_HANDOFF_RESTORE_UNVERIFIED',
   'STILL_OUTPUT_RELEASE_UNVERIFIED', 'STILL_OUTPUT_RELEASE_BUSY', 'STILL_OUTPUT_RELEASE_UNKNOWN', 'STILL_CANCELLED']);
+const HANDOFF_PHASES = new Set(['snapshot', 'shared-probe', 'released', 'probe-failed', 'owned-exit', 'standby', 'blocked', 'restored']);
+const PROBE_STAGES = new Set(['CreateDeviceEnumerator', 'GetDevice', 'GetId', 'GetState', 'Activate', 'CastAudioClient', 'GetMixFormat', 'ReadMixFormat', 'Initialize', 'Complete']);
+const PROBE_HRESULT_SOURCES = new Set(['native-return', 'managed-exception', 'not-called', 'legacy-native-return-inferred']);
+const PROBE_RESOURCES = new Set(['MixFormat', 'AudioClient', 'Device', 'Enumerator']);
 const SAFE_CODES = new Set([
   ...HANDOFF_CODES,
   'STILL_CANCELLED', 'STILL_BACKEND_EXITED', 'STILL_HTTP_TIMEOUT', 'STILL_TRANSPORT_UNCERTAIN',
@@ -139,7 +143,7 @@ function capabilities(raw) {
 function source(raw, sourceId) {
   if (!raw || typeof raw !== 'object') return undefined;
   const runtime = own(raw, 'runtime');
-  return compact({id: sourceId, provider: enumValue(own(raw, 'provider'), new Set(['foobar2000'])),
+  return compact({id: sourceId, provider: enumValue(own(raw, 'provider'), new Set(['foobar2000', 'GStreamer'])),
     status: enumValue(own(raw, 'status'), STATUSES), available: bool(own(raw, 'available')), connected: bool(own(raw, 'connected')), configured: bool(own(raw, 'configured')),
     controlled: bool(own(raw, 'controlled')), audioReleaseUnverified: bool(own(raw, 'audioReleaseUnverified')),
     pending: bool(own(raw, 'pending')), controlsReady: bool(own(raw, 'controlsReady')),
@@ -155,10 +159,18 @@ function sources(raw) {
   const collection = own(raw, 'sources') || raw;
   return compact({selectedSource: enumValue(own(raw, 'selectedSource'), SOURCES), sources: compact({local: source(own(collection, 'local'), 'local')})});
 }
+function queue(raw) {
+  if (!raw || typeof raw !== 'object') return undefined;
+  return compact({items: safeArray(own(raw, 'items'), 5, value => metadata(value)), offset: integer(own(raw, 'offset'), 1000000),
+    limit: integer(own(raw, 'limit'), 1000000), total: integer(own(raw, 'total'), 1000000), position: integer(own(raw, 'position'), 1000000),
+    hasMore: bool(own(raw, 'hasMore')), errorCode: errorCode(raw)});
+}
 function backend(raw) {
   if (!raw || typeof raw !== 'object') return undefined;
   return compact({pid: integer(own(raw, 'pid'), 0x7fffffff), backendId: uuid(own(raw, 'backendId')), sessionId: uuid(own(raw, 'sessionId')),
-    executable: absolutePath(own(raw, 'executable')), foobarDir: absolutePath(own(raw, 'foobarDir')), backendDir: absolutePath(own(raw, 'backendDir')),
+    engine: enumValue(own(raw, 'engine'), new Set(['GStreamer', 'foobar2000'])),
+    executable: absolutePath(own(raw, 'executable')), runtimeRoot: absolutePath(own(raw, 'runtimeRoot')),
+    foobarDir: absolutePath(own(raw, 'foobarDir')), backendDir: absolutePath(own(raw, 'backendDir')),
     status: enumValue(own(raw, 'status'), STATUSES), available: bool(own(raw, 'available')), owned: bool(own(raw, 'owned')), verified: bool(own(raw, 'verified')),
     managed: bool(own(raw, 'managed')), privateUseOnly: bool(own(raw, 'privateUseOnly')), restartRequired: bool(own(raw, 'restartRequired')),
     pendingHandoff: bool(own(raw, 'pendingHandoff')), canStartOnDemand: bool(own(raw, 'canStartOnDemand')), ...readHealth(raw),
@@ -194,10 +206,36 @@ function audio(raw) {
 function build(raw) {
   if (!raw || typeof raw !== 'object') return undefined;
   return compact({version: version(own(raw, 'version')), appVersion: version(own(raw, 'appVersion')), electron: version(own(raw, 'electron')),
-    electronVersion: version(own(raw, 'electronVersion')), platform: enumValue(own(raw, 'platform'), new Set(['win32'])),
+    electronVersion: version(own(raw, 'electronVersion')), platform: enumValue(own(raw, 'platform'), new Set(['win32', 'linux', 'darwin'])),
     arch: enumValue(own(raw, 'arch'), new Set(['x64', 'arm64'])), builtAt: date(own(raw, 'builtAt')), buildId: hash(own(raw, 'buildId')) || uuid(own(raw, 'buildId')),
     sourceFrozenSnapshot: hash(own(raw, 'sourceFrozenSnapshot')), manifestSha256: hash(own(raw, 'manifestSha256')),
     stillExecutableSha256: hash(own(raw, 'stillExecutableSha256')), mainSha256: hash(own(raw, 'mainSha256'))});
+}
+function handoffProbe(raw) {
+  if (raw === null) return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const nullableEnum = (value, values) => value === null ? null : enumValue(value, values);
+  const hr = value => value === null ? null : typeof value === 'string' && /^0x[a-f0-9]{8}$/i.test(value) ? value : undefined;
+  const endpoint = own(raw, 'endpoint'), observedEndpoint = own(raw, 'observedEndpoint'), exitCode = own(raw, 'probeExitCode');
+  const endpointId = value => value === null ? null : typeof value === 'string' && /^\{0\.0\.0\.00000000\}\.\{[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\}$/i.test(value) ? value : undefined;
+  const endpointState = own(raw, 'endpointState');
+  return compact({classification: enumValue(own(raw, 'classification'), new Set(['released', 'busy', 'unknown', 'disconnected', 'mismatch', 'invalid'])),
+    trustedEndpoint: bool(own(raw, 'trustedEndpoint')), endpoint: endpointId(endpoint), observedEndpoint: endpointId(observedEndpoint),
+    endpointStatus: enumValue(own(raw, 'endpointStatus'), new Set(['missing', 'inactive', 'active', 'unknown'])),
+    endpointStatusVerified: bool(own(raw, 'endpointStatusVerified')),
+    endpointState: endpointState === null ? null : [1, 2, 4, 8].includes(endpointState) ? endpointState : undefined,
+    hresult: hr(own(raw, 'hresult')), operation: nullableEnum(own(raw, 'operation'), new Set(['Initialize'])),
+    mode: nullableEnum(own(raw, 'mode'), new Set(['shared', 'exclusive-check'])), startCalled: bool(own(raw, 'startCalled')),
+    stage: nullableEnum(own(raw, 'stage'), PROBE_STAGES), failureStage: nullableEnum(own(raw, 'failureStage'), PROBE_STAGES),
+    hresultSource: nullableEnum(own(raw, 'hresultSource'), PROBE_HRESULT_SOURCES),
+    nativeResults: safeArray(own(raw, 'nativeResults'), 12, row => row && typeof row === 'object' ? compact({stage: nullableEnum(own(row, 'stage'), PROBE_STAGES), hresult: hr(own(row, 'hresult'))}) : undefined),
+    cleanupComplete: bool(own(raw, 'cleanupComplete')),
+    cleanupFailures: safeArray(own(raw, 'cleanupFailures'), 12, row => row && typeof row === 'object' ? compact({resource: nullableEnum(own(row, 'resource'), PROBE_RESOURCES), hresult: hr(own(row, 'hresult'))}) : undefined),
+    initializeCalled: bool(own(raw, 'initializeCalled')), initializeBoundaryVerified: bool(own(raw, 'initializeBoundaryVerified')),
+    clientActivated: bool(own(raw, 'clientActivated')),
+    initialized: bool(own(raw, 'initialized')), probeChildExited: bool(own(raw, 'probeChildExited')),
+    probeExitCode: exitCode === null ? null : Number.isSafeInteger(exitCode) && exitCode >= -0x80000000 && exitCode <= 0xffffffff ? exitCode : undefined,
+    actualDacRate: null});
 }
 function handoff(raw) {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -266,15 +304,24 @@ function createDiagnosticsService({dataDir, getSnapshot, getRuntimeLog, getSpect
     while (Buffer.byteLength(serialized) > MAX_BYTES && retained.length) {retained.shift(); artifact.traceDropped++; serialized = `${JSON.stringify(artifact, null, 2)}\n`;}
     if (Buffer.byteLength(serialized) > MAX_BYTES) throw failure('DIAGNOSTICS_TOO_LARGE');
     const filePath = path.join(directory, `still-diagnostics-${recordedAt.replace(/[:.]/g, '-')}-${randomUUID()}.json`);
-    let handle;
+    let handle, written = false;
     try {
       await secureDirectory(directory, true);
       handle = await fs.open(filePath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0), 0o600);
       await secureDirectory(directory, false);
       if (canonical(await fs.realpath(filePath)) !== canonical(filePath) || !(await handle.stat()).isFile()) throw failure('DIAGNOSTICS_UNSAFE_DIRECTORY');
       await handle.writeFile(serialized, 'utf8'); await handle.sync();
-    } catch (error) {throw error?.code === 'DIAGNOSTICS_UNSAFE_DIRECTORY' ? error : failure('DIAGNOSTICS_WRITE_FAILED');}
+      written = true;
+    } catch (error) {
+      if (handle) {try {await handle.close(); handle = null;} catch {}}
+      if (!written) await fs.unlink(filePath).catch(() => {});
+      throw error?.code === 'DIAGNOSTICS_UNSAFE_DIRECTORY' ? error : failure('DIAGNOSTICS_WRITE_FAILED');
+    }
     finally {if (handle) {try {await handle.close();} catch {throw failure('DIAGNOSTICS_WRITE_FAILED');}}}
+    try {
+      const files = (await fs.readdir(directory)).filter(name => /^still-diagnostics-.*\.json$/u.test(name)).sort();
+      while (files.length > 25) await fs.unlink(path.join(directory, files.shift())).catch(() => {});
+    } catch {}
     return {saved: true, filePath, recordedAt};
   }
   return {

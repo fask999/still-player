@@ -360,6 +360,7 @@ still_wasapi_select_format (const GstAudioInfo &info,
     return S_FALSE;
   };
 
+  bool float_narrow_32int_only = false;
   const auto try_layout = [&] (bool allow_narrowing) -> HRESULT {
     if (pack.endpoint_floating) {
       if (allow_narrowing)
@@ -372,6 +373,8 @@ still_wasapi_select_format (const GstAudioInfo &info,
       return try_precision ({64, 64});
     }
     if (pack.source_floating) {
+      if (float_narrow_32int_only)
+        return try_precision ({32, 32});
       const Precision candidates[] = {
         {32, 32},
         {32, 24},
@@ -417,6 +420,17 @@ still_wasapi_select_format (const GstAudioInfo &info,
     return hr;
   if (!compatible)
     return AUDCLNT_E_UNSUPPORTED_FORMAT;
+  if (pack.source_floating && pack.source_bits == 64) {
+    // S32LE preserves 32 bits of precision versus F32LE's 24-bit mantissa, so
+    // try 32-bit integer before narrowing F64LE to F32LE.
+    pack.endpoint_floating = false;
+    float_narrow_32int_only = true;
+    hr = try_routing_pass (true);
+    float_narrow_32int_only = false;
+    if (hr != S_FALSE)
+      return hr;
+    pack.endpoint_floating = true;
+  }
   hr = try_routing_pass (true);
   if (hr == S_FALSE && pack.source_floating) {
     pack.endpoint_floating = false;

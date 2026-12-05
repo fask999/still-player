@@ -85,7 +85,8 @@ function parseCuesheet(bytes, streamInfo) {
     // GStreamer's accurate FLAC seek can include the preceding sample when
     // the start falls below the exact timestamp. Its stop is exclusive and
     // rounding upward can include the next track's first sample.
-    tracks.push({number, startNs: Number(ceilTime(start)), stopNs: Number(floorTime(stop)), duration: Number(stop - start) / rate});
+    tracks.push({number, startNs: Number(ceilTime(start)), stopNs: Number(floorTime(stop)), duration: Number(stop - start) / rate,
+      startSample: Number(start), stopSample: Number(stop), sampleRate: rate});
   }
   return tracks;
 }

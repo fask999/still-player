@@ -10,9 +10,11 @@ const { version: productVersion } = require('../../package.json');
 const { createBoundedSerialFetch } = require('./bounded-serial-fetch');
 const { sourceUrl: qqSourceUrl, validRecord: validQqRecord, SOURCE: QQ_SOURCE } = require('./qq-lyrics');
 const { createEmbeddedLyricsReader } = require('./embedded-lyrics');
+const { createMediaFileReader } = require('./media-file-safety');
 
 const supportedFormats = Object.freeze(['lrc', 'yrc', 'qrc', 'txt', 'json', 'srt']);
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_RETRY_AFTER_MS = 30 * 60 * 1000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_TIMELINE_MS = 24 * 60 * 60 * 1000;
 const TRANSLATION_TOLERANCE_MS = 50;
@@ -119,7 +121,7 @@ function finishTimed(lines, format, metadata = {}, durationMs) {
 
 function parseLrc(input, options = {}) {
   const text = textInput(input);
-  const metadata = {};
+  const metadata = Object.create(null);
   const lines = [];
   const plainLines = [];
   let malformed = false;
@@ -175,7 +177,7 @@ function parseLrc(input, options = {}) {
 
 function parseYrc(input, options = {}) {
   const text = textInput(input);
-  const metadata = {};
+  const metadata = Object.create(null);
   const lines = [];
   for (const raw of text.split('\n')) {
     const line = raw.trim();
@@ -227,7 +229,7 @@ function parseQrc(input, options = {}) {
     if (content === undefined) fail('QRC XML 缺少 LyricContent。');
     text = decodeXmlEntities(content).replace(/\r\n?/g, '\n');
   }
-  const metadata = {};
+  const metadata = Object.create(null);
   const lines = [];
   for (const raw of text.split('\n')) {
     const line = raw.trim();
@@ -312,7 +314,8 @@ function parseLyrics(input, options = {}) {
         const original = lyricString(object.yrc) || lyricString(object.lrc) || lyricString(object.syncedLyrics) || lyricString(object.lyric) || lyricString(object.plainLyrics);
         if (!original) fail('歌词 JSON 缺少可识别的明文 yrc/lrc/lyric/syncedLyrics/plainLyrics 字段。');
         if (/^[0-9a-f]{80,}$/i.test(original.trim())) fail('此 QRC JSON 含加密正文，需要先导出为明文。');
-        result = parseLyrics(original, { ...options, format: '' });
+        const { translation: _ignored, ...innerOptions } = options;
+        result = parseLyrics(original, { ...innerOptions, format: '' });
         if (result.status === 'parse-error') return result;
         const translated = lyricString(object.ytlrc) || lyricString(object.tlyric) || lyricString(object.translation) || lyricString(object.trans);
         if (translated) {
@@ -488,9 +491,10 @@ function createLrclibClient({ fetchImpl = globalThis.fetch, apiBaseUrl = LRCLIB_
             if (response.status === 429) {
               const retry = response.headers.get('retry-after');
               const seconds = retry && /^\d+(?:\.\d+)?$/.test(retry.trim()) ? Number(retry) : NaN;
-              const until = Number.isFinite(seconds) ? Date.now() + seconds * 1000 : Date.parse(retry);
-              const minimum = Number.isFinite(until) && until > Date.now() ? until : Date.now() + 60000;
-              retryAt = Math.min(8640000000000000, minimum + Math.floor(Math.random() * Math.max(0, minimum - Date.now()) * 0.3));
+              const now = Date.now();
+              const until = Number.isFinite(seconds) ? now + seconds * 1000 : Date.parse(retry);
+              const minimum = Number.isFinite(until) && until > now ? Math.min(until, now + MAX_RETRY_AFTER_MS) : now + 60000;
+              retryAt = Math.min(now + MAX_RETRY_AFTER_MS, minimum + Math.floor(Math.random() * Math.max(0, minimum - now) * 0.3));
               await context.cancelBody(response);
               throw new LyricsError('LRCLIB 请求受限，请稍后重试。', 'network-error', 'RATE_LIMITED');
             }
@@ -998,10 +1002,22 @@ function createLyricsService(options) {
     });
     return initializing;
   }
+  const mediaReader = createMediaFileReader({ fileSystem: io });
   async function readFileDocument(filePath, trackId, durationMs, source) {
-    const info = await io.stat(filePath);
-    if (!info.isFile() || info.size > MAX_FILE_BYTES) throw new LyricsError('歌词文件不是普通文件或超过 2 MiB 上限。');
-    const parsed = parseLyrics(await io.readFile(filePath), { format: path.extname(filePath).slice(1), durationMs });
+    if (typeof filePath !== 'string' || !path.isAbsolute(filePath) || (process.platform === 'win32' && /^\\\\/u.test(filePath))) {
+      throw new LyricsError('歌词文件路径无效。');
+    }
+    let bytes;
+    try {
+      ({ bytes } = await mediaReader.read(filePath, { maxBytes: MAX_FILE_BYTES }));
+    } catch (error) {
+      if (error?.code === 'ENOENT') throw error;
+      if (error?.code === 'ERR_MEDIA_TOO_LARGE' || error?.code === 'ERR_MEDIA_UNSAFE_PATH') {
+        throw new LyricsError('歌词文件不是独立的普通文件或超过 2 MiB 上限。');
+      }
+      throw error;
+    }
+    const parsed = parseLyrics(bytes, { format: path.extname(filePath).slice(1), durationMs });
     return { ...parsed, trackId, source, sourcePath: filePath, fileName: path.basename(filePath), sourceUrl: null, local: true, bound: false, fromCache: false, offsetMs: offset(trackId) };
   }
   async function attachSidecarTranslation(document, stem, durationMs) {

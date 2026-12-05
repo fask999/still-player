@@ -61,20 +61,29 @@
     const getStyle = typeof win?.getComputedStyle === 'function'
       ? win.getComputedStyle.bind(win)
       : (typeof getComputedStyle === 'function' ? getComputedStyle : null);
-    const transform = dialogHost && getStyle ? getStyle(dialogHost)?.transform : 'none';
-    const block = (dialogHost && transform && transform !== 'none')
+    const dialogStyle = dialogHost && getStyle ? getStyle(dialogHost) : null;
+    const createsBlock = Boolean(dialogHost && dialogStyle && (
+      (dialogStyle.transform && dialogStyle.transform !== 'none') ||
+      (dialogStyle.backdropFilter && dialogStyle.backdropFilter !== 'none') ||
+      (dialogStyle.filter && dialogStyle.filter !== 'none')
+    ));
+    const block = createsBlock
       ? dialogHost.getBoundingClientRect()
-      : {left: 0, top: 0};
+      : {left: 0, top: 0, right: 0, bottom: 0};
     const vw = Number(win?.innerWidth) || 0;
     const vh = Number(win?.innerHeight) || 0;
+    const minX = createsBlock ? block.left : 0;
+    const maxX = createsBlock && Number.isFinite(block.right) && block.right > block.left ? block.right : vw;
+    const minY = createsBlock ? block.top : 0;
+    const maxY = createsBlock && Number.isFinite(block.bottom) && block.bottom > block.top ? block.bottom : vh;
     const edgePad = pad + 2;
-    const spaceBelow = vh - rect.bottom - edgePad;
-    const spaceAbove = rect.top - edgePad;
+    const spaceBelow = maxY - rect.bottom - edgePad;
+    const spaceAbove = rect.top - minY - edgePad;
     const openAbove = spaceBelow < flipThreshold && spaceAbove > spaceBelow;
     const minW = Math.max(minWidth, Math.round(rect.width));
     const menuW = Math.max(minW, Math.min(maxWidth, menu.offsetWidth || minW));
     let popLeft = wrap?.classList?.contains('align-right') ? rect.right - menuW : rect.left;
-    popLeft = Math.max(pad, Math.min(vw - menuW - pad, popLeft)) - block.left;
+    popLeft = Math.max(minX + pad, Math.min(maxX - menuW - pad, popLeft)) - block.left;
     const popTop = (openAbove ? rect.top - gap : rect.bottom + gap) - block.top;
     menu.classList.toggle('is-above', openAbove);
     menu.style.setProperty('--pop-width', `${minW}px`);

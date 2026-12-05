@@ -9,6 +9,7 @@ const { createLibraryStorage } = require('./library-storage');
 const { imageExtension, stripCoverPictures } = require('./library-metadata');
 const { createLocalCoverService, coverUrls, COVER_URL } = require('./local-covers');
 const { createCueReader, validateCueItems } = require('./cue-import');
+const { createMediaFileReader } = require('./media-file-safety');
 const { createGStreamerCueResolver, matchCueTrack, cueMetadata: nativeCueMetadata, validateCueAuthorization,
   describeEmbeddedFlac, embeddedFlacTrackNumber } = require('./gstreamer-cue');
 
@@ -191,6 +192,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
   const { coversDir } = storage;
   const localCovers = createLocalCoverService({storage, fileSystem, coverTransform});
   const inspectCue = createCueReader({fileSystem});
+  const mediaReader = createMediaFileReader({fileSystem});
   const nativeCue = gstreamerCue && createGStreamerCueResolver({fileSystem, inspectCue, audioExtensions: EXISTING_CONTEXT_AUDIO_EXTENSIONS});
   const cueOperations = new Map();
   let records = new Map();
@@ -554,7 +556,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
     const result = await nativeCue.resolve(location, {record, folders: publishedFolders});
     if (closed) throw cuePlaybackFailure('closed');
     if (cuePlaybackRecordTokens.get(id) !== token) throw cuePlaybackFailure('record-changed');
-    if (record?._cueAuthorizationRoot && !publishedFolders.includes(record._cueAuthorizationRoot)) {
+    if (record?._cueAuthorizationRoot && !publishedFolders.some(folder => canonicalPath(folder) === canonicalPath(record._cueAuthorizationRoot))) {
       throw cuePlaybackFailure('authorization-mismatch');
     }
     return result;
@@ -581,7 +583,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
     const segments = await nativeCue.resolveExternalBatch(cuePath, candidates.map(({record}) => record), publishedFolders);
     if (closed) return [];
     const stale = candidates.findIndex(({id, token, record}) => cuePlaybackRecordTokens.get(id) !== token ||
-      (record._cueAuthorizationRoot && !publishedFolders.includes(record._cueAuthorizationRoot)));
+      (record._cueAuthorizationRoot && !publishedFolders.some(folder => canonicalPath(folder) === canonicalPath(record._cueAuthorizationRoot))));
     return stale < 0 ? segments : segments.slice(0, stale);
   }
 
@@ -700,10 +702,12 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
     let parsing = cacheKey && parseCache.get(cacheKey);
     if (parsing) return parsing;
     parsing = (async () => {
-      const options = { duration: true, skipCovers: false };
+      const options = { duration: true, skipCovers: false, maxMemoryAllocation: 16 * 1024 * 1024 };
       let metadata, selectCover;
       if (authenticated && !metadataParser) ({metadata, selectCover} = await nativeCue.readAudioMetadata(file, options));
-      else {
+      else if (!metadataParser && nativeCue) {
+        ({metadata, selectCover} = await nativeCue.readAudioMetadata(file, options));
+      } else {
         if (!metadataParser) metadataModule ||= import('music-metadata').catch(error => {metadataModule = undefined; throw error;});
         const parser = metadataParser || await metadataModule;
         const parseFile = typeof parser === 'function' ? parser : parser.parseFile;
@@ -736,11 +740,12 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
     const cueFields = {};
     for (const key of CUE_RECORD_FIELDS) if (previous?.[key] !== undefined) cueFields[key] = previous[key];
     const metadataPath = backingFile || base.path;
+    const unavailable = error => applySupport({ ...(previous || base), ...(sourceMetadata || {}), ...sourceFields,
+      _fileValid: false, error: `File unavailable: ${error.message}` });
     let stat;
-    try { stat = await fileSystem.stat(metadataPath, {bigint: true}); if (!stat.isFile()) throw new Error('This path is not a regular file.'); }
-    catch (error) {
-      return applySupport({ ...(previous || base), ...(sourceMetadata || {}), ...sourceFields, _fileValid: false, valid: false, error: `File unavailable: ${error.message}` });
-    }
+    // A link can still resolve to the exact file whose metadata was cached.
+    try { ({stat} = await mediaReader.inspect(metadataPath)); }
+    catch (error) { return unavailable(error); }
     transaction.refreshReads?.set(base.id, base.path);
     const identity = audioFileIdentity(stat);
     if (!force && identity && previous?._fileValid && previous._sourceIdentity === identity) {
@@ -782,16 +787,16 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
       if (identity) record._sourceIdentity = identity;
       embeddedUrl = metadata.coverUrl;
     } catch (error) {
+      if (error.code === 'ERR_MEDIA_UNSAFE_PATH') return unavailable(error);
+      let current;
+      try { ({stat: current} = await mediaReader.inspect(metadataPath)); }
+      catch (failure) { return unavailable(failure); }
       record._fileValid = true;
       record.error = `Metadata could not be read: ${error.message}`;
       record.metadataError = record.error;
       record.valid = true;
-      // Cache parsing failures for an unchanged regular file too, while a
-      // sample raced by a replacement must be retried on the next refresh.
-      if (identity) {
-        const current = await fileSystem.stat(metadataPath, {bigint: true}).catch(() => null);
-        if (current?.isFile() && audioFileIdentity(current) === identity) record._sourceIdentity = identity;
-      }
+      // Cache parsing failures only for the same safe file.
+      if (identity && audioFileIdentity(current) === identity) record._sourceIdentity = identity;
     }
     return applySupport(await localCovers.decorate(record, embeddedUrl));
   }
@@ -1361,6 +1366,34 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
         return indexImport(await discover(resolved), resolved, createPlaylist);
       });
     },
+    importDropped({files = [], folders: droppedFolders = []} = {}, {createPlaylist = false} = {}) {
+      if (!Array.isArray(files) || !Array.isArray(droppedFolders)) return Promise.reject(new TypeError('Dropped paths must be arrays.'));
+      return mutate(async () => {
+        const allLocations = [];
+        let totalIndexed = 0;
+        let lastPlaylist = null;
+        for (const folderPath of droppedFolders) {
+          if (typeof folderPath !== 'string' || !folderPath.trim()) continue;
+          const resolved = path.resolve(folderPath);
+          const outcome = await indexImport(await discover(resolved), resolved, createPlaylist);
+          if (outcome) {
+            allLocations.push(...(outcome.locations || []));
+            totalIndexed += outcome.indexedCount || 0;
+            if (outcome.playlist) lastPlaylist = outcome.playlist;
+          }
+        }
+        const selected = selectedAudioPaths(files);
+        if (selected.length) {
+          const outcome = await indexImport(selected, undefined, createPlaylist);
+          if (outcome) {
+            allLocations.push(...(outcome.locations || []));
+            totalIndexed += outcome.indexedCount || 0;
+            if (outcome.playlist) lastPlaylist = outcome.playlist;
+          }
+        }
+        return {locations: allLocations, indexedCount: totalIndexed, playlist: lastPlaylist};
+      });
+    },
     importFoobar(snapshot) {
       return mutate(async () => {
         if (!snapshot || typeof snapshot !== 'object') throw new TypeError('A foobar2000 library snapshot is required.');
@@ -1469,10 +1502,14 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
     },
     async reveal(id) {
       await ensureInitialized();
-      const record = records.get(id);
+      const record = publishedRecords.get(id);
       if (!record) throw new Error('The track was not found in the music library.');
       if (!shell || typeof shell.showItemInFolder !== 'function') throw new Error('Opening the audio folder is unavailable.');
-      await fs.access(record.path);
+      if (typeof record.path !== 'string' || !path.isAbsolute(record.path) || (process.platform === 'win32' && /^\\\\/u.test(record.path))) {
+        throw new Error('This track path cannot be opened locally.');
+      }
+      const stat = await fileSystem.lstat(record.path);
+      if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('The track file is not an independent regular file.');
       shell.showItemInFolder(record.path);
       return publicTrack(record);
     },

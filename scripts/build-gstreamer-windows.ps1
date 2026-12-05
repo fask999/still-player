@@ -27,7 +27,8 @@ if (!(Test-Path -LiteralPath $VcVars -PathType Leaf)) {throw 'vcvars64.bat was n
 
 if (!$SdkRoot) {
   $SdkRoot = Join-Path $cache 'sdk'
-  if (!(Test-Path -LiteralPath (Join-Path $SdkRoot 'lib/gstreamer-1.0.lib') -PathType Leaf)) {
+  $sdkStamp = Join-Path $SdkRoot '.still-sdk-1.28.9.complete'
+  if (!(Test-Path -LiteralPath $sdkStamp -PathType Leaf) -or !(Test-Path -LiteralPath (Join-Path $SdkRoot 'lib/gstreamer-1.0.lib') -PathType Leaf)) {
     $installer = Join-Path $cache $upstreamFile
     if (!(Test-Path -LiteralPath $installer -PathType Leaf) -or (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $upstreamHash) {
       $partial = "$installer.partial"
@@ -40,6 +41,7 @@ if (!$SdkRoot) {
       ('/DIR="' + $SdkRoot + '"'), ('/LOG="' + $setupLog + '"'))
     $setup = Start-Process -FilePath $installer -ArgumentList $setupArguments -Wait -PassThru -WindowStyle Hidden
     if ($setup.ExitCode -ne 0) {throw "Portable GStreamer installation failed. See $setupLog."}
+    Set-Content -LiteralPath $sdkStamp -Value '1.28.9' -Encoding ASCII
   }
 }
 $SdkRoot = (Resolve-Path -LiteralPath $SdkRoot).Path
@@ -49,17 +51,6 @@ foreach ($item in @('include/gstreamer-1.0/gst/gst.h','lib/gstreamer-1.0.lib','b
 }
 
 $build = (New-Item -ItemType Directory -Force -Path (Join-Path $cache "build-$PID")).FullName
-# Compile relative source names so compiler-provided file names do not embed the checkout path.
-$stagedSource = (New-Item -ItemType Directory -Path (Join-Path $build 'helper-src')).FullName
-$sourceNames = @(
-  'still-gstreamer.c', 'still-spectrum.c', 'still-spectrum.h',
-  'gst-output.c', 'gst-output.h', 'gst-media-source.c', 'gst-media-source.h',
-  'still-hifi-scan.c', 'still-hifi-scan.h', 'still-pcm-processing.c', 'still-pcm-processing.h',
-  'still-dop-guard.c', 'still-dop-guard.h', 'still-dsd-win.cpp', 'still-dsd-win.h'
-)
-foreach ($name in $sourceNames) {
-  Copy-Item -LiteralPath (Join-Path $source $name) -Destination $stagedSource
-}
 & (Join-Path $PSScriptRoot 'prepare-gstreamer-wasapi2.ps1') -CacheDirectory $cache -BuildDirectory $build
 $batch = Join-Path $build 'compile.cmd'
 @'
@@ -69,9 +60,9 @@ call "%STILL_GST_MSVC_BUILD%" || exit /b 1
 set GST_INCLUDES="/I%STILL_GST_SDK_BUILD%\include\gstreamer-1.0" "/I%STILL_GST_SDK_BUILD%\include\glib-2.0" "/I%STILL_GST_SDK_BUILD%\lib\glib-2.0\include"
 set GST_LIBS=gstreamer-1.0.lib gstaudio-1.0.lib gstbase-1.0.lib gobject-2.0.lib glib-2.0.lib ole32.lib uuid.lib
 set WASAPI2=gst-plugins-bad-1.28.9\sys\wasapi2
-cl /nologo /c /TC /std:c11 /utf-8 /W4 /WX /O2 /MD /D_CRT_SECURE_NO_WARNINGS %GST_INCLUDES% "helper-src\still-gstreamer.c" "helper-src\still-spectrum.c" "helper-src\gst-output.c" "helper-src\gst-media-source.c" "helper-src\still-hifi-scan.c" "helper-src\still-pcm-processing.c" "helper-src\still-dop-guard.c"
+cl /nologo /c /TC /std:c11 /utf-8 /W4 /WX /O2 /MD /D_CRT_SECURE_NO_WARNINGS %GST_INCLUDES% "%STILL_GST_SOURCE_BUILD%\still-gstreamer.c" "%STILL_GST_SOURCE_BUILD%\still-spectrum.c" "%STILL_GST_SOURCE_BUILD%\gst-output.c" "%STILL_GST_SOURCE_BUILD%\gst-media-source.c" "%STILL_GST_SOURCE_BUILD%\still-hifi-scan.c" "%STILL_GST_SOURCE_BUILD%\still-pcm-processing.c" "%STILL_GST_SOURCE_BUILD%\still-dop-guard.c"
 if errorlevel 1 exit /b 1
-cl /nologo /c /TP /std:c++17 /utf-8 /W4 /WX /O2 /MD /EHsc /D_CRT_SECURE_NO_WARNINGS %GST_INCLUDES% "helper-src\still-dsd-win.cpp"
+cl /nologo /c /TP /std:c++17 /utf-8 /W4 /WX /O2 /MD /EHsc /D_CRT_SECURE_NO_WARNINGS %GST_INCLUDES% "%STILL_GST_SOURCE_BUILD%\still-dsd-win.cpp"
 if errorlevel 1 exit /b 1
 link /nologo /out:still-gstreamer.exe "/LIBPATH:%STILL_GST_SDK_BUILD%\lib" still-gstreamer.obj still-spectrum.obj gst-output.obj gst-media-source.obj still-hifi-scan.obj still-pcm-processing.obj still-dop-guard.obj still-dsd-win.obj %GST_LIBS% gstapp-1.0.lib winmm.lib advapi32.lib user32.lib
 if errorlevel 1 exit /b 1
@@ -81,6 +72,7 @@ cl /nologo /TP /std:c++14 /utf-8 /W4 /WX /wd4100 /wd4244 /wd4456 /wd4457 /O2 /MD
 $buildEnvironment = @{
   STILL_GST_MSVC_BUILD = (Resolve-Path -LiteralPath $VcVars).Path
   STILL_GST_SDK_BUILD = $SdkRoot
+  STILL_GST_SOURCE_BUILD = $source
 }
 $previous = @{}
 foreach ($key in $buildEnvironment.Keys) {
@@ -102,22 +94,46 @@ if ($BuildOnly) {
   return
 }
 
-foreach ($folder in @('bin','lib/gstreamer-1.0','libexec/gstreamer-1.0','share')) {
-  New-Item -ItemType Directory -Force -Path (Join-Path $runtime $folder) | Out-Null
-}
-Get-ChildItem -LiteralPath (Join-Path $SdkRoot 'bin') -File -Filter '*.dll' | Copy-Item -Destination (Join-Path $runtime 'bin') -Force
-Get-ChildItem -LiteralPath (Join-Path $SdkRoot 'bin') -File -Filter 'gspawn-win*-helper*.exe' | Copy-Item -Destination (Join-Path $runtime 'bin') -Force
-$pluginDestination = Join-Path $runtime 'lib/gstreamer-1.0'
-Get-ChildItem -LiteralPath (Join-Path $SdkRoot 'lib/gstreamer-1.0') -File -Filter '*.dll' |
-  Where-Object Name -NE 'gstwasapi2.dll' | Copy-Item -Destination $pluginDestination -Force
-Copy-Item -LiteralPath (Join-Path $build 'gstwasapi2.dll') -Destination $pluginDestination -Force
-Copy-Item -LiteralPath (Join-Path $SdkRoot 'libexec/gstreamer-1.0/gst-plugin-scanner.exe') -Destination (Join-Path $runtime 'libexec/gstreamer-1.0') -Force
-foreach ($folder in @('licenses','gstreamer-1.0')) {
-  Copy-Item -LiteralPath (Join-Path $SdkRoot "share/$folder") -Destination (Join-Path $runtime 'share') -Recurse -Force
-}
-Copy-Item -LiteralPath (Join-Path $SdkRoot 'share/versions.txt') -Destination (Join-Path $runtime 'share') -Force
+$runtimeStaging = "$runtime.staging-$PID"
+try {
+  foreach ($folder in @('bin','lib/gstreamer-1.0','libexec/gstreamer-1.0','share')) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $runtimeStaging $folder) | Out-Null
+  }
+  Get-ChildItem -LiteralPath (Join-Path $SdkRoot 'bin') -File -Filter '*.dll' | Copy-Item -Destination (Join-Path $runtimeStaging 'bin') -Force
+  Get-ChildItem -LiteralPath (Join-Path $SdkRoot 'bin') -File -Filter 'gspawn-win*-helper*.exe' | Copy-Item -Destination (Join-Path $runtimeStaging 'bin') -Force
+  $pluginDestination = Join-Path $runtimeStaging 'lib/gstreamer-1.0'
+  Get-ChildItem -LiteralPath (Join-Path $SdkRoot 'lib/gstreamer-1.0') -File -Filter '*.dll' |
+    Where-Object Name -NE 'gstwasapi2.dll' | Copy-Item -Destination $pluginDestination -Force
+  Copy-Item -LiteralPath (Join-Path $build 'gstwasapi2.dll') -Destination $pluginDestination -Force
+  Copy-Item -LiteralPath (Join-Path $SdkRoot 'libexec/gstreamer-1.0/gst-plugin-scanner.exe') -Destination (Join-Path $runtimeStaging 'libexec/gstreamer-1.0') -Force
+  foreach ($folder in @('licenses','gstreamer-1.0')) {
+    Copy-Item -LiteralPath (Join-Path $SdkRoot "share/$folder") -Destination (Join-Path $runtimeStaging 'share') -Recurse -Force
+  }
+  Copy-Item -LiteralPath (Join-Path $SdkRoot 'share/versions.txt') -Destination (Join-Path $runtimeStaging 'share') -Force
 
-New-Item -ItemType Directory -Force -Path $helper | Out-Null
-Copy-Item -LiteralPath (Join-Path $build 'still-gstreamer.exe') -Destination $helper -Force
-Write-Output "Windows helper: $(Join-Path $helper 'still-gstreamer.exe')"
-Write-Output "Private GStreamer runtime: $runtime"
+  $runtimeBackup = "$runtime.previous-$PID"
+  if (Test-Path -LiteralPath $runtime) {
+    Move-Item -LiteralPath $runtime -Destination $runtimeBackup -Force
+  }
+  try {
+    Move-Item -LiteralPath $runtimeStaging -Destination $runtime -Force
+  } catch {
+    if (Test-Path -LiteralPath $runtimeBackup) {
+      Move-Item -LiteralPath $runtimeBackup -Destination $runtime -Force
+    }
+    throw
+  }
+  if (Test-Path -LiteralPath $runtimeBackup) {
+    Remove-Item -LiteralPath $runtimeBackup -Recurse -Force -ErrorAction SilentlyContinue
+  }
+
+  New-Item -ItemType Directory -Force -Path $helper | Out-Null
+  Copy-Item -LiteralPath (Join-Path $build 'still-gstreamer.exe') -Destination $helper -Force
+  Write-Output "Windows helper: $(Join-Path $helper 'still-gstreamer.exe')"
+  Write-Output "Private GStreamer runtime: $runtime"
+} finally {
+  if (Test-Path -LiteralPath $runtimeStaging) {
+    Remove-Item -LiteralPath $runtimeStaging -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  Remove-Item -LiteralPath $build -Recurse -Force -ErrorAction SilentlyContinue
+}

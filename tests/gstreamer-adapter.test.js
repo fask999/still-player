@@ -469,6 +469,153 @@ test('overlapping volume commands save the gain in native acknowledgement order'
   assert.deepEqual(await read(), {version: 1, volume: 0.5});
 });
 
+test('coordinator volume changes do not cancel a track lookup', async t => {
+  const lookup = delayed(), entered = delayed();
+  const {service, native} = await fixture(t, {resolveLocation: async location => {
+    if (location.path === OTHER) {entered.resolve(); await lookup.promise;}
+    return {path: location.path, startNs: 0, stopNs: -1};
+  }});
+  const coordinator = createPlaybackCoordinator({engines: {local: service}, preemptPreview: () => ({released: true})});
+  t.after(() => coordinator.close());
+  await coordinator.play({input: [AUDIO]});
+  const switching = coordinator.play({input: [OTHER]});
+  switching.catch(() => {});
+  const generation = coordinator.currentGeneration();
+  await entered.promise;
+  try {
+    assert.equal((await coordinator.command('setVolume', 0.35)).volume, 0.35);
+  } finally {lookup.resolve();}
+  assert.equal((await switching).currentTrack.path, OTHER);
+  const state = await coordinator.getState();
+  assert.deepEqual([state.state, state.currentTrack.path, state.volume, state.generation], ['playing', OTHER, 0.35, generation]);
+  assert.deepEqual(native.opens().map(({args}) => [fileURLToPath(decode(args[1])), args[5]]), [[AUDIO, '1'], [OTHER, '0.35']]);
+});
+
+test('coordinator volume changes wait for a dispatched open without cancelling it', async t => {
+  const deferred = delayed();
+  const native = ownedChild({onCommand({row, normal}) {
+    if (row.name !== 'open' || fileURLToPath(decode(row.args[1])) !== OTHER) return false;
+    deferred.resolve(normal);
+    return true;
+  }});
+  const {service} = await fixture(t, {native});
+  const coordinator = createPlaybackCoordinator({engines: {local: service}, preemptPreview: () => ({released: true})});
+  t.after(() => coordinator.close());
+  await coordinator.play({input: [AUDIO]});
+  const switching = coordinator.play({input: [OTHER]});
+  switching.catch(() => {});
+  const generation = coordinator.currentGeneration();
+  const acknowledge = await deferred.promise;
+  const changing = coordinator.command('setVolume', 0.4);
+  changing.catch(() => {});
+  try {
+    await turn();
+    assert.equal(native.commands.some(({name}) => name === 'volume'), false);
+  } finally {acknowledge();}
+  const [opened, changed] = await Promise.all([switching, changing]);
+  assert.equal(opened.currentTrack.path, OTHER);
+  assert.deepEqual([changed.state, changed.currentTrack.path, changed.volume, changed.generation], ['playing', OTHER, 0.4, generation]);
+  const writes = native.commands.filter(({name}) => ['open', 'volume', 'stop'].includes(name));
+  assert.deepEqual(writes.map(({name}) => name), ['open', 'open', 'volume']);
+  assert.deepEqual(writes.at(-1).args, ['0.4']);
+});
+
+test('R1: play delayed by ABX release does not cancel a newer mute waiting on native gain', async t => {
+  const firstGain = delayed(), playRelease = delayed(), muteRelease = delayed();
+  const native = ownedChild({onCommand({row, normal}) {
+    if (row.name !== 'volume' || row.args[0] !== '0.3') return false;
+    firstGain.resolve(normal);
+    return true;
+  }});
+  let locatingOther = false;
+  const {service, dataDir} = await fixture(t, {native, resolveLocation: location => {
+    if (location.path === OTHER) locatingOther = true;
+    return {path: location.path, startNs: 0, stopNs: -1};
+  }});
+  const releases = [], released = {released: true};
+  const coordinator = createPlaybackCoordinator({engines: {local: service}, preemptPreview: () => releases.shift()?.promise ?? released});
+  t.after(() => coordinator.close());
+
+  await coordinator.play({input: [AUDIO]});
+  const cancelled = assert.rejects(coordinator.command('setVolume', 0.3), {code: 'STILL_CANCELLED'});
+  cancelled.catch(() => {});
+  const acknowledge = await firstGain.promise;
+  releases.push(playRelease, muteRelease);
+  const switching = coordinator.play({input: [OTHER]});
+  switching.catch(() => {});
+  const muting = coordinator.command('setVolume', 0);
+  muting.catch(() => {});
+  const gains = () => native.commands.filter(({name}) => name === 'volume').map(({args}) => args);
+  try {
+    await until(() => releases.length === 0);
+    muteRelease.resolve(released);
+    await turn(); // Let mute queue behind the held acknowledgement before play can enter the adapter.
+    playRelease.resolve(released);
+    await until(() => locatingOther);
+    assert.deepEqual(gains(), [['0.3']]);
+  } finally {
+    muteRelease.resolve(released);
+    playRelease.resolve(released);
+    acknowledge();
+  }
+
+  await cancelled;
+  assert.equal((await switching).currentTrack.path, OTHER);
+  assert.equal((await muting).volume, 0);
+  const state = await service.getState();
+  assert.deepEqual([state.state, state.currentTrack.path, state.volume], ['playing', OTHER, 0]);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(dataDir, 'gstreamer-volume.json'), 'utf8')), {version: 1, volume: 0});
+  assert.deepEqual(gains(), [['0.3'], ['0']]);
+});
+
+test('a stale adapter command cannot cancel an in-progress open', async t => {
+  const pending = delayed();
+  const native = ownedChild({onCommand({row, normal}) {
+    if (row.name !== 'open') return false;
+    pending.resolve(normal);
+    return true;
+  }});
+  const {service} = await fixture(t, {native});
+  const opening = service.play([OTHER]);
+  opening.catch(() => {});
+  const acknowledge = await pending.promise;
+  try {
+    await assert.rejects(service.stop({signal: AbortSignal.abort()}), {code: 'STILL_CANCELLED'});
+  } finally {acknowledge();}
+  assert.equal((await opening).state, 'playing');
+  assert.equal(native.commands.some(({name}) => name === 'stop'), false);
+});
+
+test('coordinator volume requires ABX release and shutdown waits for an in-flight gain acknowledgement', async t => {
+  const pending = delayed();
+  const native = ownedChild({onCommand({row, normal}) {
+    if (row.name !== 'volume') return false;
+    pending.resolve(normal);
+    return true;
+  }});
+  const {service, dataDir} = await fixture(t, {native});
+  let released = true;
+  const coordinator = createPlaybackCoordinator({engines: {local: service}, preemptPreview: () => ({released})});
+  t.after(() => coordinator.close());
+  await coordinator.play({input: [AUDIO]});
+  released = false;
+  await assert.rejects(coordinator.command('setVolume', 0.25), {code: 'ABX_RELEASE_UNVERIFIED'});
+  assert.equal(native.commands.some(({name}) => name === 'volume'), false);
+
+  released = true;
+  const cancelled = assert.rejects(coordinator.command('setVolume', 0.5), {code: 'STILL_CANCELLED'});
+  const acknowledge = await pending.promise;
+  let drained = false;
+  const shutdown = coordinator.close().then(() => {drained = true;});
+  try {
+    await cancelled;
+    await turn();
+    assert.equal(drained, false);
+  } finally {acknowledge();}
+  await shutdown;
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(dataDir, 'gstreamer-volume.json'), 'utf8')), {version: 1, volume: 0.5});
+});
+
 test('invalid local volume preferences preserve the initial gain without rewriting the file', async t => {
   const {create, dataDir, native} = await fixture(t);
   const file = path.join(dataDir, 'gstreamer-volume.json');

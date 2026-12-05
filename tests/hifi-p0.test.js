@@ -302,7 +302,7 @@ async function nativeCapture(t, title) {
   const records = [], commands = [];
   let stderr = '', id = 0, localError, exit;
   const options = {cwd: dir, windowsHide: true, env: {...process.env, GST_DEBUG_NO_COLOR: '1', GST_DEBUG: 'still-native:4'}};
-  const child = spawn(executable, ['--test-exclusive-audio-capture', path.basename(capture)], options);
+  const child = spawn(executable, ['--test-exclusive-audio-capture', capture], options);
   child.on('error', error => {localError = error;});
   child.stdin.on('error', error => {localError = error;});
   child.stderr.setEncoding('utf8').on('data', value => {stderr += value;});
@@ -481,7 +481,7 @@ test('offline native corpus retains same-rate WAV, CUE and FLAC frames and reope
       assert.deepEqual(host.records.filter(row => row.event === 'transition' && row.token > token && row.token <= token + 2)
         .map(row => row.token), [token + 1, token + 2]);
     }
-    const cue = manifest.cases['same-source-cue'];
+    const cue = manifest.cases['dx5-same-cue'];
     await input('m441-cue');
     const [head, ...rest] = cue.tracks;
     const plan = rest.map((item, index) => [51 + index, item.startNs, item.stopNs].join(':')).join(',');
@@ -505,7 +505,7 @@ test('normal library IPC drives both mixed-rate EOS reopens through the offline 
         const local = createGStreamerService({dataDir: dir, executable, async resolveLocation(track) {
           return {path: track.path, startNs: 0, stopNs: -1, witness: Buffer.from(await witness(track.path), 'base64').toString()};
         }, spawnImpl(binary, _args, options) {
-          const child = spawn(binary, ['--test-exclusive-audio-capture', path.basename(target)], {...options, cwd: dir});
+          const child = spawn(binary, ['--test-exclusive-audio-capture', target], options);
           child.stderr.setEncoding('utf8').on('data', value => {stderr += value;});
           createInterface({input: child.stdout}).on('line', line => {
             try {

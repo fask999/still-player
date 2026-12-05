@@ -69,9 +69,10 @@ function validateSmokePlan(plan) {
     return {...step};
   });
 }
-async function runDesktopSmoke({mainWindow, dataDir, version, getState, getActualState, simulatedUIFixture = false, diagnostics, plan = DEFAULT_SMOKE_PLAN}) {
+async function runDesktopSmoke({mainWindow, dataDir, version, getState, getActualState, simulatedUIFixture = false, diagnostics, getDiagnostics, plan = DEFAULT_SMOKE_PLAN}) {
+  const readDiagnostics = () => typeof getDiagnostics === 'function' ? getDiagnostics() : (Array.isArray(diagnostics) ? diagnostics : []);
   const productMinimumWindow = mainWindow.getMinimumSize();
-  const report = {started: true, version, simulatedUIFixture, productMinimumWindow, sandbox: true, contextIsolation: true, readOnlyIPC: true, steps: [], screenshots: [], diagnostics};
+  const report = {started: true, version, simulatedUIFixture, productMinimumWindow, sandbox: true, contextIsolation: true, readOnlyIPC: true, steps: [], screenshots: [], diagnostics: readDiagnostics()};
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const execute = source => mainWindow.webContents.executeJavaScript(source);
   const capture = async name => {
@@ -158,8 +159,9 @@ async function runDesktopSmoke({mainWindow, dataDir, version, getState, getActua
     report.player = await getState();
     if (getActualState) report.actualPlayer = await getActualState();
     await capture('desktop-smoke');
-    report.passed = !diagnostics.some(item => item.level === 'error') && !report.dom.missingImages.length && !report.screenshots.some(item => item.horizontalOverflow);
-  } catch (error) {report.error = error.message; report.passed = false; await capture('desktop-smoke-failed').catch(() => {});}
+    report.diagnostics = readDiagnostics();
+    report.passed = !report.diagnostics.some(item => item.level === 'error') && !report.dom.missingImages.length && !report.screenshots.some(item => item.horizontalOverflow);
+  } catch (error) {report.diagnostics = readDiagnostics(); report.error = error.message; report.passed = false; await capture('desktop-smoke-failed').catch(() => {});}
   report.completedAt = new Date().toISOString();
   await fs.writeFile(path.join(dataDir, 'desktop-smoke.json'), JSON.stringify(report, null, 2));
   return report;

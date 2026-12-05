@@ -1,5 +1,6 @@
 'use strict';
 
+const {createHash} = require('node:crypto');
 
 const SETTINGS_VERSION = 1;
 const RESAMPLE_QUALITY = 10;
@@ -7,8 +8,7 @@ const MIN_TARGET_LUFS = -80;
 const MAX_TARGET_LUFS = -5;
 const MIN_PEAK_DBTP = -20;
 const PEAK_MEASUREMENT_MARGIN_DB = 0.3;
-// Reserve four times the maximum 1.5-LSB quantizer error. Eight bits is the
-// lowest PCM candidate the P0 transport can actually open.
+// PCM v1 must match QUANTIZATION_MARGIN in still-pcm-processing.c.
 const QUANTIZATION_MARGIN = 6 / 128;
 const defaultLoudness = Object.freeze({mode: 'off', targetLufs: -18, truePeakDbtp: -1});
 const rateModes = new Set(['off', 'follow', 'fixed']);
@@ -158,7 +158,7 @@ function resolvePcmPolicy({preferences, deviceId, sourceRate, transport = 'pcm',
   if (hasEvidence) {
     const {integratedLufs, truePeakDbtp: inputTruePeakDbtp} = measurement;
     const requestedGainDb = targetLufs - integratedLufs;
-    const protectedPeak = amplitude(truePeakDbtp - PEAK_MEASUREMENT_MARGIN_DB) - QUANTIZATION_MARGIN;
+    const protectedPeak = Math.max(1e-9, amplitude(truePeakDbtp - PEAK_MEASUREMENT_MARGIN_DB) - QUANTIZATION_MARGIN);
     const peakGainDb = decibels(protectedPeak) - inputTruePeakDbtp;
     const gainDb = Math.min(requestedGainDb, peakGainDb);
     loudness = {...loudness, status: 'planned', integratedLufs, inputTruePeakDbtp, requestedGainDb, gainDb,

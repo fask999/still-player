@@ -1,0 +1,632 @@
+'use strict';
+
+(() => {
+  const rateFmt = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 3});
+  const pctFmt = new Intl.NumberFormat('zh-CN', {style: 'percent', maximumFractionDigits: 1});
+  const MODE_LABELS = Object.freeze({
+    default: '系统共享输出',
+    'wasapi-exclusive': 'WASAPI 独占',
+    'alsa-hw': 'ALSA 硬件直通'
+  });
+
+  function formatRate(hz) {
+    const n = Number(hz);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    return `${rateFmt.format(n / 1000)} kHz`;
+  }
+
+  function formatPcmShort(pcm) {
+    if (!pcm) return '未知';
+    const rate = formatRate(pcm.sampleRate);
+    const bits = Number.isFinite(pcm.bitsPerSample) && pcm.bitsPerSample > 0 ? `${pcm.bitsPerSample}-bit` : '';
+    const container = Number.isFinite(pcm.containerBits) && pcm.containerBits > 0 && pcm.containerBits !== pcm.bitsPerSample
+      ? `(${pcm.containerBits}b容器)` : '';
+    const ch = Number.isFinite(pcm.channels) && pcm.channels > 0 ? `${pcm.channels}ch` : '';
+    return [pcm.format, rate, bits + container, ch].filter(Boolean).join(' · ') || '未知';
+  }
+
+  function formatTrackBadge(track) {
+    if (!track) return {label: '', kind: ''};
+    const codec = typeof track.codec === 'string' ? track.codec.trim().toUpperCase() : '';
+    const rate = Number(track.sampleRate) || 0;
+    const bits = Number(track.bitsPerSample) || 0;
+    const isDsd = /DSD|DSF|DFF/i.test(codec) || rate >= 2822400;
+    const isCue = track.source === 'cue' || /\.cue$/i.test(String(track.path || '')) || Number.isInteger(track.subsong) && track.subsong > 0;
+    if (isDsd) {
+      const mult = rate >= 2822400 ? Math.round(rate / 44100) : 64;
+      return {label: `DSD${mult}`, kind: 'dsd'};
+    }
+    const isHiRes = bits > 16 || rate > 48000;
+    const rateShort = rate > 0 ? `${rate % 1000 === 0 ? Math.round(rate / 1000) : (rate / 1000).toFixed(1)}k` : '';
+    const pcmPart = [bits > 0 ? `${bits}b` : '', rateShort].filter(Boolean).join('/');
+    if (isHiRes) return {label: [codec || 'PCM', pcmPart].filter(Boolean).join(' '), kind: 'hires'};
+    if (isCue) return {label: ['CUE', pcmPart || codec].filter(Boolean).join(' '), kind: 'cue'};
+    const fallback = [codec, pcmPart].filter(Boolean).join(' ');
+    return {label: fallback, kind: fallback ? 'std' : ''};
+  }
+
+  function classifySignalPath(player, track) {
+    const active = Boolean(player && player.source === 'local' && player.available === true &&
+      ['playing', 'paused'].includes(player.state) && player.stale !== true && player.controlUncertain !== true);
+    if (!active) {
+      return {quality: 'idle', pill: '', headline: '待命', subtitle: '', bitPerfectVolume: false};
+    }
+    const transport = player.dsdTransport || null;
+    const submitted = player.submittedSignalPath || null;
+    const submission = submitted?.submission || null;
+    const processing = player.pcmProcessing || null;
+    const planned = player.pcmPolicy || null;
+    const decoded = player.signalPath?.source || submitted?.source || null;
+    const codec = (track?.codec || decoded?.format || '').toString().trim().toUpperCase();
+    const rate = formatRate(decoded?.sampleRate || track?.sampleRate);
+    const bits = decoded?.bitsPerSample || track?.bitsPerSample || 0;
+    const shortSpec = [codec, bits ? `${bits}b` : '', rate ? rate.replace(' kHz', 'k') : ''].filter(Boolean).join(' ');
+
+    if (transport) {
+      const routeLabel = transport.route === 'dop' ? '独占 DoP' : '原生 ASIO';
+      const dsdRate = transport.bitRate ? `DSD${Math.max(64, Math.round(Number(transport.bitRate) / 44100))}` : 'DSD';
+      return {
+        quality: 'dsd',
+        pill: `${dsdRate} · ${routeLabel}`,
+        headline: `${dsdRate} 直通传输 · ${routeLabel}`,
+        subtitle: transport.route === 'dop'
+          ? `DoP 载波 ${formatRate(transport.endpointRate)} · ${transport.validBits}/${transport.containerBits}-bit`
+          : `原生 ASIO · ${transport.callbackBufferFrames} 采样/回调`,
+        bitPerfectVolume: true
+      };
+    }
+
+    const mode = submitted?.mode || player.output?.mode || player.signalPath?.mode || 'default';
+    const modeLabel = MODE_LABELS[mode] || '本地输出';
+    const isExclusive = mode === 'wasapi-exclusive' || mode === 'alsa-hw';
+    const clipped = processing && processing.outputOverFullScaleSamples && processing.outputOverFullScaleSamples !== '0';
+    const narrowed = submitted && submitted.precisionLoss && submitted.precisionLoss !== 'none';
+    const srcApplied = Boolean(processing?.srcApplied);
+    const loudnessApplied = Boolean(planned?.loudness?.status === 'planned' && processing && processing.processedFrames !== '0');
+    const unityGain = Boolean(submission && !submission.silent && !submission.gainRamp && submission.gainLast === 1 && submission.gainFirst === 1);
+    const noDither = !submission || submission.tpdfSamples === '0';
+
+    if (clipped || narrowed) {
+      return {
+        quality: 'warn',
+        pill: `${shortSpec || 'PCM'} · ${clipped ? '检测到削波' : '精度调整'}`,
+        headline: clipped ? '应用输出存在超满幅样本' : '端点有效位深已适配调整',
+        subtitle: `${modeLabel} · ${formatPcmShort(submitted?.hardware || submitted?.output || decoded)}`,
+        bitPerfectVolume: false
+      };
+    }
+
+    const unmodifiedSamples = Boolean(submitted && unityGain && noDither && !srcApplied && !loudnessApplied);
+
+    if (isExclusive && unmodifiedSamples) {
+      const shortMode = mode === 'wasapi-exclusive' ? '独占' : modeLabel;
+      return {
+        quality: 'bitperfect',
+        pill: `${shortSpec || 'PCM'} · ${shortMode} · Bit-Perfect`,
+        headline: 'Bit-Perfect',
+        subtitle: modeLabel,
+        bitPerfectVolume: true
+      };
+    }
+
+    if (isExclusive) {
+      const dspTags = [];
+      if (srcApplied) dspTags.push(`SRC ${formatRate(processing.outputRate)}`);
+      if (loudnessApplied) dspTags.push(`${planned.loudness.gainDb.toFixed(1)} dB`);
+      if (submission && !unityGain) {
+        dspTags.push(
+          submission.silent
+            ? '0%'
+            : submission.gainRamp
+              ? `${pctFmt.format(submission.gainFirst)} → ${pctFmt.format(submission.gainLast)}`
+              : pctFmt.format(submission.gainLast)
+        );
+      }
+      if (submission && !noDither) dspTags.push('TPDF');
+      return {
+        quality: 'src',
+        pill: `${shortSpec || 'PCM'} · ${modeLabel}${dspTags.length ? ' · ' + dspTags[0] : ''}`,
+        headline: modeLabel,
+        subtitle: dspTags.join(' · '),
+        bitPerfectVolume: false
+      };
+    }
+
+    return {
+      quality: 'shared',
+      pill: `${shortSpec || 'PCM'} · ${modeLabel}`,
+      headline: modeLabel,
+      subtitle: '',
+      bitPerfectVolume: false
+    };
+  }
+
+  function createDrawer({app, extensions}) {
+    const {$, node, icon, button, clean, time, invoke, notify} = app;
+    const lifecycle = typeof AbortController === 'function' ? new AbortController() : null;
+    const opts = lifecycle ? {signal: lifecycle.signal} : undefined;
+    let open = false;
+    let activeTab = 'queue';
+    let inspectedTrack = null;
+    let refreshToken = 0;
+    let returnFocus = null;
+    let liveLyricText = '';
+
+    function drawerEl() { return $('stillDrawer'); }
+    function bodyEl() { return $('drawerBody'); }
+
+    function syncTabButtons() {
+      for (const tabId of ['queue', 'signal', 'inspector']) {
+        const btn = $(`drawerTab${tabId[0].toUpperCase()}${tabId.slice(1)}`);
+        if (!btn) continue;
+        const active = activeTab === tabId;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', String(active));
+      }
+      $('footerQueueButton')?.classList.toggle('is-active', open && activeTab === 'queue');
+      $('signalPathPill')?.classList.toggle('is-active', open && activeTab === 'signal');
+    }
+
+    function close(restore = false) {
+      if (!open) return;
+      open = false;
+      refreshToken++;
+      const el = drawerEl();
+      if (el) el.hidden = true;
+      const body = bodyEl();
+      if (body) app.clearContent(body);
+      syncTabButtons();
+      const target = restore ? returnFocus : null;
+      returnFocus = null;
+      if (target && target.isConnected && typeof target.focus === 'function') target.focus({preventScroll: true});
+    }
+
+    function openDrawer(tab = 'queue', {track = null, trigger = null} = {}) {
+      const el = drawerEl();
+      if (!el) return;
+      if (tab === 'inspector' && track) inspectedTrack = track;
+      if (!open) {
+        returnFocus = trigger || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      }
+      open = true;
+      activeTab = ['queue', 'signal', 'inspector'].includes(tab) ? tab : 'queue';
+      el.hidden = false;
+      syncTabButtons();
+      void renderActiveTab();
+    }
+
+    function toggleDrawer(tab = 'queue', options = {}) {
+      if (open && activeTab === tab) close(true);
+      else openDrawer(tab, options);
+    }
+
+    function currentTrack() {
+      const player = app.state.player;
+      const stored = app.getTrack(player.currentTrackId);
+      if (stored && player.currentTrack) return {...player.currentTrack, ...stored};
+      return stored || player.currentTrack || null;
+    }
+
+    function renderSignalNode(title, value, sub, tag = '', stateName = 'default') {
+      const card = node('div', 'signal-node');
+      card.dataset.state = stateName;
+      const head = node('div', 'signal-node-head');
+      head.append(node('span', 'signal-node-title', title));
+      if (tag) head.append(node('span', 'signal-node-tag', tag));
+      card.append(head, node('div', 'signal-node-value', value));
+      if (sub) card.append(node('div', 'signal-node-sub', sub));
+      return card;
+    }
+
+    function renderSignalTab(body) {
+      const player = app.state.player;
+      const track = currentTrack();
+      const summary = classifySignalPath(player, track);
+      const banner = node('div', 'signal-chain-banner');
+      banner.dataset.quality = summary.quality;
+      const copy = node('div', 'signal-banner-copy');
+      copy.append(node('strong', '', summary.headline));
+      if (summary.subtitle) copy.append(node('small', '', summary.subtitle));
+      banner.append(node('span', 'signal-banner-orb'), copy);
+      body.append(banner);
+
+      const submitted = player.submittedSignalPath || null;
+      const submission = submitted?.submission || null;
+      const transport = player.dsdTransport || null;
+      const processing = player.pcmProcessing || null;
+      const planned = player.pcmPolicy || null;
+      const decoded = player.signalPath?.source || submitted?.source || null;
+      const isPlayingLocal = summary.quality !== 'idle';
+
+      const chain = node('div', 'signal-nodes');
+      // 1. Source file
+      const fileSpec = track
+        ? [track.codec, formatRate(track.sampleRate), track.bitsPerSample ? `${track.bitsPerSample}-bit` : '', track.channels ? `${track.channels}ch` : ''].filter(Boolean).join(' · ') || '—'
+        : '—';
+      chain.append(renderSignalNode('源音频', fileSpec, '', track?.codec ? String(track.codec).toUpperCase() : '', isPlayingLocal ? 'bitperfect' : 'muted'));
+
+      // 2. Decoder
+      const decText = transport
+        ? `${transport.source || 'DSD'} · ${transport.bitRate ? `${rateFmt.format(Number(transport.bitRate) / 1000)} kbit/s` : '直通'}`
+        : isPlayingLocal ? formatPcmShort(decoded) : '—';
+      chain.append(renderSignalNode('解码', decText, '', transport ? 'DSD' : 'PCM', transport ? 'dsd' : isPlayingLocal ? 'bitperfect' : 'muted'));
+
+      // 3. Application DSP (SRC + Loudness + True Peak)
+      let dspText = '直通';
+      let dspSub = '';
+      let dspState = isPlayingLocal ? 'bitperfect' : 'muted';
+      let dspTag = 'BYPASS';
+      if (transport) {
+        dspText = 'DSD 直通';
+        dspState = 'dsd';
+        dspTag = 'DIRECT';
+      } else if (isPlayingLocal) {
+        const parts = [];
+        if (processing?.srcApplied) {
+          parts.push(`SRC ${formatRate(processing.sourceRate)} → ${formatRate(processing.outputRate)}`);
+          dspState = 'src';
+          dspTag = 'SRC Q10';
+        }
+        const loud = planned?.loudness;
+        if (loud?.status === 'planned' && processing && processing.processedFrames !== '0') {
+          parts.push(`${loud.gainDb.toFixed(2)} dB (${loud.integratedLufs.toFixed(1)} LUFS)`);
+          dspState = 'src';
+          dspTag = dspTag === 'BYPASS' ? 'LUFS' : 'SRC+LUFS';
+        }
+        if (parts.length) {
+          dspText = parts.join(' · ');
+          const clipCount = processing?.outputOverFullScaleSamples ?? '0';
+          if (clipCount !== '0') {
+            dspSub = `超满幅 ${clipCount}`;
+            dspState = 'warn';
+          }
+        }
+      }
+      chain.append(renderSignalNode('DSP', dspText, dspSub, dspTag, dspState));
+
+      // 4. Digital Volume & TPDF Dither
+      let volText = '—';
+      let volSub = '';
+      let volState = 'muted';
+      let volTag = '';
+      if (transport) {
+        volText = '100% 直通';
+        volState = 'dsd';
+        volTag = 'DIRECT';
+      } else if (submission) {
+        const noDither = submission.tpdfSamples === '0';
+        if (submission.silent) {
+          volText = '0%';
+          volState = 'muted';
+          volTag = 'MUTE';
+        } else if (!submission.gainRamp && submission.gainLast === 1 && submission.gainFirst === 1 && noDither) {
+          volText = '100% 直通';
+          volState = 'bitperfect';
+          volTag = '100%';
+        } else {
+          volText = submission.gainRamp
+            ? `${pctFmt.format(submission.gainFirst)} → ${pctFmt.format(submission.gainLast)}`
+            : pctFmt.format(submission.gainLast);
+          volState = 'src';
+          volTag = !submission.gainRamp && submission.gainLast === 1 && submission.gainFirst === 1 ? 'DITHER' : 'GAIN';
+        }
+        if (submission.tpdfSamples && submission.tpdfSamples !== '0') {
+          volSub = `TPDF ${submission.tpdfSamples}`;
+        }
+      } else if (isPlayingLocal) {
+        volText = Number.isFinite(player.volume) ? `${Math.round(player.volume * 100)}%` : '系统';
+      }
+      chain.append(renderSignalNode('音量', volText, volSub, volTag, volState));
+
+      // 5. Driver Endpoint Submission
+      let endText = '—';
+      let endSub = '';
+      let endState = 'muted';
+      let endTag = '';
+      if (transport) {
+        endText = transport.route === 'dop'
+          ? `DoP · ${formatRate(transport.endpointRate)} (${transport.validBits}/${transport.containerBits}b)`
+          : `ASIO · ${transport.callbackBufferFrames} 帧`;
+        endState = 'dsd';
+        endTag = transport.route.toUpperCase();
+      } else if (submitted) {
+        const lossMap = {
+          'integer-narrowing': '有效位减少',
+          'float-narrowing': '浮点精度降低',
+          'float-to-integer': '浮点转整数'
+        };
+        endText = `${MODE_LABELS[submitted.mode] || submitted.mode} · ${formatPcmShort(submitted.hardware || submitted.output)}`;
+        endSub = lossMap[submitted.precisionLoss] || '';
+        endState = submitted.precisionLoss === 'none' ? 'bitperfect' : 'warn';
+        endTag = submitted.mode === 'wasapi-exclusive' ? 'EXCLUS' : submitted.mode === 'alsa-hw' ? 'ALSA' : 'SHARED';
+      } else if (isPlayingLocal) {
+        const outputName = extensions.features?.getAudioOutputLabel?.() || app.state.sources.local?.outputConnection?.output?.name || '默认输出';
+        endText = `${MODE_LABELS[player.output?.mode] || '共享'} · ${outputName}`;
+      }
+      chain.append(renderSignalNode('端点', endText, endSub, endTag, endState));
+      body.append(chain);
+
+      const actions = node('div', 'drawer-footer-actions');
+      actions.append(
+        button('音频设置', 'button', () => extensions.features?.showAudioSettings?.('audio'), 'output'),
+        button('实验室', 'button', () => {
+          close(false);
+          app.setView?.('lab');
+          if (track) extensions.hifiLab?.analyzeTrack?.(track);
+        }, 'lab')
+      );
+      body.append(actions);
+    }
+
+    async function renderQueueTab(body, token) {
+      const [queueRes, contextRes] = await Promise.all([
+        invoke('queue:list', {}, {quiet: true}),
+        invoke('player:context', {source: 'local'}, {quiet: true})
+      ]);
+      if (!open || activeTab !== 'queue' || token !== refreshToken) return;
+      app.clearContent(body);
+
+      // Section 1: Temporary Up-Next Queue
+      const qHeader = node('div', 'drawer-section-title');
+      const qItems = Array.isArray(queueRes?.items) ? queueRes.items : [];
+      const renderedToken = typeof queueRes?.selectionToken === 'string' ? queueRes.selectionToken : '';
+      qHeader.append(node('span', '', `插播 (${qItems.length})`));
+      if (qItems.length) {
+        qHeader.append(button('清空', 'text-button', async () => {
+          const cleared = await invoke('queue:clear');
+          if (cleared && open && activeTab === 'queue') void renderActiveTab();
+        }));
+      }
+      body.append(qHeader);
+
+      if (!qItems.length) {
+        body.append(node('p', 'dialog-note', '队列为空'));
+      } else {
+        qItems.forEach((item, index) => {
+          const row = node('div', 'queue-item');
+          const art = node('span', 'queue-cover');
+          const stored = item.trackId ? app.getTrack(item.trackId) : null;
+          app.cover(art, app.coverUrl(stored || item));
+          const copy = node('span', 'list-copy');
+          copy.append(node('strong', '', clean(item.title, '未知标题')), node('small', '', clean(item.artist, '未知艺术家')));
+          const remove = button('', 'row-action', async () => {
+            try {
+              await invoke('queue:remove', {index: item.index ?? index, selectionToken: renderedToken});
+            } finally {
+              if (open && activeTab === 'queue') void renderActiveTab();
+            }
+          }, 'close');
+          remove.setAttribute('aria-label', `从队列移除 ${clean(item.title, '未知标题')}`);
+          row.append(art, copy, remove);
+          body.append(row);
+        });
+      }
+
+      // Section 2: Current Playing Context
+      const ctxItems = contextRes?.status === 'ready' && Array.isArray(contextRes.items) ? contextRes.items : [];
+      const cHeader = node('div', 'drawer-section-title');
+      cHeader.append(node('span', '', `当前播放上下文 (${ctxItems.length})`));
+      body.append(cHeader);
+
+      if (!ctxItems.length) {
+        body.append(node('p', 'dialog-note', '暂无正在进行的播放列表上下文。'));
+        return;
+      }
+
+      const selectable = contextRes.capabilities?.select === true && typeof contextRes.selectionToken === 'string' &&
+        contextRes.selectionToken.length > 0 && contextRes.generation === app.state.player.generation;
+
+      const maxWindow = 120;
+      let startIdx = 0;
+      if (ctxItems.length > maxWindow && Number.isSafeInteger(contextRes.currentIndex)) {
+        const pos = ctxItems.findIndex(item => item.index === contextRes.currentIndex);
+        if (pos >= 0) startIdx = Math.max(0, Math.min(ctxItems.length - maxWindow, pos - Math.floor(maxWindow / 3)));
+      }
+      for (const item of ctxItems.slice(startIdx, startIdx + maxWindow)) {
+        const isCurrent = item.index === contextRes.currentIndex;
+        const canPlay = selectable && item.playable === true && Number.isSafeInteger(item.index);
+        const row = node(canPlay ? 'button' : 'div', `context-row${isCurrent ? ' current' : ''}`);
+        if (canPlay) {
+          row.type = 'button';
+          row.addEventListener('click', async () => {
+            await app.playRequest(row, {source: 'local', selectionToken: contextRes.selectionToken, itemIndex: item.index, generation: contextRes.generation});
+            if (open && activeTab === 'queue') void renderActiveTab();
+          });
+        }
+        const art = node('span', 'track-cover context-cover');
+        app.cover(art, item.coverUrl);
+        const titleEl = node('span', 'context-title', clean(item.title, '未知标题'));
+        titleEl.title = [clean(item.title, '未知标题'), item.artist].filter(Boolean).join(' · ');
+        row.append(art, titleEl);
+        if (isCurrent) {
+          const st = node('span', 'context-status');
+          st.append(app.state.player.state === 'playing' ? app.createEqualizerIcon() : icon('pause'));
+          row.append(st);
+        }
+        body.append(row);
+      }
+    }
+
+    function renderInspectorTab(body) {
+      const track = inspectedTrack || currentTrack();
+      if (!track) {
+        body.append(node('p', 'dialog-note', '播放或右键任意曲目并选择「查看技术规格」，即可在此检视完整音频元数据。'));
+        return;
+      }
+      const hero = node('div', 'inspector-hero');
+      const art = node('div', 'inspector-cover');
+      app.cover(art, app.coverUrl(track, 'large'), 'album');
+      const meta = node('div', 'inspector-meta');
+      meta.append(
+        node('h3', '', clean(track.title, '未知标题')),
+        node('p', '', [clean(track.artist, '未知艺术家'), clean(track.album, '')].filter(Boolean).join(' · '))
+      );
+      const badge = formatTrackBadge(track);
+      if (badge.label) {
+        const chip = node('span', `spec-chip${badge.kind ? ` is-${badge.kind}` : ''}`, badge.label);
+        chip.style.marginTop = '6px';
+        meta.append(chip);
+      }
+      hero.append(art, meta);
+      body.append(hero);
+
+      const dl = node('dl', 'detail-grid');
+      const rows = [
+        ['编码格式', track.codec ? String(track.codec).toUpperCase() : '未知'],
+        ['采样率', formatRate(track.sampleRate) || '未知'],
+        ['有效位深', track.bitsPerSample ? `${track.bitsPerSample}-bit` : '未知'],
+        ['声道数', track.channels ? `${track.channels} 声道` : '未知'],
+        ['时长', track.duration ? time(track.duration) : '未知'],
+        ['碟号 / 曲序', [track.discNumber ? `Disc ${track.discNumber}` : '', track.trackNumber ? `#${track.trackNumber}` : ''].filter(Boolean).join(' · ') || '—'],
+        ['发行年份', track.year ? String(track.year) : '—'],
+        ['风格流派', clean(track.genre, '—')],
+        ['专辑艺术家', clean(track.albumArtist, '—')],
+        ['来源类型', track.source === 'cue' || track.subsong > 0 ? `CUE 分轨 (Subsong ${track.subsong ?? 0})` : '本地音频文件'],
+        ['文件路径', track.path || '未知']
+      ];
+      for (const [label, value] of rows) {
+        dl.append(node('dt', '', label), node('dd', '', value));
+      }
+      body.append(dl);
+
+      const actions = node('div', 'drawer-footer-actions');
+      if (track.id && track.valid !== false) {
+        actions.append(
+          button('在文件夹中显示', 'button', () => invoke('library:reveal', {id: track.id}), 'folder'),
+          button('发送到音频实验室', 'button primary', () => {
+            close(false);
+            app.setView?.('lab');
+            extensions.hifiLab?.analyzeTrack?.(track);
+          }, 'lab')
+        );
+      }
+      body.append(actions);
+    }
+
+    async function renderActiveTab() {
+      const body = bodyEl();
+      if (!open || !body) return;
+      const token = ++refreshToken;
+      app.clearContent(body);
+      if (activeTab === 'signal') renderSignalTab(body);
+      else if (activeTab === 'inspector') renderInspectorTab(body);
+      else await renderQueueTab(body, token);
+    }
+
+    function syncFooterSignalPill() {
+      const pill = $('signalPathPill');
+      const label = $('signalPathLabel');
+      const lyricBtn = $('footerLyric');
+      const lyricText = $('footerLyricText');
+      const volDot = $('volumeBitPerfectDot');
+      const player = app.state.player;
+      const track = currentTrack();
+      const summary = classifySignalPath(player, track);
+      const isIdle = summary.quality === 'idle';
+      if (pill && label) {
+        pill.dataset.quality = summary.quality;
+        pill.hidden = isIdle;
+        label.textContent = summary.pill || '';
+        if (pill.hasAttribute('title')) pill.removeAttribute('title');
+        pill.dataset.tooltip = summary.pill || summary.headline || '';
+      }
+      if (lyricBtn) {
+        const showLyric = !isIdle && Boolean(liveLyricText);
+        lyricBtn.hidden = !showLyric;
+        if (lyricText) lyricText.textContent = showLyric ? liveLyricText : '';
+        else lyricBtn.textContent = showLyric ? liveLyricText : '';
+        lyricBtn.setAttribute('aria-label', showLyric ? `打开歌词：${liveLyricText}` : '打开歌词');
+      }
+      if (volDot) volDot.hidden = !summary.bitPerfectVolume;
+    }
+
+    function setLiveLyric(text) {
+      const next = String(text || '').replace(/\s+/g, ' ').trim();
+      if (next === liveLyricText) return;
+      liveLyricText = next;
+      syncFooterSignalPill();
+      const lyricText = $('footerLyricText');
+      if (next && lyricText?.classList) {
+        lyricText.classList.remove('is-swapping');
+        void lyricText.offsetWidth;
+        lyricText.classList.add('is-swapping');
+      }
+    }
+
+    let lastQueueTrackKey = '';
+    let lastInspectorTrackId = '';
+    function playerChanged() {
+      syncFooterSignalPill();
+      const player = app.state.player;
+      const trackId = player?.currentTrackId || player?.currentTrack?.id || '';
+      const queueTrackKey = `${trackId}:${player?.playbackOccurrence || ''}:${player?.state || ''}`;
+      if (open && activeTab === 'queue' && queueTrackKey !== lastQueueTrackKey) {
+        lastQueueTrackKey = queueTrackKey;
+        void renderActiveTab();
+      } else if (open && activeTab === 'signal') {
+        const body = bodyEl();
+        if (body) {
+          const prevScroll = body.scrollTop;
+          app.clearContent(body);
+          renderSignalTab(body);
+          body.scrollTop = prevScroll;
+        }
+      } else if (open && activeTab === 'inspector' && !inspectedTrack) {
+        if (trackId !== lastInspectorTrackId) {
+          lastInspectorTrackId = trackId;
+          const body = bodyEl();
+          if (body) {
+            const prevScroll = body.scrollTop;
+            app.clearContent(body);
+            renderInspectorTab(body);
+            body.scrollTop = prevScroll;
+          }
+        }
+      }
+    }
+
+    // Bind Drawer DOM Controls
+    $('drawerClose')?.addEventListener('click', () => close(true), opts);
+    for (const tabId of ['queue', 'signal', 'inspector']) {
+      $(`drawerTab${tabId[0].toUpperCase()}${tabId.slice(1)}`)?.addEventListener('click', () => {
+        if (tabId === 'inspector') inspectedTrack = null;
+        openDrawer(tabId);
+      }, opts);
+    }
+    $('signalPathPill')?.addEventListener('click', () => toggleDrawer('signal', {trigger: $('signalPathPill')}), opts);
+    $('immersiveSpecs')?.addEventListener('click', () => toggleDrawer('signal', {trigger: $('immersiveSpecs')}), opts);
+
+    function handleEscape() {
+      if (!open) return false;
+      close(true);
+      return true;
+    }
+
+    function dispose() {
+      close(false);
+      lifecycle?.abort();
+    }
+
+    return Object.freeze({
+      open: openDrawer,
+      close,
+      toggle: toggleDrawer,
+      isOpen: () => open,
+      activeTab: () => activeTab,
+      inspectTrack: (track, trigger) => openDrawer('inspector', {track, trigger}),
+      playerChanged,
+      syncFooterSignalPill,
+      setLiveLyric,
+      handleEscape,
+      classifySignalPath,
+      formatTrackBadge,
+      dispose
+    });
+  }
+
+  const exported = {classifySignalPath, formatTrackBadge, formatRate, formatPcmShort};
+  if (typeof module === 'object' && module.exports) module.exports = exported;
+  if (typeof window !== 'undefined') {
+    (window.StillModules ||= []).push({name: 'drawer', create: createDrawer});
+  }
+})();

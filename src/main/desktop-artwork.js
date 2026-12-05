@@ -1,7 +1,11 @@
 'use strict';
 
+const {imageDimensions} = require('./library-metadata');
+
 const MAX_INPUT_BYTES = 8 * 1024 * 1024;
 const MAX_OUTPUT_BYTES = 512 * 1024;
+const MAX_SOURCE_EDGE = 16384;
+const MAX_SOURCE_PIXELS = 40 * 1024 * 1024;
 
 function isDesktopArtworkUrl(value) {
   if (typeof value !== 'string' || value.length > 2048) return false;
@@ -23,7 +27,7 @@ function createDesktopArtworkReader({net, nativeImage} = {}) {
     const read = (async () => {
       try {
         const response = await net.fetch(url, {signal: controller.signal});
-        if (controller.signal.aborted || !response?.ok) return null;
+        if (controller.signal.aborted || !response?.ok) {await response?.body?.cancel?.().catch(() => {}); return null;}
         const declaredSize = Number(response.headers?.get?.('content-length'));
         if (Number.isFinite(declaredSize) && declaredSize > MAX_INPUT_BYTES) {await response.body?.cancel?.(); return null;}
         reader = response.body?.getReader?.();
@@ -38,10 +42,15 @@ function createDesktopArtworkReader({net, nativeImage} = {}) {
           chunks.push(Buffer.from(part.value));
         }
         if (!length || controller.signal.aborted) return null;
-        let image = nativeImage.createFromBuffer(Buffer.concat(chunks, length));
+        const payload = Buffer.concat(chunks, length);
+        const headerSize = imageDimensions(payload);
+        if (!headerSize || headerSize.width > MAX_SOURCE_EDGE || headerSize.height > MAX_SOURCE_EDGE ||
+            headerSize.width * headerSize.height > MAX_SOURCE_PIXELS) return null;
+        let image = nativeImage.createFromBuffer(payload);
         if (image.isEmpty()) return null;
         const size = image.getSize();
-        if (!size.width || !size.height || size.width > 32768 || size.height > 32768) return null;
+        if (!size.width || !size.height || size.width > MAX_SOURCE_EDGE || size.height > MAX_SOURCE_EDGE ||
+            size.width * size.height > MAX_SOURCE_PIXELS) return null;
         const scale = Math.min(1, 512 / Math.max(size.width, size.height));
         if (scale < 1) image = image.resize({width: Math.max(1, Math.round(size.width * scale)), height: Math.max(1, Math.round(size.height * scale)), quality: 'good'});
         const bytes = image.toJPEG(85);

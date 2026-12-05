@@ -124,8 +124,9 @@ function createDesktopIntegration({window, screen, settings, powerSaveBlocker, g
     // Invalidate every pending timer/media command synchronously, before any
     // backend drain or disk flush can await. The power request ends here too.
     shuttingDown = true; sleepTimer.dispose(); power.dispose(); shortcuts.dispose();
+    const placementFlush = (async () => placement?.flush())();
     const mediaClose = media.dispose().catch(() => report('STILL_DESKTOP_MEDIA_CLOSE'));
-    shutdownWork = Promise.resolve().then(async () => {await placement?.flush(); placement?.dispose(); await mediaClose;});
+    shutdownWork = Promise.resolve().then(async () => {await placementFlush; placement?.dispose(); await mediaClose;});
     return shutdownWork;
   }
   return {

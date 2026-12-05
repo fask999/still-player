@@ -1,5 +1,5 @@
 'use strict';
-const {contextBridge, ipcRenderer} = require('electron');
+const {contextBridge, ipcRenderer, webUtils} = require('electron');
 const channels = new Set([
   'app:bootstrap', 'app:openDataFolder', 'app:restoreInfo', 'app:exportDiagnostics',
   'app:safeOwnedExitStatus', 'app:safeOwnedExit',
@@ -16,16 +16,36 @@ const channels = new Set([
   'settings:get', 'settings:update', 'lyrics:resolve', 'lyrics:search', 'lyrics:preview', 'lyrics:bind', 'lyrics:import', 'lyrics:offset', 'lyrics:unbind'
 ]);
 const events = new Set(['player', 'library', 'settings', 'source', 'error', 'backend-setup', 'desktop', 'cue-discovery']);
+function unwrapIpcResponse(response) {
+  if (!response || response.ok !== true) {
+    const error = new Error(response?.error || 'Application command failed');
+    if (typeof response?.code === 'string' && response.code) error.code = response.code;
+    throw error;
+  }
+  return response.value;
+}
 contextBridge.exposeInMainWorld('still', Object.freeze({
   async invoke(channel, payload = {}) {
     if (!channels.has(channel)) throw new Error('Unknown application command');
-    const response = await ipcRenderer.invoke(channel, payload);
-    if (!response || response.ok !== true) {
-      const error = new Error(response?.error || 'Application command failed');
-      if (typeof response?.code === 'string' && response.code) error.code = response.code;
-      throw error;
+    return unwrapIpcResponse(await ipcRenderer.invoke(channel, payload));
+  },
+  async importDroppedFiles(files) {
+    if (typeof webUtils?.getPathForFile !== 'function') {
+      throw new Error('当前运行环境不支持拖放文件导入。');
     }
-    return response.value;
+    const list = Array.isArray(files)
+      ? files
+      : (files && typeof files.length === 'number' ? Array.from(files) : []);
+    if (list.length > 5000) throw new Error('单次拖放导入的文件数量过多。');
+    const paths = [];
+    for (const file of list) {
+      if (!file || typeof file !== 'object') continue;
+      let filePath = '';
+      try { filePath = webUtils.getPathForFile(file); } catch { filePath = ''; }
+      if (typeof filePath === 'string' && filePath.trim()) paths.push(filePath);
+    }
+    if (!paths.length) throw new Error('未检测到可导入的本地文件。');
+    return unwrapIpcResponse(await ipcRenderer.invoke('library:importDropped', {paths}));
   },
   on(channel, callback) {
     if (!events.has(channel) || typeof callback !== 'function') throw new Error('Invalid application event');

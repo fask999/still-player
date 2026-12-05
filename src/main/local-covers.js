@@ -33,7 +33,7 @@ function createLocalCoverService({storage, fileSystem, coverTransform} = {}) {
     if (!ArrayBuffer.isView(bytes) || !bytes.byteLength || bytes.byteLength > COVER_LIMITS.maxSourceBytes) return '';
     bytes = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const extension = imageExtension(bytes);
-    if (!extension) return '';
+    if (!extension || !allowedDimensions(imageDimensions(bytes))) return '';
     const filename = `${crypto.createHash('sha256').update(bytes).digest('hex')}.${extension}`, target = path.join(storage.coversDir, filename);
     await storage.assertDirectories(storage.coversDir);
     const existing = await storage.readRegular(target, {missing: true});

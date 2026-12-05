@@ -1,15 +1,14 @@
 'use strict';
 
 (() => {
-  (window.StillModules ||= []).push({name: 'features', create({app, timeline, glass}) {
+  (window.StillModules ||= []).push({name: 'features', create({app, timeline, glass, extensions = {}}) {
   const {state, $, node, icon, button, clean, time, invoke, notify, openDialog, closeDialog} = app;
-  let lyricDocument = null, lyricTrackId = null, lyricDialogTrack = null, searchRevision = 0, dialogRevision = 0;
+  let lyricDocument = null, lyricTrackId = null, lyricDialogTrack = null, lyricRevision = 0, searchRevision = 0, dialogRevision = 0;
   let follow = true, activeLine = -1, renderedLines = [], visibleRenderedLines = [], markedProximity = [], frame = null, lyricTimer = null, anchorTime = 0, anchorPosition = 0;
   let lastArt = null, lastArtTrack = null, lastImmersiveTextIdentity = null, savedBrowseScroll = 0, coverMotion = null, textMotions = [];
   let layoutFollowPending = false;
   let contactSequence = 0, pendingContact = null, contactRunning = false;
   const offsetWrites = new Map(), settingsSections = new Map();
-  let lyricRequest = null, syncDialogTiming = null, disposed = false;
   let cachedLocalOutputLabel = '';
   let lastSourceOutputName = '';
   const lifecycleController = typeof AbortController === 'function' ? new AbortController() : null;
@@ -31,7 +30,7 @@
   function currentTrackId() {
     return state.player.currentTrackId || currentTrack()?.id || null;
   }
-  function sameTrack(id) { return !disposed && !!id && currentTrackId() === id; }
+  function sameTrack(id) { return !!id && currentTrackId() === id; }
   function motionReduced() { return !!state.settings.appearance?.reducedMotion || !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches; }
   function now() { return window.performance?.now ? window.performance.now() : Date.now(); }
   function position(player = state.player) {
@@ -39,9 +38,7 @@
     const value = Math.max(0, anchorPosition + elapsed), duration = Number(player?.duration);
     return Number.isFinite(duration) && duration > 0 ? Math.min(value, duration) : value;
   }
-  let closeHifiTools = null;
-  function disposeHifiDialog() {const dispose = closeHifiTools; closeHifiTools = null; dispose?.();}
-  function setDialog(title, body, options = {}) { disposeHifiDialog(); lyricDialogTrack = null; syncDialogTiming = null; dialogRevision++; openDialog(title, body, options); return dialogRevision; }
+  function setDialog(title, body, options = {}) { lyricDialogTrack = null; dialogRevision++; openDialog(title, body, options); return dialogRevision; }
   const settingsBackOptions = () => $('dialog').open && $('dialogTitle').textContent === '音频与设置' ? {onBack: () => showAudioSettings(activeSettingsTab)} : {};
   function paragraph(text, className = 'dialog-note') { return node('p', className, text); }
   function section(title, ...children) { const wrap = node('section', 'dialog-section'); wrap.append(node('h3', '', title), ...children); return wrap; }
@@ -56,7 +53,6 @@
   function resetDialog() { lyricDialogTrack = null; syncDialogTiming = null; dialogRevision++; searchRevision++; closeDialog(); }
   $('dialog').addEventListener('close', () => {
     if ($('dialog').open) return;
-    disposeHifiDialog();
     lyricDialogTrack = null; syncDialogTiming = null; dialogRevision++; searchRevision++;
     stashSettingsControls();
   }, listenerOptions);
@@ -130,8 +126,37 @@
     }
     items.push(
       {
+        label: '查看技术规格', icon: 'status',
+        dividerBefore: detail?.type === 'playlist',
+        run: () => extensions.drawer?.inspectTrack?.(track, anchor)
+      },
+      {
+        label: '在音频实验室分析', icon: 'lab',
+        disabled: track.valid === false || track.supported === false,
+        run: () => {
+          app.setView?.('lab');
+          extensions.hifiLab?.analyzeTrack?.(track);
+        }
+      },
+      {
+        label: '设为对比样本 A', icon: 'signal',
+        disabled: track.valid === false || track.supported === false,
+        run: () => {
+          app.setView?.('lab');
+          extensions.hifiLab?.assignTrackSample?.('a', track);
+        }
+      },
+      {
+        label: '设为对比样本 B', icon: 'signal',
+        disabled: track.valid === false || track.supported === false,
+        run: () => {
+          app.setView?.('lab');
+          extensions.hifiLab?.assignTrackSample?.('b', track);
+        }
+      },
+      {
         label: '在文件夹中显示', icon: 'folder',
-        disabled: track.valid === false, dividerBefore: detail?.type === 'playlist',
+        disabled: track.valid === false, dividerBefore: true,
         run: async () => { await invoke('library:reveal', {id: track.id}); }
       },
       {
@@ -547,20 +572,33 @@
     const delay = !retryable && legacy ? CONTEXT_LEGACY_MS : CONTEXT_REVALIDATE_MS;
     scheduleContextRead(delay, currentPlaybackContext ? 0 : CONTEXT_RETRY_DELAYS.length);
   }
-  function selectCabin(playlist) {
-    $('cabinLyrics').classList.toggle('active', !playlist); $('cabinLyrics').setAttribute('aria-pressed', String(!playlist));
-    $('cabinQueue').classList.toggle('active', playlist); $('cabinQueue').setAttribute('aria-pressed', String(playlist));
-    $('lyricsColumn').hidden = playlist; $('cabinQueueBody').hidden = !playlist;
+  function selectCabin(target) {
+    const mode = target === true ? 'queue' : target === false ? 'lyrics' : (['lyrics', 'queue', 'acoustic'].includes(target) ? target : 'lyrics');
+    const isLyrics = mode === 'lyrics', isQueue = mode === 'queue', isAcoustic = mode === 'acoustic';
+    $('cabinLyrics')?.classList.toggle('active', isLyrics); $('cabinLyrics')?.setAttribute('aria-pressed', String(isLyrics));
+    $('cabinQueue')?.classList.toggle('active', isQueue); $('cabinQueue')?.setAttribute('aria-pressed', String(isQueue));
+    $('cabinAcoustic')?.classList.toggle('active', isAcoustic); $('cabinAcoustic')?.setAttribute('aria-pressed', String(isAcoustic));
+    $('lyricsColumn').hidden = !isLyrics;
+    $('cabinQueueBody').hidden = !isQueue;
+    if ($('cabinAcousticBody')) $('cabinAcousticBody').hidden = !isAcoustic;
+    if (isAcoustic) extensions.acousticStage?.mount?.();
+    else extensions.acousticStage?.unmount?.();
     syncLyricFrame();
-    if (!playlist) { contextFocus = null; paintLyrics(); return; }
+    if (isLyrics) { contextFocus = null; paintLyrics(); return; }
+    if (isAcoustic) return;
     lastLockedContextAnchor = '';
     const body = $('cabinQueueBody');
     if (currentPlaybackContext) renderPlaybackContext(body, currentPlaybackContext, {forceLock: true, instant: true});
     else { showContextLoading(body, state.player.source); paintLocalPlayerOccurrence(body, state.player); }
     if (!contextLoading && !currentPlaybackContext) void loadPlaybackContext(true);
   }
-  $('cabinLyrics').addEventListener('click', () => selectCabin(false), listenerOptions);
-  $('cabinQueue').addEventListener('click', () => selectCabin(true), listenerOptions);
+  $('cabinLyrics').addEventListener('click', () => selectCabin('lyrics'), listenerOptions);
+  $('cabinQueue').addEventListener('click', () => selectCabin('queue'), listenerOptions);
+  $('cabinAcoustic')?.addEventListener('click', () => selectCabin('acoustic'), listenerOptions);
+  $('immersiveFullscreen')?.addEventListener('click', () => {
+    if (document.fullscreenElement) void document.exitFullscreen?.()?.catch?.(() => {});
+    else void document.documentElement?.requestFullscreen?.()?.catch?.(() => {});
+  }, listenerOptions);
 
   async function settingPatch(sectionName, key, value) {
     const result = await invoke('settings:update', {patch: {[sectionName]: {[key]: value}}});
@@ -571,11 +609,13 @@
     const label = node('label', 'switch-row'), input = node('input'), text = node('span', '', labelText);
     input.type = 'checkbox'; input.checked = state.settings[sectionName]?.[key] ?? fallback;
     input.addEventListener('change', async () => {
-      if (sectionName === 'lyrics' && !input.checked && ((key === 'showOriginal' && !state.settings.lyrics?.showTranslation) || (key === 'showTranslation' && !state.settings.lyrics?.showOriginal))) {
+      const origVisible = state.settings.lyrics?.showOriginal ?? true;
+      const transVisible = state.settings.lyrics?.showTranslation ?? true;
+      if (sectionName === 'lyrics' && !input.checked && ((key === 'showOriginal' && !transVisible) || (key === 'showTranslation' && !origVisible))) {
         input.checked = true; notify('请至少保留原文或译文中的一种。'); return;
       }
       const result = await settingPatch(sectionName, key, input.checked);
-      if (!result) input.checked = !!state.settings[sectionName]?.[key];
+      if (!result) input.checked = state.settings[sectionName]?.[key] ?? fallback;
     });
     label.append(input, text); return label;
   }
@@ -605,12 +645,12 @@
     });
     row.append(label, input, output); return row;
   }
+  let syncDialogTiming = null;
   function showLyricSettings() {
-    if (disposed) return;
     const backOptions = settingsBackOptions();
     const body = node('div'), display = section('歌词显示'), toggles = node('div', 'switch-pair');
     let owner, paintTiming = null;
-    const sourceInfo = paragraph('');
+    syncDialogTiming = null;
     toggles.append(switchRow('显示原文', 'lyrics', 'showOriginal', true), switchRow('显示译文', 'lyrics', 'showTranslation', true));
     display.append(rangeRow('原文字号', 'fontSize', 14, 72, 1, 30, ' px'), rangeRow('译文字号', 'translationSize', 10, 48, 1, 18, ' px'), rangeRow('行距', 'lineHeight', 1, 3, 0.05, 1.75), toggles);
     const timing = section('当前曲目时间');
@@ -643,35 +683,33 @@
         return {...step, button: btn};
       });
       timing.append(row, quick, paragraph('正值让歌词稍晚出现；点击歌词定位时也会计入偏移。'));
-      let unbind = null;
+      let bindingAdded = false;
       paintTiming = doc => {
         const ready = !!doc && ['ready', 'plain', 'instrumental'].includes(doc.status);
         const value = ready ? (Number(doc.offsetMs) || 0) : 0;
-        input.disabled = apply.disabled = !ready; input.value = ready ? String(value) : '';
-        input.placeholder = ready ? '' : doc?.status === 'searching' ? '读取中' : '暂无歌词';
+        input.disabled = apply.disabled = !ready; input.value = ready ? String(value) : ''; input.placeholder = ready ? '' : '暂无歌词';
         for (const step of quickSteps) {
           step.button.disabled = !ready || (step.reset ? value === 0 : step.delta < 0 ? value <= -600000 : value >= 600000);
         }
-        if (doc?.bound && !unbind) {
-          unbind = button('解除此曲目绑定', 'button', async () => {
+        if (doc?.bound && !bindingAdded) {
+          bindingAdded = true; timing.append(button('解除此曲目绑定', 'button', async () => {
             const result = await lyricCommand('lyrics:unbind', {trackId: id});
-            if (result && sameTrack(id)) { if (owner === dialogRevision) resetDialog(); notify('已解除歌词绑定。'); }
-          });
-          timing.append(unbind);
-        } else if (!doc?.bound && unbind) {
-          unbind.remove(); unbind = null;
+            if (result) { if (owner === dialogRevision) resetDialog(); notify('已解除歌词绑定。'); }
+          }));
         }
-        sourceInfo.textContent = sourceText(doc); sourceInfo.hidden = !sourceInfo.textContent;
       };
+      syncDialogTiming = doc => { if (owner === dialogRevision && sameTrack(id)) paintTiming(doc); };
     } else timing.append(paragraph('播放库中的曲目后，可以调整该曲目的歌词偏移。'));
     const source = section('歌词来源与缓存');
-    sourceInfo.hidden = true; source.append(sourceInfo);
+    const sourceInfo = paragraph(sourceText(lyricDocument)); sourceInfo.hidden = !sourceInfo.textContent; source.append(sourceInfo);
     source.append(switchRow('允许在线搜索歌词', 'lyrics', 'onlineEnabled', true), switchRow('保存歌词缓存，供离线使用', 'lyrics', 'cacheEnabled', true), paragraph('手动绑定与本地歌词优先。纯文本歌词没有时间戳，不会逐句高亮。'));
     body.append(display, timing, source); owner = setDialog('歌词设置', body, backOptions); lyricDialogTrack = id;
     if (id && paintTiming) {
-      syncDialogTiming = paintTiming;
       if (lyricDocument && lyricDocument.status !== 'searching' && (!lyricDocument.trackId || lyricDocument.trackId === id)) paintTiming(lyricDocument);
-      else void loadLyrics(id);
+      else void loadLyrics(id).then(doc => {
+        if (owner !== dialogRevision || !sameTrack(id)) return;
+        paintTiming(doc); sourceInfo.textContent = sourceText(doc); sourceInfo.hidden = !sourceInfo.textContent;
+      });
     }
   }
   $('lyricsTools').addEventListener('click', showLyricSettings, listenerOptions);
@@ -857,181 +895,6 @@
     return controls;
   }
 
-  const hifiDb = (value, unit) => Number.isFinite(value) ? value.toFixed(2) + ' ' + unit : '未知';
-  function showHifiTools(outputs) {
-    const body = node('div', 'settings-body');
-    const token = setDialog('音频工具', body, settingsBackOptions());
-    const current = () => $('dialog').open && dialogRevision === token;
-    const result = node('div');
-    result.setAttribute('aria-live', 'polite');
-    let revision = 0, abx = null, requested = null, paused = false, starting = false;
-    const eligible = track => track?.id && track.supported !== false && track.valid !== false;
-    const selected = currentTrack();
-    const sources = {};
-    const search = node('input');
-    search.type = 'search'; search.placeholder = '筛选曲目、艺术家或专辑';
-    search.setAttribute('aria-label', '筛选曲库曲目');
-    const library = hifiSelect('曲库曲目', [], '');
-    function renderLibrary() {
-      const select = library.select, retained = select.value;
-      select.replaceChildren();
-      const query = search.value.trim().toLocaleLowerCase();
-      const tracks = (state.library?.tracks || []).filter(track => eligible(track) &&
-        [track.title, track.artist, track.album].some(value => (value || '').toLocaleLowerCase().includes(query))).slice(0, 80);
-      for (const track of tracks) {
-        const option = node('option', '', [track.title, track.artist, track.album].filter(Boolean).join(' · '));
-        option.value = track.id; select.append(option);
-      }
-      select.value = [retained, selected?.id].find(id => tracks.some(track => track.id === id)) ?? tracks[0]?.id ?? '';
-    }
-    search.addEventListener('input', renderLibrary);
-    renderLibrary();
-    const trackSource = () => library.select.value ? {kind: 'track', id: library.select.value} : null;
-    function showAnalysis(row) {
-      const table = node('dl', 'detail-grid'), format = row.source;
-      if (format) detailRow(table, '解码格式', [format.container, format.format, format.rate + ' Hz',
-        format.validBits + ' 有效位', format.channels + ' 声道'].filter(Boolean).join(' · '));
-      detailRow(table, '测量帧数', String(row.measurement?.frames ?? row.range?.frames ?? '未知'));
-      detailRow(table, '集成响度', hifiDb(row.integratedLufs, 'LUFS'));
-      detailRow(table, '样本峰值', hifiDb(row.samplePeakDbfs, 'dBFS'));
-      detailRow(table, '真峰', hifiDb(row.truePeakDbtp, 'dBTP'));
-      detailRow(table, '峰均比', hifiDb(row.crestFactorDb, 'dB'));
-      detailRow(table, '满幅 / 超满幅样本', [row.fullScaleSamples ?? '未知', row.clippedSamples ?? '未知'].join(' / '));
-      if (row.tracks) detailRow(table, '专辑曲目数', String(row.tracks.length));
-      result.replaceChildren(table);
-      if (Array.isArray(row.spectrum?.bands)) {
-        const bands = node('dl', 'detail-grid');
-        for (const band of row.spectrum.bands)
-          detailRow(bands, band.minHz + '–' + band.maxHz + ' Hz', Number.isFinite(band.fraction) ? (band.fraction * 100).toFixed(2) + '% 能量' : '未知');
-        result.append(section('频段能量', bands));
-      }
-    }
-    async function analyze(channel, payload, show = showAnalysis) {
-      const request = ++revision;
-      result.replaceChildren(paragraph('正在分析音频…'));
-      const value = await invoke(channel, payload, {isCurrent: () => current() && revision === request});
-      if (current() && revision === request) {
-        if (value) show(value); else result.replaceChildren();
-      }
-    }
-    function sampleSection(side) {
-      const label = node('strong', '', '未选择');
-      function selectedSample(source, title) {sources[side] = source; label.textContent = title;}
-      return section('样本 ' + side.toUpperCase(), label,
-        button('选择本地文件', 'button', async () => {
-          const file = await invoke('hifi:choose', {}, {isCurrent: current});
-          if (current() && file) selectedSample({kind: file.kind, id: file.id}, file.label);
-        }),
-        button('使用所选曲库曲目', 'button', () => {
-          const source = trackSource();
-          if (source) selectedSample(source, clean(app.getTrack(source.id)?.title, '未知标题'));
-        }),
-        button('分析样本 ' + side.toUpperCase(), 'button', () => {
-          if (sources[side]) void analyze('hifi:analyze', {source: sources[side]});
-          else notify('请先选择样本。');
-        }));
-    }
-    const start = hifiNumber('起始帧（含）', 0, 0, 2000000000);
-    const end = hifiNumber('结束帧（不含）', 44100, 1, 2000000000);
-    const trials = hifiNumber('试次数', 16, 1, 100);
-    const level = hifiSelect('预览电平', [['original', '保留相对电平'], ['equal-loudness', '匹配响度']], 'original');
-    const abxBody = node('div');
-    abxBody.setAttribute('aria-live', 'polite');
-    async function finish(sessionId) {
-      const score = await invoke('hifi:abxFinish', {sessionId}, {isCurrent: current});
-      if (current()) renderAbx(score ?? {status: 'failed', sessionId});
-    }
-    function renderAbx(snapshot) {
-      abx = snapshot;
-      abxBody.replaceChildren();
-      if (!snapshot || snapshot.status === 'idle') return;
-      const {sessionId, trial} = snapshot;
-      if (snapshot.status === 'active') {
-        abxBody.append(paragraph('第 ' + trial + ' / ' + snapshot.plannedTrials + ' 轮'));
-        for (const choice of ['A', 'B', 'X']) {
-          abxBody.append(button('试听 ' + choice, 'button', async () => {
-            const reply = await invoke('hifi:abxPreview', {sessionId, trial, choice}, {isCurrent: current});
-            if (reply?.accepted && current() && abx?.trial === trial) {
-              if (choice === 'X') requested = trial;
-              paused = false; renderAbx(abx);
-            }
-          }));
-        }
-        abxBody.append(button(paused ? '继续试听' : '暂停试听', 'button', async () => {
-          const reply = await invoke('hifi:abxPause', {sessionId, trial, paused: !paused}, {isCurrent: current});
-          if (reply?.accepted && current() && abx?.trial === trial) {paused = !paused; renderAbx(abx);}
-        }));
-        for (const choice of ['A', 'B']) {
-          const submit = button('X 是 ' + choice, 'button', async () => {
-            const reply = await invoke('hifi:abxAnswer', {sessionId, trial, choice}, {isCurrent: current});
-            if (!current() || !reply) return;
-            paused = false;
-            renderAbx(reply);
-            if (reply.status === 'closing') await finish(sessionId);
-          });
-          submit.disabled = requested !== trial;
-          abxBody.append(submit);
-        }
-        abxBody.append(button('提前结算', 'button', () => void finish(sessionId)));
-      }
-      if (snapshot.status === 'closing') abxBody.append(paragraph('正在等待预览输出释放…'));
-      if (snapshot.status === 'failed') abxBody.append(paragraph('本次预览未确认完成。可取消会话并重试。'));
-      if (snapshot.result) {
-        const score = snapshot.result, table = node('dl', 'detail-grid'), rounds = node('ol');
-        detailRow(table, '完成 / 计划', score.completedTrials + ' / ' + score.plannedTrials);
-        detailRow(table, '正确数', String(score.correctCount));
-        detailRow(table, '单尾二项概率', Number.isFinite(score.pValue) ? score.pValue.toPrecision(4) : '无');
-        for (const round of score.trials || []) rounds.append(node('li', '', '答案 ' + round.answer + ' · X 为 ' + round.x));
-        abxBody.append(table, rounds);
-      } else abxBody.append(button('取消盲听', 'button', async () => {
-        const reply = await invoke('hifi:abxCancel', {sessionId}, {isCurrent: current});
-        if (reply?.released && current()) renderAbx(null);
-      }));
-    }
-    const begin = button('开始 ABX 盲听', 'button', async () => {
-      if (!sources.a || !sources.b) {notify('请选择样本 A 和 B。'); return;}
-      if (starting || [start, end, trials].some(field => !field.input.reportValidity())) return;
-      starting = true; begin.disabled = true;
-      try {
-        const reply = await invoke('hifi:abxStart', {...sources, startFrame: start.input.valueAsNumber,
-          endFrame: end.input.valueAsNumber, trials: trials.input.valueAsNumber, levelMatch: level.select.value}, {isCurrent: current});
-        if (!current() && reply?.sessionId) await invoke('hifi:abxCancel', {sessionId: reply.sessionId}, {quiet: true});
-        else if (reply) {requested = null; paused = false; renderAbx(reply);}
-      } finally {starting = false; begin.disabled = false;}
-    });
-    const compare = button('比较 A 与 B', 'button', () => {
-      if (!sources.a || !sources.b) {notify('请选择样本 A 和 B。'); return;}
-      void analyze('hifi:compare', sources, row => {
-        const table = node('dl', 'detail-grid');
-        detailRow(table, '比较结果', {equal: '逐帧相同', different: '有差异', offset: '检测到偏移', unaligned: '无法确认对齐'}[row.status] || row.status);
-        detailRow(table, '偏移帧', String(row.offsetFrames ?? '未知'));
-        detailRow(table, '重叠帧 / 差异帧', row.overlapFrames + ' / ' + row.differingFrames);
-        detailRow(table, '差异帧比例', (row.differingFrameRate * 100).toFixed(3) + '%');
-        detailRow(table, '差值峰值 / RMS', row.peakDifference.toExponential(3) + ' / ' + row.rmsDifference.toExponential(3));
-        result.replaceChildren(table);
-        if (row.overlapFrames && row.a?.source?.rate) end.input.value = Math.min(row.overlapFrames, row.a.source.rate * 10);
-      });
-    });
-    body.append(section('曲库', search, library.row,
-      button('分析所选曲目', 'button', () => {const source = trackSource(); if (source) void analyze('hifi:analyze', {source});}),
-      button('分析所选曲目的专辑', 'button', () => {const source = trackSource(); if (source) void analyze('hifi:album', {trackId: source.id});})),
-      sampleSection('a'), sampleSection('b'), compare,
-      button('取消分析', 'button', async () => {
-        revision++;
-        await invoke('hifi:cancelAnalysis', {}, {quiet: true});
-        if (current()) result.replaceChildren();
-      }), result);
-    if (outputs.abxSupported) body.append(section('ABX 盲听', start.row, end.row, trials.row, level.row, begin, abxBody));
-    else if (outputs.pcmProcessingSupported) body.append(paragraph('选择支持精度与提交读回的 WASAPI 独占输出后可启用 ABX。'));
-    closeHifiTools = () => {
-      revision++;
-      void invoke('hifi:cancelAnalysis', {}, {quiet: true});
-      if (abx?.sessionId && !['finished', 'idle'].includes(abx.status))
-        void invoke('hifi:abxCancel', {sessionId: abx.sessionId}, {quiet: true});
-    };
-  }
-
-
   function validContact(value) {
     if (!value) return true;
     if (value.length > 200 || /[\u0000-\u0020\u007f-\u009f()<>"\\]/u.test(value) || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)) return false;
@@ -1106,7 +969,6 @@
       desktop: node('div', 'settings-pane')
     };
     const tabButtons = {};
-    let syncTabsPill = null;
     const tabKeys = ['general', 'audio', 'lyrics', 'desktop'];
     const selectTab = (key, focus = false) => {
       activeSettingsTab = key;
@@ -1119,7 +981,6 @@
       }
       if (focus) tabButtons[key]?.focus?.({preventScroll: true});
       if (key === 'audio') refreshAudioSettings?.();
-      syncTabsPill?.();
     };
     for (const [id, label] of [['general', '常规'], ['audio', '音频'], ['lyrics', '歌词'], ['desktop', '桌面']]) {
       const tab = button(label, 'settings-tab', () => selectTab(id));
@@ -1142,22 +1003,63 @@
       selectTab(tabKeys[next], true);
     });
 
-    const appearanceSection = section('界面与外观'), appearanceRow = node('div', 'settings-inline-row'), appearanceSwitches = node('div', 'switch-stack');
-    appearanceRow.append(button('光线与外观', 'button', () => glass?.openAppearance({onBack: () => showAudioSettings('general')})));
-    appearanceSwitches.append(switchRow('减少界面动效', 'appearance', 'reducedMotion'), switchRow('听音页显示音质规格', 'appearance', 'showAudioSpecs'));
-    appearanceSection.append(appearanceRow, appearanceSwitches);
+    const appearanceSection = section('界面与外观');
+    const canSaveAppearance = state.capabilities.persistUIState === true;
+    const currentTheme = state.settings.appearance?.theme || 'obsidian';
+    const currentAccentMode = state.settings.appearance?.accentMode ?? 'none';
+    const themeCards = node('div', 'theme-cards');
+    const themeButtons = [];
+    for (const [id, title] of [
+      ['obsidian', '黑曜石'],
+      ['warm-studio', '暖石墨'],
+      ['paper-light', '宣纸']
+    ]) {
+      const card = node('button', 'theme-card');
+      card.type = 'button';
+      card.dataset.themeChoice = id;
+      card.disabled = !canSaveAppearance;
+      card.setAttribute('aria-pressed', String(currentTheme === id));
+      card.append(node('div', `theme-preview ${id}`), node('strong', '', title));
+      card.addEventListener('click', async () => {
+        const res = await settingPatch('appearance', 'theme', id);
+        if (res && current()) {
+          for (const b of themeButtons) b.setAttribute('aria-pressed', String(b.dataset.themeChoice === (res.appearance?.theme || id)));
+        }
+      });
+      themeButtons.push(card);
+      themeCards.append(card);
+    }
+    const modeRow = node('div', 'appearance-modes');
+    const modeButtons = [];
+    for (const [modeId, modeLabel] of [['none', '原色封面'], ['color', '单色影调']]) {
+      const btn = node('button', 'button appearance-mode', modeLabel);
+      btn.type = 'button';
+      btn.dataset.modeChoice = modeId;
+      btn.disabled = !canSaveAppearance;
+      btn.setAttribute('aria-pressed', String(currentAccentMode === modeId));
+      btn.addEventListener('click', async () => {
+        const res = await settingPatch('appearance', 'accentMode', modeId);
+        if (res && current()) {
+          for (const b of modeButtons) b.setAttribute('aria-pressed', String(b.dataset.modeChoice === (res.appearance?.accentMode || modeId)));
+        }
+      });
+      modeButtons.push(btn);
+      modeRow.append(btn);
+    }
+    const appearanceRow = node('div', 'settings-inline-row'), appearanceSwitches = node('div', 'switch-stack');
+    appearanceRow.append(modeRow, button('调色板', 'button', () => glass?.openAppearance({onBack: () => showAudioSettings('general')}), 'palette'));
+    appearanceSwitches.append(switchRow('减少界面动效', 'appearance', 'reducedMotion'), switchRow('听音页显示音质规格', 'appearance', 'showAudioSpecs', true));
+    appearanceSection.append(themeCards, appearanceRow, appearanceSwitches);
     const playback = section('播放与歌词');
-    playback.append(paragraph('调整字体、行距、时间偏移，或搜索、导入当前曲目歌词与管理临时队列。'));
     claimSettingsControl('settingsPlaybackControls', playback);
     const librarySection = section('音乐库'), libraryActions = node('div', 'settings-shortcuts');
     libraryActions.append(
       app.markLibraryWrite(button('导入文件夹', 'button', () => app.importMusic('folder'), 'plus')),
       app.markLibraryWrite(button('导入文件', 'button', () => app.importMusic('files'))),
-      app.markLibraryWrite(button('刷新音乐库', 'button', () => app.refreshLibrary(), 'refresh'))
+      app.markLibraryWrite(button('刷新', 'button', () => app.refreshLibrary(), 'refresh'))
     );
     librarySection.append(libraryActions);
-    const outputSection = section('本地音乐输出设备');
-    outputSection.append(paragraph('系统默认使用共享输出。WASAPI 独占会占用所选端点，ALSA 硬件直通会打开所选硬件 PCM，绕过系统混音。'));
+    const outputSection = section('输出设备');
     if (outputs?.outputs?.length) {
       const row = node('div', 'dialog-row'), label = node('label', '', '本地播放输出'), select = node('select');
       const savedId = outputs.selected?.id || '';
@@ -1196,12 +1098,17 @@
       });
       row.append(label, select);
       outputGlass = app.createGlassSelect?.(select, {align: 'right'});
-      outputSection.append(row, paragraph('更换设备会停止当前本地播放。所选设备在下次播放时打开。'));
-    } else outputSection.append(paragraph('当前无法读回本地输出设备。请查看本地内核状态与诊断信息。'));
+      outputSection.append(row);
+    } else outputSection.append(paragraph('无法读取输出设备'));
     if (outputs?.selected?.mode === 'wasapi-exclusive')
       outputSection.append(...createPrecisionPolicySetting(outputs, current));
     const hifiPreferences = outputs ? createHifiPreferences(outputs, current) : [];
-    if (outputs?.hifiAnalysisSupported) outputSection.append(button('音频工具', 'button', () => showHifiTools(outputs)));
+    if (outputs?.hifiAnalysisSupported && extensions.hifiLab) {
+      outputSection.append(button('音频实验室', 'button primary', () => {
+        closeDialog();
+        app.setView?.('lab');
+      }, 'lab'));
+    }
     const evidence = section('本地音频信息'), dl = node('dl', 'detail-grid');
     const outputConnection = details?.outputConnection || state.sources.local?.outputConnection;
     const backendReachable = details?.backendReachable ?? state.sources.local?.backendReachable ?? state.sources.local?.available;
@@ -1231,7 +1138,6 @@
     if (outputConnection?.retryRequired) evidence.append(paragraph('设备重连后不会自动切换输出或恢复播放；请明确重试连接或选择播放。'));
     if (Array.isArray(details?.unknowns)) evidence.append(paragraph(details.unknowns.join('；')));
     const preferences = section('数据与诊断');
-    preferences.append(paragraph('本地内核与输出状态以实际读回为准。连接失败时，请查看下方诊断信息。'));
     if (state.sources.local?.message) preferences.append(paragraph(`本地内核：${state.sources.local.message}`));
     const diagnostic = state.sources.local?.backendDiagnostic || restore?.backendError || details?.error || state.player.error;
     if (diagnostic) {
@@ -1257,10 +1163,12 @@
       catch (_error) { targetPane.append(paragraph(`设置区块 ${id} 暂不可用。`)); }
     }
     if (!panes.desktop.children.length) panes.desktop.append(section('桌面控制', paragraph('当前环境未启用桌面控制。')));
-    body.append(tabs, panes.general, panes.audio, panes.lyrics, panes.desktop);
+    const settingsLayout = node('div', 'settings-layout');
+    const panesHost = node('div', 'settings-panes');
+    panesHost.append(panes.general, panes.audio, panes.lyrics, panes.desktop);
+    settingsLayout.append(tabs, panesHost);
+    body.append(settingsLayout);
     selectTab(activeSettingsTab);
-    syncTabsPill = app.attachSlidingPill?.(tabs, '.settings-tab') || null;
-    syncTabsPill?.();
     updateLyricActionAvailability();
   }
   function registerSettingsSection(id, renderSection) {
@@ -1300,36 +1208,22 @@
     if (state.immersive) updateImmersiveTrack();
   }
   function updateTimingControls() {
-    if (syncDialogTiming && sameTrack(lyricDialogTrack)) {
-      const doc = lyricDocument && (!lyricDocument.trackId || lyricDocument.trackId === lyricDialogTrack) ? lyricDocument : null;
-      syncDialogTiming(doc);
-    }
+    const ready = !!currentTrackId() && !!lyricDocument && lyricDocument.trackId === currentTrackId() && ['ready', 'plain', 'instrumental'].includes(lyricDocument.status);
+    const value = Number(lyricDocument?.offsetMs) || 0;
+    const dialogInput = $('lyricOffset'); if (dialogInput && lyricDialogTrack === currentTrackId() && ready) dialogInput.value = String(value);
+    if (syncDialogTiming) syncDialogTiming(ready ? lyricDocument : null);
   }
   function displayOffset(id, value) {
-    if (!sameTrack(id)) return;
-    if (lyricRequest?.trackId === id) lyricRequest.offsetMs = value;
-    if (lyricDocument?.trackId !== id) return;
-    lyricDocument = {...lyricDocument, offsetMs: value}; renderLyrics();
+    if (!sameTrack(id) || lyricDocument?.trackId !== id) return;
+    lyricDocument = {...lyricDocument, offsetMs: value}; updateTimingControls(); renderLyrics();
   }
-  async function requestLyrics(channel, payload, accept) {
-    const id = payload.trackId;
-    if (!sameTrack(id)) return null;
-    // Only the latest request can replace the visible lyrics. Keep its offset
-    // through save settlement, even after the per-track write queue is freed.
-    const request = {trackId: id, offsetMs: offsetWrites.get(id)?.desired};
-    lyricRequest = request;
-    const isCurrent = () => lyricRequest === request && sameTrack(id);
-    try {
-      const result = await invoke(channel, payload, {isCurrent});
-      return isCurrent() ? accept(result, request) : null;
-    } finally {
-      if (lyricRequest === request) lyricRequest = null;
-    }
+  function offsetSnapshot(id) {
+    const record = offsetWrites.get(id);
+    return {epoch: record?.epoch || 0, pending: !!record?.running};
   }
-  function acceptLyrics(doc, request) {
-    lyricDocument = request.offsetMs === undefined ? doc : {...doc, offsetMs: request.offsetMs};
-    renderLyrics();
-    return lyricDocument;
+  function overlayOffset(id, doc, started) {
+    const record = offsetWrites.get(id);
+    return record && (record.running || started.pending || record.epoch > started.epoch) ? {...doc, offsetMs: record.desired} : doc;
   }
   async function persistOffset(id, record) {
     record.running = true;
@@ -1337,7 +1231,6 @@
       while (record.desired !== record.confirmed) {
         const value = record.desired;
         const result = await invoke('lyrics:offset', {trackId: id, offsetMs: value}, {quiet: true});
-        if (disposed) return;
         // A superseded document can follow a successful offset commit: the
         // service commits before resolving or refreshing the lyric document.
         if (result && (!result.trackId || result.trackId === id) && (result.offsetCommitted === true || !result.canceled)) {
@@ -1358,10 +1251,9 @@
     if (!sameTrack(id) || lyricDocument?.trackId !== id || !['ready', 'plain', 'instrumental'].includes(lyricDocument.status)) return;
     const target = Math.max(-600000, Math.min(600000, Math.round(value)));
     let record = offsetWrites.get(id);
-    if (!record) {
-      record = {confirmed: Number(lyricDocument.offsetMs) || 0, desired: target, running: false};
-      offsetWrites.set(id, record);
-    } else record.desired = target;
+    if (!record) { record = {confirmed: Number(lyricDocument.offsetMs) || 0, desired: target, running: false, epoch: 0}; offsetWrites.set(id, record); }
+    else { if (!record.running) record.confirmed = Number(lyricDocument.offsetMs) || 0; record.desired = target; }
+    record.epoch++;
     displayOffset(id, target);
     if (!record.running) {
       if (record.desired !== record.confirmed) void persistOffset(id, record);
@@ -1373,7 +1265,6 @@
     setOffset(id, reset ? 0 : (Number(lyricDocument.offsetMs) || 0) + delta);
   }
   function playerChanged(player, previous = {}) {
-    if (disposed) return;
     refreshAudioSettings?.();
     updateLyricActionAvailability();
     anchorPosition = Math.max(0, Number(player.position) || 0); anchorTime = now();
@@ -1387,11 +1278,12 @@
     if (identityChanged || listPositionChanged) lastContextOccurrence = null;
     let changed = false;
     if (id !== lyricTrackId) {
-      lyricRequest = null; searchRevision++;
+      lyricRevision++; searchRevision++;
       if (lyricDialogTrack && lyricDialogTrack !== id) { resetDialog(); notify('曲目已切换，已关闭上一首的歌词操作。'); }
       lyricTrackId = id; lyricDocument = null; activeLine = -1; follow = true;
+      extensions.drawer?.setLiveLyric?.('');
       changed = true;
-      if (state.immersive && id) loadLyrics(id);
+      if (id && (state.immersive || ['playing', 'paused'].includes(player.state))) loadLyrics(id);
     } else if (id && (identityChanged || listPositionChanged)) {
       if (state.immersive && !identityChanged) app.cancelSeekPreview();
       follow = true; changed = true;
@@ -1408,11 +1300,13 @@
         if (currentPlaybackContext) paintContextOccurrence(body, currentPlaybackContext.currentIndex, currentPlaybackContext.playbackOccurrence);
         else paintLocalPlayerOccurrence(body, player);
       }
+    } else {
+      syncFooterLyric(player);
     }
     syncLyricFrame(player);
   }
   function formatAudioSpecs(track) {
-    if (!track || state.settings.appearance?.showAudioSpecs !== true) return '';
+    if (!track || state.settings.appearance?.showAudioSpecs === false) return '';
     const codec = typeof track.codec === 'string' ? track.codec.trim().toUpperCase() : '';
     const bits = Number.isFinite(track.bitsPerSample) && track.bitsPerSample > 0 ? `${Math.round(track.bitsPerSample)}-bit` : '';
     const rate = Number.isFinite(track.sampleRate) && track.sampleRate > 0
@@ -1506,15 +1400,15 @@
   function enterImmersive() {
     if (state.immersive) {
       const active = document.activeElement;
-      if (active && (active === $('nowTitle') || active === $('miniCover'))) focusImmersiveRoot();
+      if (active && (active === $('nowTitle') || active === $('miniCover') || active === $('footerLyric'))) focusImmersiveRoot();
       return;
     }
     app.closeOrderMenu?.();
     const from = $('miniCover').getBoundingClientRect();
     savedBrowseScroll = app.getBrowseScroll();
     mountAudioButton(true);
-    app.actions.setListening(true); document.body.classList.add('listening'); $('topbar').hidden = true; $('content').hidden = true; $('immersive').hidden = false;
-    selectCabin(false);
+    app.actions.setListening(true); document.body.classList.add('listening'); glass?.refreshTheme?.(); $('topbar').hidden = true; $('content').hidden = true; if (extensions.hifiLab?.isMounted?.()) extensions.hifiLab.unmount(); else if ($('hifiLabView')) $('hifiLabView').hidden = true; $('immersive').hidden = false;
+    selectCabin('lyrics');
     updateImmersiveTrack();
     void loadPlaybackContext(true);
     carryCover($('largeCover'), from);
@@ -1534,18 +1428,25 @@
     app.actions.setListening(false);
     glass?.updateBackdrop?.();
     mountAudioButton(false);
-    document.body.classList.remove('listening'); $('immersive').hidden = true; $('topbar').hidden = false;
+    document.body.classList.remove('listening'); glass?.refreshTheme?.(); $('immersive').hidden = true; $('topbar').hidden = false;
     contextRevision++; clearContextTimer(); contextLoading = false; currentPlaybackContext = null; lastContextOccurrence = null; contextFocus = null;
     renderedContextSignature = ''; renderedContext = null; lastLockedContextAnchor = '';
     renderedContextRows.clear(); paintContextOccurrence($('cabinQueueBody'), null);
     app.clearContent($('cabinQueueBody'));
     app.clearContent($('sleeveNeighbors'));
+    extensions.acousticStage?.unmount?.();
     glass?.contextChanged(null);
-    $('content').hidden = false;
-    app.restoreBrowseScroll(savedBrowseScroll);
+    if (state.view === 'lab' && $('hifiLabView')) {
+      extensions.hifiLab?.mount?.();
+      $('hifiLabView').hidden = false;
+    } else {
+      $('content').hidden = false;
+      app.restoreBrowseScroll(savedBrowseScroll);
+    }
     stopLyricSchedule();
+    syncLyricFrame();
     carryCover($('miniCover'), from);
-    $('content')?.focus?.({preventScroll: true});
+    (state.view === 'lab' ? $('hifiLabView') : $('content'))?.focus?.({preventScroll: true});
     if (document.activeElement === $('leaveImmersive')) $('leaveImmersive')?.blur?.();
   }
   function stopLyricSchedule() {
@@ -1567,18 +1468,30 @@
     }
     return Number.isFinite(nextBoundary) ? Math.max(32, Math.min(500, Math.ceil(nextBoundary - nowMs))) : 500;
   }
+  function syncFooterLyric(player, knownIndex = null) {
+    const doc = lyricDocument;
+    if (doc?.status !== 'ready' || !Array.isArray(doc.lines) || !doc.lines.length) {
+      extensions.drawer?.setLiveLyric?.('');
+      return;
+    }
+    const idx = knownIndex !== null ? knownIndex : timeline.lineIndex(doc.lines, position(player), doc.offsetMs);
+    const line = idx >= 0 ? doc.lines[idx] : null;
+    extensions.drawer?.setLiveLyric?.(line?.text || '');
+  }
   function tick() {
     frame = null; lyricTimer = null;
     const player = state.player;
-    if (disposed || document.hidden || !state.immersive || $('lyricsColumn').hidden || player.state !== 'playing' || lyricDocument?.status !== 'ready') return;
-    paintLyrics(player);
+    if (document.hidden || player.state !== 'playing' || lyricDocument?.status !== 'ready') return;
+    if (state.immersive && !$('lyricsColumn').hidden) paintLyrics(player);
+    else syncFooterLyric(player);
     syncLyricFrame(player);
   }
   function syncLyricFrame(player = state.player) {
     const doc = lyricDocument;
-    const needed = !disposed && !document.hidden && state.immersive && !$('lyricsColumn').hidden && player.state === 'playing' && doc?.status === 'ready';
+    const immersiveVisible = state.immersive && !$('lyricsColumn').hidden;
+    const needed = !document.hidden && player.state === 'playing' && doc?.status === 'ready';
     if (!needed) { stopLyricSchedule(); return; }
-    if (doc.kind === 'word') {
+    if (immersiveVisible && doc.kind === 'word') {
       if (lyricTimer != null) { clearTimeout(lyricTimer); lyricTimer = null; }
       if (frame == null) frame = window.requestAnimationFrame(tick);
     } else {
@@ -1586,24 +1499,34 @@
       if (lyricTimer == null) lyricTimer = setTimeout(tick, nextLineDelayMs(player));
     }
   }
+  function openLyrics() {
+    if (!state.immersive) enterImmersive();
+    else {
+      selectCabin('lyrics');
+      focusImmersiveRoot();
+    }
+  }
   $('leaveImmersive').addEventListener('click', leaveImmersive, listenerOptions);
   $('nowTitle').addEventListener('click', enterImmersive, listenerOptions);
   $('miniCover').addEventListener('click', enterImmersive, listenerOptions);
+  $('footerLyric')?.addEventListener('click', openLyrics, listenerOptions);
 
   async function loadLyrics(id, force = false) {
-    if (!sameTrack(id)) return null;
+    const token = ++lyricRevision, offsetAtStart = offsetSnapshot(id);
     lyricDocument = {trackId: id, status: 'searching', kind: 'none', lines: []}; renderLyrics();
-    return requestLyrics('lyrics:resolve', {trackId: id, ...(force ? {force: true} : {})}, (result, request) => {
-      const doc = result && (!result.trackId || result.trackId === id) ? result :
-        {trackId: id, status: 'unavailable', kind: 'none', lines: [], error: '无法读取歌词，请重试。'};
-      return acceptLyrics(doc, request);
-    });
+    const result = await invoke('lyrics:resolve', {trackId: id, ...(force ? {force: true} : {})}, {isCurrent: () => token === lyricRevision && sameTrack(id)});
+    if (token !== lyricRevision || !sameTrack(id)) return null;
+    lyricDocument = overlayOffset(id, result && (!result.trackId || result.trackId === id) ? result : {trackId: id, status: 'unavailable', kind: 'none', lines: [], error: '无法读取歌词，请重试。'}, offsetAtStart);
+    renderLyrics(); syncLyricFrame(); return lyricDocument;
   }
-  function lyricCommand(channel, payload) {
-    return requestLyrics(channel, payload, (result, request) => {
-      if (!result || result.canceled || (result.trackId && result.trackId !== request.trackId)) return null;
-      return acceptLyrics(result, request);
-    });
+  async function lyricCommand(channel, payload) {
+    const id = payload.trackId, token = ++lyricRevision, before = lyricDocument, offsetAtStart = offsetSnapshot(id);
+    if (!sameTrack(id)) return null;
+    const result = await invoke(channel, payload, {isCurrent: () => token === lyricRevision && sameTrack(id)});
+    if (token !== lyricRevision || !sameTrack(id)) return null;
+    if (result?.canceled || !result) { lyricDocument = before ? overlayOffset(id, before, offsetAtStart) : before; renderLyrics(); return null; }
+    if (result.trackId && result.trackId !== id) return null;
+    lyricDocument = overlayOffset(id, result, offsetAtStart); renderLyrics(); return result;
   }
   function statusText(document) {
     if (!document) return currentTrack() && !currentTrackId() ? '当前播放来源未提供可匹配的歌词。' : '选择曲目后显示歌词。';
@@ -1653,11 +1576,11 @@
     row.addEventListener('keydown', () => { row._stillPointerDown = false; }, options);
   }
   function renderLyrics() {
-    if (disposed) return;
-    updateTimingControls();
-    if (!state.immersive) return;
     const doc = lyricDocument, player = state.player, body = $('lyricsBody'), prefs = state.settings.lyrics || {};
+    syncFooterLyric(player);
+    if (!state.immersive) return;
     syncLyricFrame(player);
+    updateTimingControls();
     $('lyricsStatus').textContent = statusText(doc);
     body.replaceChildren(); renderedLines = []; visibleRenderedLines = []; markedProximity = []; activeLine = -1;
     const statusOnly = !doc || !['ready', 'plain'].includes(doc.status);
@@ -1764,7 +1687,7 @@
     Promise.resolve().then(() => {
       layoutFollowPending = false;
       const doc = lyricDocument, player = state.player;
-      if (disposed || !state.immersive || $('lyricsColumn').hidden || !follow || doc?.status !== 'ready' || $('lyricsScroll').clientHeight <= 0) return;
+      if (!state.immersive || $('lyricsColumn').hidden || !follow || doc?.status !== 'ready' || $('lyricsScroll').clientHeight <= 0) return;
       const current = timeline.lineIndex(doc.lines, position(player), doc.offsetMs);
       if (current < 0 || !renderedLines[current] || renderedLines[current].row.hidden) return;
       if (current !== activeLine) paintLyrics(player);
@@ -1802,6 +1725,7 @@
       activeLine = next;
       if (renderedLines[next]) renderedLines[next].row.classList.add('active');
       syncLyricProximity();
+      syncFooterLyric(player, next);
       if (follow && next >= 0) scrollToActive();
     }
     const entry = renderedLines[activeLine];
@@ -1846,7 +1770,7 @@
   }
   function showSearch() {
     const id = currentTrackId();
-    if (!sameTrack(id)) return;
+    if (!id) return;
     const backOptions = settingsBackOptions();
     const body = node('div'), track = currentTrack(), description = paragraph(`为“${clean(track?.title, '未知标题')}”选择歌词版本。可预览后手动绑定。`);
     const row = node('div', 'dialog-row'), input = node('input'), source = node('select'), results = node('div'), status = paragraph('正在搜索…');
@@ -1856,7 +1780,6 @@
     input.type = 'text'; input.maxLength = 500; input.placeholder = '曲名、艺术家或其他关键词';
     input.setAttribute('aria-label', '歌词搜索词');
     const search = async () => {
-      if (!sameTrack(id)) return;
       const token = ++searchRevision, dialog = dialogRevision, query = input.value.trim(), provider = source.value;
       status.textContent = `正在搜索 ${provider === 'qq' ? 'QQ 音乐' : 'LRCLIB'}…`; results.replaceChildren();
       const found = await invoke('lyrics:search', {trackId: id, source: provider, ...(query ? {query} : {})}, {isCurrent: () => token === searchRevision && dialog === dialogRevision && sameTrack(id)});
@@ -1869,7 +1792,6 @@
         item.append(node('div', 'candidate-meta', [clean(candidate.artist, '未知艺术家'), candidate.album, candidate.duration ? time(candidate.duration) : '', candidate.source, candidate.format, kind].filter(Boolean).join(' · ')));
         const controls = node('div', 'candidate-actions');
         controls.append(button('预览', 'button', async () => {
-          if (!sameTrack(id)) return;
           const selectedSearch = searchRevision, selectedDialog = dialogRevision;
           preview.textContent = '正在读取预览…';
           const document = await invoke('lyrics:preview', {trackId: id, candidate}, {isCurrent: () => selectedSearch === searchRevision && selectedDialog === dialogRevision && sameTrack(id)});
@@ -1878,7 +1800,7 @@
         }), button('绑定此版本', 'button primary', async () => {
           const selectedDialog = dialogRevision;
           const result = await lyricCommand('lyrics:bind', {trackId: id, candidate});
-          if (!result || !sameTrack(id)) return;
+          if (!result) return;
           if (['ready', 'plain', 'instrumental'].includes(result.status)) { if (selectedDialog === dialogRevision) resetDialog(); notify('歌词版本已绑定。'); }
           else if (selectedDialog === dialogRevision) preview.textContent = previewText(result);
         }));
@@ -1895,19 +1817,12 @@
     const id = currentTrackId();
     if (!id) return;
     const result = await lyricCommand('lyrics:import', {trackId: id});
-    if (result && sameTrack(id) && ['ready', 'plain', 'instrumental'].includes(result.status)) notify('本地歌词已绑定。');
+    if (result && ['ready', 'plain', 'instrumental'].includes(result.status)) notify('本地歌词已绑定。');
   }
   $('findLyrics').addEventListener('click', showSearch, listenerOptions);
   $('importLyrics').addEventListener('click', () => { void importCurrentLyrics(); }, listenerOptions);
 
   function dispose() {
-    if (disposed) return;
-    disposed = true;
-    lyricRequest = null;
-    offsetWrites.clear();
-    lyricDocument = null;
-    syncDialogTiming = null;
-    renderedLines = []; visibleRenderedLines = []; markedProximity = [];
     mountAudioButton(false);
     refreshAudioSettings = null;
     cachedLocalOutputLabel = '';
@@ -1917,9 +1832,10 @@
     clearContextTimer();
     cancelCoverMotion();
     cancelTextMotion();
+    offsetWrites.clear();
     reducedMotionMedia?.removeEventListener?.('change', motionPreferenceChanged);
     document.removeEventListener?.('visibilitychange', onVisibilityChange);
   }
-  return Object.freeze({trackActions, playlistActions, openTrackMenu, openPlaylistMenu, openCollectionMenu, openMultiTrackMenu, choosePlaylistForTracks, confirmRemoveTracks, addTracksToQueue, showQueue, showAudioSettings, getAudioOutputLabel, playerChanged, settingsChanged, libraryChanged, enterImmersive, leaveImmersive, layoutChanged, stashSettingsControls, registerSettingsSection, dispose});
+  return Object.freeze({trackActions, playlistActions, openTrackMenu, openPlaylistMenu, openCollectionMenu, openMultiTrackMenu, choosePlaylistForTracks, confirmRemoveTracks, addTracksToQueue, showQueue, showAudioSettings, getAudioOutputLabel, playerChanged, settingsChanged, libraryChanged, enterImmersive, leaveImmersive, openLyrics, layoutChanged, stashSettingsControls, registerSettingsSection, dispose});
   }});
 })();

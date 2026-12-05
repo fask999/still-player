@@ -4,7 +4,7 @@
 // process creation or renderer-supplied backend/track identity belongs here.
 const {createHash} = require('node:crypto');
 const {performance} = require('node:perf_hooks');
-const {isVerifiedBackendSession} = require('./backend');
+const {emptySpectrum} = require('./empty-spectrum');
 const MAX_AGE = 250;
 const own = (value, key) => {if (!value || typeof value !== 'object') return undefined; try {return Object.getOwnPropertyDescriptor(value, key)?.value;} catch {return undefined;}};
 const integer = (value, min = 0, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(value) && value >= min && value <= max;
@@ -15,13 +15,9 @@ const REASONS = new Set(['component-not-connected', 'awaiting-native-discontinui
   'track-mismatch', 'snapshot-invalidated', 'disposed', 'apple-protected-spectrum-unavailable', 'playback-unavailable', 'paused', 'stopped',
   'server-pid-mismatch', 'read-timeout', 'component-unavailable', 'not-playing', 'no-track', 'no-pcm', 'insufficient-pcm', 'unsupported-format',
   'analysis-failed', 'stream-unavailable', 'initializing']);
-function emptySpectrum({source = 'local', status = 'unavailable', reason = 'spectrum-unavailable', trackId = null, generation = null} = {}) {
-  return {schemaVersion: 1, source, status, available: false, reason, trackId, generation, units: 'dBFS', floorDbfs: -100, ceilingDbfs: 0,
-    calibration: 'rms-full-scale-1', analyzedSampleRate: null, fftSize: 4096, window: 'hann-periodic', channels: null,
-    streamId: null, sequence: null, ageMs: null, bands: []};
-}
 function createPlayerSpectrumService({client, getPlayer, getGeneration, getBackendInfo, getBackendSession, getAudioTransportStatus,
   monotonicClock = () => performance.now()} = {}) {
+  const {isVerifiedBackendSession} = require('./backend');
   const lifetimes = new Map(); let disposed = false;
   let cachedStream = null;
   function view() {
