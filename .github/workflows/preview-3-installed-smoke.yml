@@ -48,7 +48,7 @@ jobs:
           $env:STILL_SMOKE_TEST = '1'
           Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
           $env:STILL_SMOKE_PLAN = Join-Path $env:RUNNER_TEMP 'still-release-smoke.json'
-          Set-Content -LiteralPath u{24}env:STILL_SMOKE_PLAN -Value '[{"action":"click","selector":"[data-view=\"library\"]"},{"action":"screenshot","name":"library"},{"action":"click","selector":"[data-view=\"albums\"]"},{"action":"screenshot","name":"albums"}]' -Encoding utf8NoBOM
+          Set-Content -LiteralPath $env:STILL_SMOKE_PLAN -Value '[{"action":"click","selector":"[data-view=\"library\"]"},{"action":"screenshot","name":"library"},{"action":"click","selector":"[data-view=\"albums\"]"},{"action":"screenshot","name":"albums"}]' -Encoding utf8NoBOM
           $app = Start-Process -FilePath (Join-Path $install 'Still.exe') -ArgumentList @("--user-data-dir=$env:RUNNER_TEMP\still-preview3-profile") -PassThru -WindowStyle Hidden
           if (!$app.WaitForExit(90000)) { Stop-Process -Id $app.Id -Force; throw 'App smoke test timed out' }
           $report = Get-Content -Raw -LiteralPath (Join-Path $env:STILL_DATA_DIR 'desktop-smoke.json') | ConvertFrom-Json
