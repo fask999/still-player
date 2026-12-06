@@ -47,6 +47,8 @@ jobs:
           $env:STILL_DATA_DIR = Join-Path $env:RUNNER_TEMP 'still-preview3-data'
           $env:STILL_SMOKE_TEST = '1'
           Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+          $env:STILL_SMOKE_PLAN = Join-Path $env:RUNNER_TEMP 'still-release-smoke.json'
+          Set-Content -LiteralPath u{24}env:STILL_SMOKE_PLAN -Value '[{"action":"click","selector":"[data-view=\"library\"]"},{"action":"screenshot","name":"library"},{"action":"click","selector":"[data-view=\"albums\"]"},{"action":"screenshot","name":"albums"}]' -Encoding utf8NoBOM
           $app = Start-Process -FilePath (Join-Path $install 'Still.exe') -ArgumentList @("--user-data-dir=$env:RUNNER_TEMP\still-preview3-profile") -PassThru -WindowStyle Hidden
           if (!$app.WaitForExit(90000)) { Stop-Process -Id $app.Id -Force; throw 'App smoke test timed out' }
           $report = Get-Content -Raw -LiteralPath (Join-Path $env:STILL_DATA_DIR 'desktop-smoke.json') | ConvertFrom-Json
@@ -82,11 +84,12 @@ jobs:
           test "$(cat /opt/still-player/resources/app/SOURCE-COMMIT.txt)" = "$STILL_SOURCE_COMMIT"
           test "$(cat Still-GStreamer/resources/app/SOURCE-COMMIT.txt)" = "$STILL_SOURCE_COMMIT"
           diff -qr /opt/still-player/resources/app/src Still-GStreamer/resources/app/src
+          printf '%s\n' '[{"action":"click","selector":"[data-view=\"library\"]"},{"action":"screenshot","name":"library"},{"action":"click","selector":"[data-view=\"albums\"]"},{"action":"screenshot","name":"albums"}]' > "$work/smoke-plan.json"
           for version in installed portable; do
             launch=/usr/bin/still-player
             if [[ $version == portable ]]; then launch="$work/Still-GStreamer/Still"; fi
             set +e
-            env STILL_SMOKE_TEST=1 STILL_DATA_DIR="$work/$version-data" timeout 90s \
+            env STILL_SMOKE_TEST=1 STILL_SMOKE_PLAN="$work/smoke-plan.json" STILL_DATA_DIR="$work/$version-data" timeout 90s \
               xvfb-run -a dbus-run-session -- "$launch" --no-sandbox --user-data-dir="$work/$version-profile" > "$version.log" 2>&1
             status=$?
             set -e
