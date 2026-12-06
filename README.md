@@ -3,7 +3,7 @@
 STILL · 静室是一款面向 **Windows x64** 与 **Ubuntu x64** 的独立本地 Hi-Fi 桌面音乐播放器。基于原生 **GStreamer** 播放与离线分析引擎，配合 **Acoustic Gallery 2.0** 界面，在安静克制的唱片库、可视化信号路径与音频实验室之间专注本地无损聆听。
 
 > **当前发布概览**
-> - **最新预发布（推荐体验）**：[`installers-1.1.3-preview.2`](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.2) — **STILL 1.1.3（Acoustic Gallery 2.0 + GStreamer 原生 Hi-Fi 引擎 + 真 20Hz 实时频谱）**，提供 Windows x64 与 Ubuntu x64 安装包。
+> - **最新预发布（推荐体验）**：[`installers-1.1.3-preview.3`](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.3) — **STILL 1.1.3（Acoustic Gallery 2.0 + GStreamer 原生 Hi-Fi 引擎 + 真 20Hz 实时频谱）**，提供 Windows x64 与 Ubuntu x64 安装包。
 > - **历史稳定版（旧架构）**：[`v1.1.2`](https://github.com/fask999/still-player/releases/tag/v1.1.2) — 对应当前 `main` 分支历史源码基线的旧版 Windows（foobar2000 + Apple Music）发布包。
 
 ![STILL 本地唱片库界面](docs/images/library.png)
@@ -14,7 +14,7 @@ STILL · 静室是一款面向 **Windows x64** 与 **Ubuntu x64** 的独立本�
 
 ## 下载与安装（STILL 1.1.3 预发布）
 
-前往 [STILL 1.1.3 — Acoustic Gallery 2.0 Releases 页面](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.2) 下载对应平台安装包及 `SHA256SUMS.txt` 校验文件：
+前往 [STILL 1.1.3 — Acoustic Gallery 2.0 Releases 页面](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.3) 下载对应平台安装包及 `SHA256SUMS.txt` 校验文件：
 
 ### Windows x64（Windows 10 / 11）
 
@@ -70,7 +70,7 @@ npm test
 npm run lint
 ```
 
-干净检出的 Node 测试有 248 项通过、20 项跳过。Windows GStreamer 播放进程和私有 WASAPI2 插件通过编译，另有 4 项离线联动通过、1 项跳过。ESLint 报告 12 处未使用变量。Ubuntu 安装包构建和物理 DAC 播放未在本次验证中运行。
+干净检出的 Node 测试有 248 项通过、20 项跳过。Windows GStreamer 播放进程和私有 WASAPI2 插件通过编译，另有 4 项离线联动通过、1 项跳过。ESLint 报告 12 处未使用变量。预览安装包的 Windows 与 Ubuntu 24.04 启动验证见 [安装包验证记录](https://github.com/fask999/still-player/actions/runs/47598386139)。
 
 原生编译与 Linux 打包步骤见 [GStreamer 本地播放指南](docs/gstreamer-playback.md)。
 

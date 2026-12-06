@@ -5,6 +5,8 @@
 
 源码提交 [`244f7c06b1b38986c4ba5b5a534137d6837337e4`](https://github.com/fask999/still-player/commit/244f7c06b1b38986c4ba5b5a534137d6837337e4)。
 
+双平台安装包见 [installers-1.1.3-preview.3](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.3)。
+
 - 改善本地切歌与音量调节的并发行为。选曲等待盲听输出释放时，随后提交的静音设置可以继续生效。
 - 统一文件选择器和拖放的本地导入预检。刷新曲库时重新核验音频文件和目录身份，常规元数据读取失败仍允许播放可用音频。
 - 将响度增益计算的量化余量与原生 PCM 处理对齐。
