@@ -46,7 +46,7 @@ jobs:
           }
           $env:STILL_DATA_DIR = Join-Path $env:RUNNER_TEMP 'still-preview3-data'
           $env:STILL_SMOKE_TEST = '1'
-          $env:STILL_SMOKE_LYRICS_FIXTURE = '1'
+          Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
           $app = Start-Process -FilePath (Join-Path $install 'Still.exe') -ArgumentList @("--user-data-dir=$env:RUNNER_TEMP\still-preview3-profile") -PassThru -WindowStyle Hidden
           if (!$app.WaitForExit(90000)) { Stop-Process -Id $app.Id -Force; throw 'App smoke test timed out' }
           $report = Get-Content -Raw -LiteralPath (Join-Path $env:STILL_DATA_DIR 'desktop-smoke.json') | ConvertFrom-Json
@@ -86,7 +86,7 @@ jobs:
             launch=/usr/bin/still-player
             if [[ $version == portable ]]; then launch="$work/Still-GStreamer/Still"; fi
             set +e
-            env STILL_SMOKE_TEST=1 STILL_SMOKE_LYRICS_FIXTURE=1 STILL_DATA_DIR="$work/$version-data" timeout 90s \
+            env STILL_SMOKE_TEST=1 STILL_DATA_DIR="$work/$version-data" timeout 90s \
               xvfb-run -a dbus-run-session -- "$launch" --no-sandbox --user-data-dir="$work/$version-profile" > "$version.log" 2>&1
             status=$?
             set -e
