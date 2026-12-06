@@ -1,0 +1,100 @@
+name: STILL 1.1.3 preview 3 package verification
+on:
+  push:
+    branches: [release-verify/1.1.3-preview.3]
+
+jobs:
+  smoke:
+    if: github.repository == 'fask999/still-player'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    permissions:
+      contents: write # GitHub requires repository push access to see draft release assets.
+    env:
+      STILL_SOURCE_COMMIT: 244f7c06b1b38986c4ba5b5a534137d6837337e4
+      STILL_DRAFT_RELEASE: '470832343'
+    steps:
+      - name: Download and test Windows x64 installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $endpoint = "repos/$env:GITHUB_REPOSITORY/releases/$env:STILL_DRAFT_RELEASE"
+          $draft = gh api $endpoint | ConvertFrom-Json
+          if (!$draft.draft -or $draft.tag_name -ne 'installers-1.1.3-preview.3' -or $draft.target_commitish -ne $env:STILL_SOURCE_COMMIT) { throw 'Unexpected draft' }
+          $asset = $draft.assets | Where-Object name -eq 'STILL-1.1.3-Setup-x64.exe'
+          if (!$asset -or $asset.digest -ne 'sha256:a97489f7721120d108e10cd30ec34fea3ee280ab839a0488c9296b80035e3fe5') { throw 'Installer digest mismatch' }
+          $exe = Join-Path $env:RUNNER_TEMP $asset.name
+          gh api -H 'Accept: application/octet-stream' "repos/$env:GITHUB_REPOSITORY/releases/assets/$($asset.id)" > $exe
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash $exe).Hash.ToLowerInvariant() -ne $asset.digest.Substring(7)) { throw 'Installer download failed verification' }
+          Remove-Item Env:GH_TOKEN
+          $install = Join-Path $env:RUNNER_TEMP 'still-preview3'
+          if (Test-Path -LiteralPath $install) { throw 'Expected a fresh installer destination' }
+          $setup = Start-Process -FilePath $exe -ArgumentList @('/S', "/D=$install") -PassThru -WindowStyle Hidden
+          if (!$setup.WaitForExit(180000) -or $setup.ExitCode -ne 0) { throw 'Silent installation failed' }
+          $metadata = Get-Content -Raw -LiteralPath (Join-Path $install 'BUILD-INFO.json') | ConvertFrom-Json
+          if ($metadata.gitCommit -ne $env:STILL_SOURCE_COMMIT) { throw 'Installed source identity mismatch' }
+          foreach ($entry in $metadata.files.PSObject.Properties) {
+            $target = Join-Path $install $entry.Name
+            if (!(Test-Path -LiteralPath $target -PathType Leaf) -or (Get-FileHash -LiteralPath $target).Hash.ToLowerInvariant() -ne $entry.Value.sha256) { throw "Installed file hash mismatch: $($entry.Name)" }
+          }
+          $env:STILL_DATA_DIR = Join-Path $env:RUNNER_TEMP 'still-preview3-data'
+          $env:STILL_SMOKE_TEST = '1'
+          $env:STILL_SMOKE_LYRICS_FIXTURE = '1'
+          $app = Start-Process -FilePath (Join-Path $install 'Still.exe') -ArgumentList @("--user-data-dir=$env:RUNNER_TEMP\still-preview3-profile") -PassThru -WindowStyle Hidden
+          if (!$app.WaitForExit(90000)) { Stop-Process -Id $app.Id -Force; throw 'App smoke test timed out' }
+          $report = Get-Content -Raw -LiteralPath (Join-Path $env:STILL_DATA_DIR 'desktop-smoke.json') | ConvertFrom-Json
+          if (!$report.passed) { $report | ConvertTo-Json -Depth 5; throw 'Windows desktop smoke failed' }
+          Write-Output "Installed and verified $($metadata.files.PSObject.Properties.Count) Windows payload entries; desktop smoke passed."
+
+      - name: Download and test the Ubuntu DEB and portable archive
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/still-preview3"
+          mkdir "$work"
+          cd "$work"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$STILL_DRAFT_RELEASE" > draft.json
+          jq -e --arg source "$STILL_SOURCE_COMMIT" '.draft and .tag_name == "installers-1.1.3-preview.3" and .target_commitish == $source' draft.json >/dev/null
+          for file in still-player_1.1.3_amd64.deb STILL-1.1.3-Ubuntu-x64.tar.gz; do
+            asset=$(jq -er --arg file "$file" '.assets[] | select(.name == $file) | .id' draft.json)
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset" > "$file"
+          done
+          unset GH_TOKEN
+          sha256sum --check --strict <<'CHECKSUMS'
+          cb340cda0fd7a4b960c43e3b85b64ed297bfa752920beaaef36334f0888c0c9e  still-player_1.1.3_amd64.deb
+          2f3798c9183aae4492f2fa69f1c69c6e63fe7f2a6b336e65c5445fa4ac35e028  STILL-1.1.3-Ubuntu-x64.tar.gz
+          CHECKSUMS
+          dpkg-deb --info still-player_1.1.3_amd64.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth dbus-daemon gstreamer1.0-tools gstreamer1.0-plugins-bad gstreamer1.0-libav "$work/still-player_1.1.3_amd64.deb"
+          test -z "$(dpkg --verify still-player)"
+          tar -xzf STILL-1.1.3-Ubuntu-x64.tar.gz
+          test "$(cat /opt/still-player/resources/app/SOURCE-COMMIT.txt)" = "$STILL_SOURCE_COMMIT"
+          test "$(cat Still-GStreamer/resources/app/SOURCE-COMMIT.txt)" = "$STILL_SOURCE_COMMIT"
+          diff -qr /opt/still-player/resources/app/src Still-GStreamer/resources/app/src
+          for version in installed portable; do
+            launch=/usr/bin/still-player
+            if [[ $version == portable ]]; then launch="$work/Still-GStreamer/Still"; fi
+            set +e
+            env STILL_SMOKE_TEST=1 STILL_SMOKE_LYRICS_FIXTURE=1 STILL_DATA_DIR="$work/$version-data" timeout 90s \
+              xvfb-run -a dbus-run-session -- "$launch" --no-sandbox --user-data-dir="$work/$version-profile" > "$version.log" 2>&1
+            status=$?
+            set -e
+            if [[ ! -f "$version-data/desktop-smoke.json" ]] || ! jq -e '.passed' "$version-data/desktop-smoke.json"; then
+              cat "$version.log"
+              if [[ -f "$version-data/desktop-smoke.json" ]]; then cat "$version-data/desktop-smoke.json"; fi
+              exit 1
+            fi
+            test "$status" -eq 0
+            echo "$version desktop smoke passed"
+          done
