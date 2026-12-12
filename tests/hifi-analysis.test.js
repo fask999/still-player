@@ -148,6 +148,45 @@ after(() => {
   else fs.rmSync(root, {recursive: true, force: true});
 });
 
+test('probes never displace album scans and analysis keys retain DSP and range identity', async () => {
+  const calls = {probe: 0, album: 0};
+  const local = createHifiAnalysis({executable: process.execPath, scan: async (_engine, {job}) => ({count: ++calls[job]})});
+  const file = await request(__filename);
+  const tracks = Array.from({length: 100}, (_, index) => ({...file, startNs: index * 1000}));
+  for (const size of [11, 12, 13, 30, 100]) {
+    const album = tracks.slice(0, size);
+    const initial = await local.analyzeAlbum(album);
+    for (const track of album) await local.probe(track);
+    assert.deepEqual(await local.analyzeAlbum(album), initial);
+  }
+  assert.deepEqual(calls, {probe: 100, album: 5});
+  await local.analyzeAlbum(tracks, {dsp: {targetRate: 48000}});
+  await local.analyzeAlbum([{...file, rangeWitness: 'changed'}]);
+  assert.equal(calls.album, 7);
+});
+
+test('identical concurrent analyses share one scan without sharing cancellation', {timeout: 5000}, async () => {
+  const file = await request(__filename), started = Promise.withResolvers(), finish = Promise.withResolvers();
+  const controller = new AbortController();
+  let scans = 0;
+  const local = createHifiAnalysis({executable: process.execPath, scan: async (_engine, _job, signal) => {
+    scans++; started.resolve(signal); return finish.promise;
+  }});
+  const first = local.analyze(file);
+  const worker = await started.promise;
+  const other = local.analyze(file, {signal: controller.signal});
+  await new Promise(resolve => {
+    const listen = controller.signal.addEventListener.bind(controller.signal);
+    controller.signal.addEventListener = (...args) => {listen(...args); resolve();};
+  });
+  controller.abort();
+  await assert.rejects(other, {code: 'ERR_HIFI_CANCELLED'});
+  assert.equal(worker.aborted, false);
+  finish.resolve({value: 1});
+  assert.deepEqual(await first, {value: 1});
+  assert.equal(scans, 1);
+});
+
 test('main-only analysis rejects missing authorization and already-cancelled work', async () => {
   const local = createHifiAnalysis({executable: process.execPath});
   await assert.rejects(local.analyze({path: process.execPath}), {code: 'ERR_HIFI_REQUEST'});

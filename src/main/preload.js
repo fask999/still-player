@@ -7,7 +7,7 @@ const channels = new Set([
   'desktop:status', 'desktop:sleepTimer:set', 'desktop:sleepTimer:cancel',
   'dac:list', 'dac:prepare', 'dac:confirm', 'dac:revoke',
   'source:status', 'backend:retry',
-  'library:list', 'library:import', 'library:refresh', 'library:remove', 'library:reveal',
+  'library:list', 'library:requestCovers', 'library:import', 'library:refresh', 'library:remove', 'library:reveal',
   'playlist:create', 'playlist:rename', 'playlist:delete', 'playlist:addTracks', 'playlist:removeItem', 'playlist:moveItem',
   'player:state', 'player:context', 'player:spectrum', 'player:play', 'player:toggle', 'player:pause', 'player:stop', 'player:next', 'player:previous', 'player:seek', 'player:volume', 'player:order',
   'queue:list', 'queue:add', 'queue:remove', 'queue:clear', 'audio:outputs', 'audio:select', 'audio:details', 'audio:precisionPolicy',

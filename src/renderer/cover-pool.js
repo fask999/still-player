@@ -13,6 +13,8 @@
 
   function createCoverPool({
     icon,
+    requestCovers,
+    VisibilityObserver = globalThis.IntersectionObserver,
     getTrack = () => null,
     doc = typeof document !== 'undefined' ? document : null,
     maxPooledImages = 64,
@@ -27,6 +29,19 @@
     const releasedCovers = new Map();
     const coverPool = new Map();
     const coverDependencies = new Map();
+    const visibility = requestCovers && VisibilityObserver ? new VisibilityObserver(entries => {
+      const visible = new Set();
+      for (const {target, isIntersecting} of entries) {
+        if (!isIntersecting) continue;
+        visibility.unobserve(target);
+        const binding = coverBindings.get(target);
+        if (!binding || binding.url) continue;
+        const id = binding.ids.find(value => getTrack(value)?.coverMetadataStatus === 'idle');
+        if (id) visible.add(id);
+      }
+      const ids = [...visible];
+      for (let offset = 0; offset < ids.length; offset += 128) requestCovers(ids.slice(offset, offset + 128));
+    }) : null;
     let pooledImages = 0;
     let pooledBytes = 0;
 
@@ -61,6 +76,8 @@
       }
       binding.options = options || binding.options || {};
       binding.ids = [...new Set((binding.options.ids || []).filter(id => typeof id === 'string'))];
+      if (visibility && !binding.url && binding.ids.some(id => getTrack(id)?.coverMetadataStatus === 'idle')) visibility.observe(binding.container);
+      else visibility?.unobserve(binding.container);
       for (const id of binding.ids) {
         if (!coverDependencies.has(id)) coverDependencies.set(id, new Set());
         coverDependencies.get(id).add(binding.container);
@@ -246,6 +263,7 @@
     }
 
     function dispose(root = doc?.body) {
+      visibility?.disconnect();
       if (root) releaseCovers(root);
       for (const container of [...activeCovers]) releaseCover(container);
       coverPool.clear();

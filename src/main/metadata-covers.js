@@ -90,11 +90,12 @@ function createMetadataCoverService({cacheDirectory, artworkUrlFor, fetchImpl = 
   if (!cacheDirectory || typeof artworkUrlFor !== 'function' || typeof fetchImpl !== 'function') throw new TypeError('Metadata cache, artwork registrar and fetch are required.');
   const directory = path.resolve(cacheDirectory), indexFile = path.join(directory, 'index.json');
   const cache = new Map(), jobs = new Map(), trackKeys = new Map(), keyTracks = new Map(), trackStatuses = new Map();
-  const pendingIds = new Set(), fullKeys = new Set();
+  const pendingIds = new Set(), fullKeys = new Map(), cooldowns = new Map();
   const transport = createBoundedSerialFetch({fetchImpl, maxConcurrent: LIMITS.maxConcurrent, maxQueued: LIMITS.maxQueued,
     timeoutMs: LIMITS.timeoutMs, timeoutFrom: 'start', minRequestIntervalMs: 1000, intervalFrom: 'start', clock});
   let initialization, ready = false, unavailable = false, closed = false, generation = 0, contactGeneration = 0;
   let writes = Promise.resolve(), notificationQueued = false;
+  let flushTimer, lastWrite = -Infinity, priorityKey;
   let currentContact = normalizeMusicBrainzContact(contact);
   // The old UA option remains only for injected fixture transports. Runtime
   // callers supply contact and never infer identity from the machine/account.
@@ -126,7 +127,7 @@ function createMetadataCoverService({cacheDirectory, artworkUrlFor, fetchImpl = 
     if (previous !== undefined) {
       const ids = keyTracks.get(previous); ids?.delete(track.id);
       if (!ids?.size) {
-        keyTracks.delete(previous); fullKeys.delete(previous);
+        keyTracks.delete(previous); fullKeys.delete(previous); cooldowns.delete(previous);
         const job = jobs.get(previous);
         if (job) {jobs.delete(previous); job.controller.abort();}
       }
@@ -145,10 +146,19 @@ function createMetadataCoverService({cacheDirectory, artworkUrlFor, fetchImpl = 
     if (!Array.isArray(trackIds)) return;
     for (const id of trackIds) if (typeof id === 'string') register({id}, undefined);
   }
+  function evict(key) {
+    const entry = cache.get(key);
+    if (entry && entry.status !== 'matched' && keyTracks.has(key)) {
+      cooldowns.set(key, {checkedAt: entry.checkedAt, status: entry.status});
+    }
+    cache.delete(key);
+  }
   async function persist(epoch) {
+    clearTimeout(flushTimer); flushTimer = null;
+    lastWrite = performance.now();
     const entries = [...cache].map(([key, value]) => ({key, ...value}));
     while (Buffer.byteLength(JSON.stringify({version: 2, entries})) > LIMITS.maxIndexBytes && entries.length) {
-      cache.delete(entries[0].key); entries.shift();
+      evict(entries.shift().key);
     }
     writes = writes.catch(() => {}).then(async () => {
       if (epoch !== contactGeneration) return;
@@ -165,6 +175,14 @@ function createMetadataCoverService({cacheDirectory, artworkUrlFor, fetchImpl = 
       } finally {if (handle) await handle.close().catch(() => {}); await fs.unlink(temporary).catch(() => {});}
     });
     await writes;
+  }
+  function schedulePersist(epoch) {
+    const delay = 3000 - (performance.now() - lastWrite);
+    if (delay <= 0) return persist(epoch);
+    if (!flushTimer) {
+      flushTimer = setTimeout(() => {void persist(epoch).catch(() => {});}, delay);
+      flushTimer.unref?.();
+    }
   }
   function initialize() {
     if (initialization) return initialization;
@@ -224,16 +242,23 @@ function createMetadataCoverService({cacheDirectory, artworkUrlFor, fetchImpl = 
       return selectMatch(await boundedJson(response, context), info);
     }, {signal: controller.signal});
   }
-  function enqueue(info) {
+  function enqueue(info, priority = false) {
     const {key} = info, controller = new AbortController(), epoch = generation, persistenceEpoch = contactGeneration;
     const request = query(info, controller);
     if (request.admitted === false) {
       void request.result.catch(() => {});
-      if (keyTracks.has(key)) fullKeys.add(key);
+      if (keyTracks.has(key)) {
+        if (priority) priorityKey = key;
+        fullKeys.delete(key); fullKeys.set(key, info);
+        if (fullKeys.size > 128) {
+          for (const oldest of fullKeys.keys()) if (oldest !== priorityKey) {fullKeys.delete(oldest); break;}
+        }
+      }
       return 'queue-full';
     }
     fullKeys.delete(key);
-    const job = {controller, key, promise: null}; jobs.set(key, job);
+    if (priority) request.prioritize();
+    const job = {controller, key, prioritize: request.prioritize, promise: null}; jobs.set(key, job);
     job.promise = (async () => {
       let result;
       try {result = await request.result;} catch (error) {
@@ -241,21 +266,20 @@ function createMetadataCoverService({cacheDirectory, artworkUrlFor, fetchImpl = 
         result = {status: 'failed'};
       }
       if (closed || epoch !== generation) return;
+      cooldowns.delete(key);
       cache.delete(key); cache.set(key, {...info, ...result, checkedAt: Date.now()});
-      while (cache.size > LIMITS.maxEntries) {
-        const evicted = cache.keys().next().value;
-        cache.delete(evicted); notifyKey(evicted);
-      }
+      while (cache.size > LIMITS.maxEntries) evict(cache.keys().next().value);
       if (jobs.get(key) === job) jobs.delete(key);
-      try {await persist(persistenceEpoch);} catch { /* A transient disk failure must not interrupt playback. */ }
+      try {await schedulePersist(persistenceEpoch);} catch {}
       if (!closed && epoch === generation) notifyKey(key);
     })().finally(() => {if (jobs.get(key) === job) jobs.delete(key);});
     // The shared scheduler owns real fetch/body/cancel slots, including a
     // transport that ignores abort after this job's logical result has settled.
     void request.settled.then(() => {
-      if (!closed && epoch === generation) {
+      if (!closed && requestUserAgent) {
         let capacity = LIMITS.maxQueued - transport.getState().queued;
-        for (const waitingKey of fullKeys) {if (capacity-- <= 0) break; notifyKey(waitingKey);}
+        if (capacity && fullKeys.has(priorityKey)) {enqueue(fullKeys.get(priorityKey), true); capacity--;}
+        for (const waiting of fullKeys.values()) {if (capacity-- <= 0) break; enqueue(waiting);}
       }
     });
     return 'queued';
@@ -264,15 +288,14 @@ function createMetadataCoverService({cacheDirectory, artworkUrlFor, fetchImpl = 
     const next = normalizeMusicBrainzContact(value), agent = next ? `STILL/${productVersion} (${next})` : '';
     if (currentContact === next && requestUserAgent === agent) return currentContact;
     currentContact = next; requestUserAgent = agent; generation++; contactGeneration++;
+    if (flushTimer) void persist(contactGeneration).catch(() => {});
     pendingIds.clear();
     for (const job of jobs.values()) job.controller.abort();
-    jobs.clear(); fullKeys.clear();
-    // Runtime re-decorates these indexed IDs, scheduling only their current
-    // metadata. A track moved to another album cannot receive an old-key patch.
-    notifyIds([...trackStatuses].filter(([, status]) => ['initializing', 'queued', 'queue-full', 'source-unavailable'].includes(status)).map(([id]) => id));
+    jobs.clear(); fullKeys.clear(); priorityKey = undefined;
+    notifyIds([...trackStatuses].filter(([, status]) => ['initializing', 'idle', 'queued', 'queue-full', 'source-unavailable'].includes(status)).map(([id]) => id));
     return currentContact;
   }
-  function decorateTrack(track) {
+  function decorateTrack(track, {lookup = true, priority = false} = {}) {
     if (!track || typeof track !== 'object') return track;
     if (typeof track.coverUrl === 'string' && track.coverUrl.trim()) {register(track, undefined); return track;}
     // IDs must already belong to indexed metadata. Never inspect audio files to
@@ -307,7 +330,7 @@ function createMetadataCoverService({cacheDirectory, artworkUrlFor, fetchImpl = 
     else if (!ready) {status = 'initializing'; void initialize();}
     else if (unavailable) status = 'cache-unavailable';
     else {
-      const entry = cache.get(info.key), cooldown = entry?.status === 'failed' ? LIMITS.failureCooldownMs : LIMITS.negativeCooldownMs;
+      const entry = cache.get(info.key) || cooldowns.get(info.key), cooldown = entry?.status === 'failed' ? LIMITS.failureCooldownMs : LIMITS.negativeCooldownMs;
       if (entry && (entry.status === 'matched' || Date.now() - entry.checkedAt < cooldown)) {
         status = entry.status;
         if (status === 'matched') {
@@ -316,8 +339,12 @@ function createMetadataCoverService({cacheDirectory, artworkUrlFor, fetchImpl = 
           else attribution = {provider: entry.provider, source: entry.source, releaseId: entry.releaseId, sourceUrl: entry.sourceUrl};
         }
       } else if (!requestUserAgent) status = 'source-unavailable';
-      else if (jobs.has(info.key)) status = 'queued';
-      else status = enqueue(info);
+      else if (jobs.has(info.key)) {
+        if (priority) jobs.get(info.key).prioritize();
+        status = 'queued';
+      }
+      else if (!lookup) status = 'idle';
+      else status = enqueue(info, priority);
     }
     const decorated = {...track, coverUrl, coverMetadataStatus: status};
     if (attribution) decorated.coverMetadataSource = attribution;
@@ -326,7 +353,7 @@ function createMetadataCoverService({cacheDirectory, artworkUrlFor, fetchImpl = 
   }
   function decorateSnapshot(snapshot) {
     if (!snapshot || !Array.isArray(snapshot.tracks)) return snapshot;
-    return {...snapshot, tracks: snapshot.tracks.map(decorateTrack)};
+    return {...snapshot, tracks: snapshot.tracks.map(track => decorateTrack(track, {lookup: false}))};
   }
   async function close() {
     const pending = [...jobs.values()];
@@ -337,6 +364,7 @@ function createMetadataCoverService({cacheDirectory, artworkUrlFor, fetchImpl = 
     }
     await Promise.allSettled(pending.map(job => job.promise));
     if (initialization) await initialization;
+    if (flushTimer) await persist(contactGeneration).catch(() => {});
     await writes.catch(() => {});
   }
   return {initialize, decorateSnapshot, decorateTrack, setContact, forgetTracks, close};

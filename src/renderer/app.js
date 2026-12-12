@@ -49,6 +49,7 @@
   const libraryStore = libraryState.createLibraryState({fetchSnapshot: () => invoke('library:list', {}, {quiet: true}), onChange: acceptLibrary, onError: notify});
   const covers = coverPool.createCoverPool({
     icon,
+    requestCovers: trackIds => invoke('library:requestCovers', {trackIds}, {quiet: true}),
     getTrack: id => libraryStore.getTrack(id),
     doc: document
   });

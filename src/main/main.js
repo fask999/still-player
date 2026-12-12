@@ -366,15 +366,16 @@ async function run({runtimeBoundary} = {}) {
   const {createLyricsService} = require('./lyrics');
   const {createQqLyricsClient} = require('./qq-lyrics');
   let metadataCovers = null;
-  const decorateTrack = value => metadataCovers && !shuttingDown && !shutdownFailure && !failures.isFatal() ? metadataCovers.decorateTrack(value) : value;
-  const decorateLibrarySnapshot = value => ({...value, tracks: value.tracks.map(decorateTrack),
+  const decorateTrack = (value, options = {priority: true}) => metadataCovers && !shuttingDown && !shutdownFailure && !failures.isFatal() ? metadataCovers.decorateTrack(value, options) : value;
+  const decorateLibraryTrack = value => decorateTrack(value, {lookup: false});
+  const decorateLibrarySnapshot = value => ({...value, tracks: value.tracks.map(decorateLibraryTrack),
     eventCursors: {...value.eventCursors, metadata: {streamId: metadataStreamUUID, sequence: metadataSequence}}});
   libraryView = createLibraryView();
   const library = createLibraryService({dataDir, coverTransform: createNativeCoverTransform(nativeImage),
     gstreamerCue: true, returnDeltas: true, onDelta: delta => {
     if (!libraryView.apply(delta)) return;
     if (delta.removedTrackIds?.length) metadataCovers?.forgetTracks(delta.removedTrackIds);
-    emit('library', {...delta, tracks: delta.tracks.map(decorateTrack)});
+    emit('library', {...delta, tracks: delta.tracks.map(decorateLibraryTrack)});
   }, dialog, shell});
   fatalServices.push(() => library.close());
   const shutdownCoverGc = createShutdownCoverGc({library, record: (event, details) => runtimeLog.record(event, details)});
@@ -417,7 +418,7 @@ async function run({runtimeBoundary} = {}) {
         const available = await library.getTracks(trackIds);
         if (shuttingDown || shutdownFailure || failures.isFatal()) return;
         const current = new Map(libraryView.getTracks(trackIds).map(track => [track.id, track]));
-        const tracks = available.filter(track => requested.get(track.id) && current.get(track.id) === requested.get(track.id)).map(decorateTrack);
+        const tracks = available.filter(track => requested.get(track.id) && current.get(track.id) === requested.get(track.id)).map(decorateLibraryTrack);
         if (!tracks.length) return;
         const {revision} = libraryView.summary();
         emit('library', {kind: 'library-delta', eventId: 'metadata:' + metadataStreamUUID + ':' + (++metadataSequence),
@@ -522,7 +523,7 @@ async function run({runtimeBoundary} = {}) {
     getLibraryTracks: libraryView.tracks, findLibraryTrackByLocation: libraryView.findTrackByLocation, getPlayerTracks: state => libraryView.playerTracks(state),
     getQueueTracks: queue => libraryView.queueTracks(queue), getLibraryPlaylist: id => libraryView.getPlaylist(id), libraryReturnsDeltas: true,
     onSettingsChanged: value => {metadataCovers?.setContact(value.onlineCovers?.musicBrainzContact || ''); desktop?.observeSettings(value);}, getBackendInfo,
-    getRuntimeState: () => ({readOnly: Boolean(shutdownFailure), fatal: failures.isFatal(), shuttingDown}), getLyricsTrack, decorateLibrarySnapshot, decorateTrack,
+    getRuntimeState: () => ({readOnly: Boolean(shutdownFailure), fatal: failures.isFatal(), shuttingDown}), getLyricsTrack, decorateLibrarySnapshot, decorateTrack, decorateLibraryTrack,
     readSpectrum: () => shuttingDown || shutdownFailure ? emptySpectrum({reason: 'disposed'}) :
       local.readSpectrum({player: cachedPlayer, generation: coordinator.currentGeneration()}),
     spectrumSupported: true,

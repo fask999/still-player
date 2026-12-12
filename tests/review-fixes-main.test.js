@@ -631,6 +631,46 @@ for (const [name, contents] of [
   });
 }
 
+test('a passive snapshot of 513 albums never restarts lookups on cache eviction', {timeout: 5000}, async t => {
+  const tracks = Array.from({length: COVER_LIMITS.maxEntries + 1}, (_, index) => ({id: String(index), artist: 'artist', album: 'album' + index}));
+  const entries = tracks.slice(0, -1).map(({artist, album}) => ({artist, album, checkedAt: Date.now(), status: 'no-match',
+    key: createHash('sha256').update(JSON.stringify([artist, album])).digest('hex')}));
+  const done = Promise.withResolvers(), notifications = [];
+  const {service, fetchImpl} = await coverIndexFixture(t, JSON.stringify({version: 2, entries}), ({trackIds}) => {
+    notifications.push(...trackIds);
+    for (const id of trackIds) service.decorateTrack(tracks[id]);
+    if (trackIds.includes(tracks.at(-1).id)) done.resolve();
+  });
+  await service.initialize();
+  const snapshot = service.decorateSnapshot({tracks});
+  assert.equal(snapshot.tracks.at(-1).coverMetadataStatus, 'idle');
+  assert.equal(fetchImpl.mock.callCount(), 0);
+  assert.equal(service.decorateTrack(tracks.at(-1)).coverMetadataStatus, 'queued');
+  await done.promise;
+  assert.equal(service.decorateTrack(tracks[0]).coverMetadataStatus, 'no-match');
+  assert.deepEqual(notifications, [tracks.at(-1).id]);
+  assert.equal(fetchImpl.mock.callCount(), 1);
+});
+
+test('cover cache batches updates, prioritizes playback and flushes pending rows on close', {timeout: 8000}, async t => {
+  const order = [], finished = Promise.withResolvers();
+  const {service, index, fetchImpl} = await coverIndexFixture(t, '{}', ({trackIds}) => {
+    order.push(...trackIds);
+    if (order.length === 3) finished.resolve();
+  });
+  await service.initialize();
+  const tracks = ['first', 'visible', 'playing'].map(id => ({...coverTrack, id, album: id}));
+  for (const track of tracks) service.decorateTrack(track);
+  service.decorateTrack(tracks[2], {priority: true});
+  await finished.promise;
+  assert.deepEqual(order, ['first', 'playing', 'visible']);
+  assert.equal(fetchImpl.mock.callCount(), 3);
+  service.setContact('');
+  assert.equal(service.decorateTrack({...coverTrack, id: 'other'}).coverMetadataStatus, 'source-unavailable');
+  await service.close();
+  assert.equal(JSON.parse(await fsp.readFile(index, 'utf8')).entries.length, 3);
+});
+
 test('cover cache skips bad v2 rows and keeps valid entries', async t => {
   const key = createHash('sha256').update(JSON.stringify([coverTrack.artist, coverTrack.album])).digest('hex');
   const entry = {key, artist: coverTrack.artist, album: coverTrack.album, checkedAt: Date.now(), status: 'no-match'};

@@ -1530,6 +1530,35 @@ test('5.2: popover.wireMenuKeyboard, positionFloatingMenu, and positionContextMe
   assert.equal(ctxEl.top, 118); // 112 + 6
 });
 
+test('visible cover requests are deduplicated, bounded and detached on release', () => {
+  const {MiniDocument} = createMockEventEnv();
+  const doc = new MiniDocument(), observed = new Set(), requests = [];
+  let intersect;
+  class Observer {
+    constructor(callback) {intersect = callback;}
+    observe(target) {observed.add(target);}
+    unobserve(target) {observed.delete(target);}
+    disconnect() {observed.clear();}
+  }
+  const pool = coverPool.createCoverPool({doc, VisibilityObserver: Observer, requestCovers: ids => requests.push(ids),
+    getTrack: id => ({id, coverMetadataStatus: id === 'disabled' ? 'source-unavailable' : 'idle'})});
+  const nodes = Array.from({length: 132}, (_, index) => {
+    const node = doc.createElement('div');
+    pool.cover(node, '', 'music', pool.coverReference([String(index % 131)]));
+    return node;
+  });
+  pool.cover(doc.createElement('div'), '', 'music', pool.coverReference(['disabled']));
+  pool.releaseCover(nodes[1]);
+  assert.equal(observed.size, 131);
+  assert.deepEqual(requests, []);
+  intersect(nodes.map(target => ({target, isIntersecting: target !== nodes[2]})));
+  assert.deepEqual(requests.map(ids => ids.length), [128, 1]);
+  assert.deepEqual([...observed], [nodes[2]]);
+  assert.ok(!requests.flat().includes('1'));
+  pool.dispose();
+  assert.equal(observed.size, 0);
+});
+
 test('5.3: cover-pool.js validates URLs, flash-free swaps, pools with maxPerUrl/count/byte LRU, restores live refs, retries, and disposes', () => {
   const {MiniEvent, MiniDocument} = createMockEventEnv();
 

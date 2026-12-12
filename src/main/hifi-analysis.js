@@ -20,7 +20,7 @@ const MAX_OFFSET = 16384;
 const MAX_SCAN_MS = 600_000;
 const DEFAULT_OFFSET = 4096;
 const PROFILE = 'gst-pcm-v1:f64:q10:';
-const NS = 1_000_000_000;
+const CACHE_LIMITS = {probe: 256, track: 64, album: 8, compare: 4};
 const INT_SCALE = 2147483648;
 const ABS_GATE = 10 ** ((-70 + 0.691) / 10);
 const BAND_EDGES = [0, 20, 60, 250, 500, 2000, 4000, 8000, 12000, 16000, 20000, 22050, 24000, 40000, 80000, 160000, 384000];
@@ -784,9 +784,10 @@ function checkedRate(rate) {
   return rate;
 }
 
-function createHifiAnalysis({executable, runtimeEnvironment = {}} = {}) {
+function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWorker} = {}) {
   const reader = createMediaFileReader();
-  const cache = new Map();
+  const caches = Object.fromEntries(Object.keys(CACHE_LIMITS).map(job => [job, new Map()]));
+  const pending = new Map();
   const env = childEnvironment(runtimeEnvironment);
   const engine = {executable, env};
   let active = 0;
@@ -806,6 +807,24 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}} = {}) {
     const uri = pathToFileURL(file).href;
     if (!uri.startsWith('file:///') || uri.length > 15000) throw failure('REQUEST');
     return {uri, witness, startNs, stopNs, rangeWitness};
+  }
+
+  async function share(task, signal) {
+    task.clients++;
+    const cancelled = Promise.withResolvers();
+    function abort() {
+      if (--task.clients === 0) task.controller.abort();
+      else cancelled.reject(failure('CANCELLED'));
+    }
+    signal?.addEventListener('abort', abort, {once: true});
+    try {
+      const value = await Promise.race([task.result, cancelled.promise]);
+      checkCancelled(signal);
+      return structuredClone(value);
+    } finally {
+      signal?.removeEventListener('abort', abort);
+      if (!signal?.aborted) task.clients--;
+    }
   }
 
   async function run(job, requested, options = {}) {
@@ -835,14 +854,26 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}} = {}) {
       if (!helper.isFile()) throw failure('UNAVAILABLE');
       const key = digest([VERSION, request, executable, helper.dev.toString(), helper.ino.toString(),
         helper.size.toString(), helper.mtimeNs.toString(), helper.ctimeNs.toString()]);
-      const cached = cache.get(key);
-      if (cached) { checkCancelled(signal); return structuredClone(cached); }
-      const value = await runWorker(engine, request, signal);
-      for (const segment of rawSegments) { checkCancelled(signal); await verify(segment); }
       checkCancelled(signal);
-      cache.set(key, value);
-      if (cache.size > 12) cache.delete(cache.keys().next().value);
-      return structuredClone(value);
+      const cache = caches[job], cached = cache.get(key);
+      if (cached) {
+        cache.delete(key); cache.set(key, cached);
+        return structuredClone(cached);
+      }
+      const existing = pending.get(key);
+      if (existing && !existing.controller.signal.aborted) return await share(existing, signal);
+      const controller = new AbortController();
+      const task = {controller, clients: 0};
+      task.result = (async () => {
+        const value = await scan(engine, request, controller.signal);
+        for (const segment of rawSegments) { checkCancelled(controller.signal); await verify(segment); }
+        checkCancelled(controller.signal);
+        cache.set(key, value);
+        if (cache.size > CACHE_LIMITS[job]) cache.delete(cache.keys().next().value);
+        return value;
+      })().finally(() => {if (pending.get(key) === task) pending.delete(key);});
+      pending.set(key, task);
+      return await share(task, signal);
     } finally {
       active--;
     }

@@ -306,7 +306,10 @@ function createBoundedSerialFetch({fetchImpl = globalThis.fetch, maxConcurrent =
       queue.push(job);
       if (deadlineFrom === 'admission') job.timer = setTimer(() => stop(job, 'TIMEOUT'), deadline);
       if (signal?.aborted) stop(job, 'CANCELLED'); else drain();
-      return {result, settled, admitted: true};
+      return {result, settled, admitted: true, prioritize() {
+        const index = queue.indexOf(job);
+        if (index > 0) queue.unshift(...queue.splice(index, 1));
+      }};
     },
     getState() {return {active: active.size, queued: queue.length, closed};},
     close() {

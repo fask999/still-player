@@ -334,7 +334,7 @@ async function resolveHifiAlbum(library, track, {libraryView} = {}) {
 }
 
 function createHandlers({library, localEngine, foobar, lyrics, settings, dialog, shell, dataDir, emit = () => {}, window, version, getRestoreInfo, getLibrarySnapshot, getLibraryTracks, findLibraryTrackByLocation, getPlayerTracks, getQueueTracks, getLibraryPlaylist, libraryReturnsDeltas = false, onSettingsChanged, coordinator, getBackendInfo, retryBackend, prepareLibraryPaths, prepareLocalPlayback, persistUIState = true, getRuntimeState = () => ({}), getSafeOwnedExitTarget, canRequestSafeOwnedExit, requestSafeOwnedExit,
-  libraryView, exportDiagnostics, observeDiagnosticPlayer, observeDiagnosticSources, getLyricsTrack, decorateLibrarySnapshot = value => value, decorateTrack, readSpectrum, spectrumSupported = false, backendSetup, dacAuthorization, hifiAnalysis, abxPreview}) {
+  libraryView, exportDiagnostics, observeDiagnosticPlayer, observeDiagnosticSources, getLyricsTrack, decorateLibrarySnapshot = value => value, decorateTrack, decorateLibraryTrack = decorateTrack, readSpectrum, spectrumSupported = false, backendSetup, dacAuthorization, hifiAnalysis, abxPreview}) {
   const localPlayback = localEngine || foobar || {};
   const playback = coordinator || createPlaybackCoordinator({engines: {local: localPlayback}});
   const withNormalOutput = action => playback.withNormalOutput ? playback.withNormalOutput(action) : action();
@@ -396,7 +396,7 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
   const snapshot = async () => decorateLibrarySnapshot(await (getLibrarySnapshot ? getLibrarySnapshot() : library.list()));
   const tracks = async () => getLibraryTracks ? getLibraryTracks() : (await snapshot()).tracks;
   const mapQueueResult = async queue => mapQueue(queue, getQueueTracks ? await getQueueTracks(queue) : await tracks());
-  const playbackContext = createPlaybackContextService({local: localPlayback, findTrackByLocation: findLibraryTrackByLocation, getTracks: tracks, decorateTrack,
+  const playbackContext = createPlaybackContextService({local: localPlayback, findTrackByLocation: findLibraryTrackByLocation, getTracks: tracks, decorateTrack: decorateLibraryTrack,
     getGeneration: () => playback.currentGeneration?.(), getRevision: () => playback.currentRevision?.()});
   async function mapPlayerState(state) {
     const mapped = mapPlayer(state, getPlayerTracks ? await getPlayerTracks(state) : await tracks(), decorateTrack);
@@ -492,7 +492,7 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
   const libraryMutationResult = raw => {
     if (raw == null) return raw;
     // Runtime onDelta already applied and broadcast the committed mutation once.
-    if (raw?.kind === 'library-delta') return {...raw, tracks: raw.tracks.map(decorateTrack)};
+    if (raw?.kind === 'library-delta') return {...raw, tracks: raw.tracks.map(decorateLibraryTrack)};
     const value = decorateLibrarySnapshot(raw); emit('library', value); return value;
   };
   const mutateLibrary = fn => async payload => libraryMutationResult(await fn(payload));
@@ -617,6 +617,10 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
       return value;
     },
     'library:list': snapshot,
+    'library:requestCovers': payload => {
+      if (!Array.isArray(payload.trackIds) || payload.trackIds.length > 128) throw new Error('Invalid visible cover request');
+      for (const track of libraryView.getTracks(ids(payload.trackIds))) decorateTrack?.(track, {priority: false});
+    },
     'library:import': async p => {
       if (!['files', 'folder'].includes(p.kind)) throw new Error('Choose files or folder import');
       const extensions = [...require('./library').AUDIO_EXTENSIONS].map(extension => extension.slice(1));
