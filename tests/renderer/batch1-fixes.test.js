@@ -2382,6 +2382,67 @@ test('E18: desktop-controls 1s panel timer runs only when armed & visible, pause
   assert.equal(h.clock.activeTimers('interval').length, 0);
 });
 
+test('Desktop switches revert blocked changes without IPC or losing a shortcut draft', async t => {
+  const confirmed = {available: true, readOnly: false,
+    preferences: {preventSleep: false, systemMediaControls: true, globalShortcutsEnabled: true}};
+  const write = Promise.withResolvers();
+  const h = await createHarness(t, {
+    ipcOverrides: {'desktop:status': () => confirmed, 'settings:update': () => write.promise}
+  });
+  let active = true;
+  const controller = h.win.STILLDesktopControls.create({app: h.app(), bridge: h.win.still, isCurrent: () => active});
+  t.after(() => controller.dispose());
+  const container = h.doc.createElement('div');
+  h.doc.body.append(container);
+  controller.mount(container);
+  const switches = [...container.querySelectorAll('.desktop-controls__switch input')];
+  assert.equal(switches.length, 3);
+  const shortcut = container.querySelector('.desktop-controls__shortcut-row input');
+  const updateCount = () => h.ipcCalls.filter(({channel}) => channel === 'settings:update').length;
+  const flip = input => {
+    input.checked = !input.checked;
+    input.dispatchEvent(new h.dom.Event('change', {bubbles: true}));
+  };
+  const assertBlocked = (expected, status) => {
+    const count = updateCount();
+    switches.forEach((input, index) => {
+      assert.equal(input.checked, expected[index], status);
+      flip(input);
+      assert.equal(input.checked, expected[index], status);
+    });
+    assert.equal(updateCount(), count, status);
+  };
+
+  assertBlocked([true, true, false], 'waiting for initial status');
+  await flushMicrotasks();
+  shortcut.value = 'Control+Alt+P';
+  shortcut.dispatchEvent(new h.dom.Event('input', {bubbles: true}));
+  const count = updateCount();
+  flip(switches[0]);
+  assert.equal(updateCount(), count + 1);
+  assertBlocked([false, true, true], 'write pending');
+  assert.equal(shortcut.value, 'Control+Alt+P');
+  write.resolve({});
+  await flushMicrotasks();
+  for (const [status, value] of [['read only', {...confirmed, readOnly: true}], ['unavailable', {...confirmed, available: false}]]) {
+    h.emitBridge('desktop', value);
+    assertBlocked([false, true, true], status);
+    assert.equal(shortcut.value, 'Control+Alt+P', status);
+  }
+
+  h.emitBridge('desktop', confirmed);
+  const panel = container.firstElementChild;
+  active = false;
+  flip(switches[0]);
+  assert.equal(container.firstElementChild, panel, 'an inactive handler must not touch the mounted DOM');
+  assert.equal(switches[0].checked, true);
+  controller.dispose();
+  flip(switches[1]);
+  assert.equal(container.firstElementChild, null);
+  assert.equal(switches[1].checked, false);
+  assert.equal(updateCount(), count + 1);
+});
+
 test('E19: desktop-controls createModule registers exactly 1 bridge.on("desktop") subscription and updates rail sleep badge once per event while mounted', async t => {
   const h = await createHarness(t);
 

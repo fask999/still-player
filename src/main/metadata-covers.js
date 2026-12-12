@@ -171,30 +171,43 @@ function createMetadataCoverService({cacheDirectory, artworkUrlFor, fetchImpl = 
     initialization = (async () => {
       try {
         await safeDirectory(directory, true);
-        let stored;
+        const checkIndex = stat => {
+          if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1 || stat.size > LIMITS.maxIndexBytes) throw new Error('Unsafe metadata index.');
+        };
+        let raw;
         try {
-          const handle = await fs.open(indexFile, FS.O_RDONLY | (FS.O_NOFOLLOW || 0));
+          checkIndex(await fs.lstat(indexFile));
+          const handle = await fs.open(indexFile, FS.O_RDONLY | (FS.O_NOFOLLOW || 0) | (FS.O_NONBLOCK || 0));
           try {
-            const stat = await handle.stat(); const linkStat = await fs.lstat(indexFile);
-            if (!stat.isFile() || stat.nlink !== 1 || linkStat.isSymbolicLink() || stat.size > LIMITS.maxIndexBytes) throw new Error('Unsafe metadata index.');
-            stored = JSON.parse(await handle.readFile('utf8'));
+            checkIndex(await handle.stat());
+            checkIndex(await fs.lstat(indexFile));
+            raw = await handle.readFile();
+            if (raw.length > LIMITS.maxIndexBytes) throw new Error('Unsafe metadata index.');
           } finally {await handle.close();}
-        } catch (error) {if (error.code !== 'ENOENT') throw error;}
-        if (stored && stored.version !== 1) {
-          if (stored.version !== 2 || !Array.isArray(stored.entries) || stored.entries.length > LIMITS.maxEntries) throw new Error('Invalid metadata index.');
-          for (const row of stored.entries) {
-            const info = metadata({artist: row.artist, album: row.album});
-            if (!info || info.key !== row.key || !Number.isSafeInteger(row.checkedAt) || row.checkedAt < 0 || row.checkedAt > Date.now() ||
-                !['matched', 'no-match', 'ambiguous', 'low-confidence', 'failed'].includes(row.status)) continue;
-            if (row.status === 'matched' && (!artworkForRelease(row.releaseId) || row.provider !== 'Cover Art Archive' || row.source !== 'musicbrainz' || row.sourceUrl !== 'https://musicbrainz.org/release/' + row.releaseId)) continue;
-            cache.set(info.key, {...info, status: row.status, checkedAt: row.checkedAt,
-              ...(row.status === 'matched' ? {artworkUrl: artworkForRelease(row.releaseId), releaseId: row.releaseId,
-                sourceUrl: row.sourceUrl, provider: 'Cover Art Archive', source: 'musicbrainz'} : {})});
-          }
+        } catch (error) {if (error.code === 'ENOENT') return; throw error;}
+
+        let stored;
+        try {stored = JSON.parse(raw.toString('utf8'));}
+        catch (error) {if (error instanceof SyntaxError) return; throw error;}
+        if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return;
+        if (typeof stored.version === 'number' && Number.isFinite(stored.version) && stored.version > 2) throw new Error('Newer metadata index version.');
+        // v1 and damaged indexes start empty; persist replaces them atomically after a query.
+        if (stored.version !== 2 || !Array.isArray(stored.entries) || stored.entries.length > LIMITS.maxEntries) return;
+        for (const row of stored.entries) {
+          if (!row || typeof row !== 'object') continue;
+          const info = metadata({artist: row.artist, album: row.album});
+          if (!info || info.key !== row.key || !Number.isSafeInteger(row.checkedAt) || row.checkedAt < 0 || row.checkedAt > Date.now() ||
+              !['matched', 'no-match', 'ambiguous', 'low-confidence', 'failed'].includes(row.status)) continue;
+          if (row.status === 'matched' && (!artworkForRelease(row.releaseId) || row.provider !== 'Cover Art Archive' || row.source !== 'musicbrainz' || row.sourceUrl !== 'https://musicbrainz.org/release/' + row.releaseId)) continue;
+          cache.set(info.key, {...info, status: row.status, checkedAt: row.checkedAt,
+            ...(row.status === 'matched' ? {artworkUrl: artworkForRelease(row.releaseId), releaseId: row.releaseId,
+              sourceUrl: row.sourceUrl, provider: 'Cover Art Archive', source: 'musicbrainz'} : {})});
         }
       } catch {unavailable = true; cache.clear();}
-      ready = true;
-      if (!closed) notifyIds([...trackStatuses].filter(([, status]) => status === 'initializing').map(([id]) => id));
+      finally {
+        ready = true;
+        if (!closed) notifyIds([...trackStatuses].filter(([, status]) => status === 'initializing').map(([id]) => id));
+      }
     })();
     return initialization;
   }

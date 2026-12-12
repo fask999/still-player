@@ -82,10 +82,14 @@ function metadataLine(line, metadata) {
   return true;
 }
 
+// Preserve distinct starts for translation matching even when playback clamps them to zero.
+const unclampedLineStarts = new WeakMap();
+
 function finishTimed(lines, format, metadata = {}, durationMs) {
   lines.sort((a, b) => a.startMs - b.startMs);
   if (!lines.some(line => line.text.trim())) fail('未找到有效的歌词正文。');
   const embeddedOffsetMs = metadata.offsetMs || 0;
+  const toPlayback = time => Math.max(0, time - embeddedOffsetMs);
   const lastDuration = Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : undefined;
   const nextStarts = new Array(lines.length);
   let nextDistinct;
@@ -95,22 +99,26 @@ function finishTimed(lines, format, metadata = {}, durationMs) {
   }
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index];
-    if (line.endMs === undefined) {
-      const wordEnd = line.words?.length ? Math.max(...line.words.map(word => word.endMs ?? word.startMs)) : undefined;
-      const end = nextStarts[index] ?? lastDuration ?? wordEnd;
-      if (end !== undefined && end >= line.startMs) line.endMs = end;
+    if (line.words?.some(word => word.endMs < word.startMs)) fail('逐词时间戳顺序无效。');
+    const fileEnd = line.endMs ?? nextStarts[index];
+    // Track duration is already on the playback timeline.
+    let end = fileEnd === undefined ? lastDuration : toPlayback(fileEnd);
+    if (end === undefined && line.words?.length) {
+      const wordEnd = line.words.reduce((latest, word) => Math.max(latest, word.endMs ?? word.startMs), 0);
+      end = toPlayback(wordEnd);
     }
+    if (line.startMs < embeddedOffsetMs) unclampedLineStarts.set(line, line.startMs - embeddedOffsetMs);
+    line.startMs = toPlayback(line.startMs);
+    if (end !== undefined && end >= line.startMs) line.endMs = end;
     if (line.words) {
       for (let wordIndex = 0; wordIndex < line.words.length; wordIndex += 1) {
-        const word = line.words[wordIndex];
-        if (word.endMs === undefined) word.endMs = Math.max(word.startMs, line.words[wordIndex + 1]?.startMs ?? line.endMs ?? word.startMs);
-        if (word.endMs < word.startMs) fail('逐词时间戳顺序无效。');
-        word.startMs -= embeddedOffsetMs;
-        word.endMs -= embeddedOffsetMs;
+        const word = line.words[wordIndex], nextWord = line.words[wordIndex + 1];
+        word.startMs = toPlayback(word.startMs);
+        word.endMs = word.endMs === undefined
+          ? Math.max(word.startMs, nextWord ? toPlayback(nextWord.startMs) : line.endMs ?? word.startMs)
+          : toPlayback(word.endMs);
       }
     }
-    line.startMs -= embeddedOffsetMs;
-    if (line.endMs !== undefined) line.endMs -= embeddedOffsetMs;
   }
   const wordCount = lines.reduce((count, line) => count + (line.words?.length || 0), 0);
   return {
@@ -343,18 +351,37 @@ function parseLyrics(input, options = {}) {
 function alignTranslation(original, translated, { toleranceMs = 0 } = {}) {
   const result = clone(original);
   const sourceCounts = new Map(), translations = new Map();
-  for (const line of result) {
-    if (!Number.isFinite(line.startMs) || !line.text.trim()) continue;
-    sourceCounts.set(line.startMs, (sourceCounts.get(line.startMs) || 0) + 1);
+  const sourceZeroStarts = new Set(), translationZeroStarts = new Set();
+  const alignmentStart = line => line.startMs === 0 && line.endMs === 0 ? undefined : unclampedLineStarts.get(line) ?? line.startMs;
+  for (const [index, line] of result.entries()) {
+    const unclampedStart = unclampedLineStarts.get(original[index]);
+    if (unclampedStart !== undefined) unclampedLineStarts.set(line, unclampedStart);
+    const start = alignmentStart(line);
+    if (!Number.isFinite(start) || !line.text.trim()) continue;
+    sourceCounts.set(start, (sourceCounts.get(start) || 0) + 1);
+    if (line.startMs === 0) sourceZeroStarts.add(start);
   }
   for (const line of translated) {
-    if (!Number.isFinite(line.startMs) || !line.text.trim()) continue;
-    const group = translations.get(line.startMs) || new Set();
+    const start = alignmentStart(line);
+    if (!Number.isFinite(start) || !line.text.trim()) continue;
+    if (line.startMs === 0) translationZeroStarts.add(start);
+    const group = translations.get(start) || new Set();
     group.add(line.text);
-    translations.set(line.startMs, group);
+    translations.set(start, group);
   }
   const sortedTimes = map => [...map.keys()].sort((a, b) => a - b);
   const sourceTimes = sortedTimes(sourceCounts), translationTimes = sortedTimes(translations);
+  const ambiguousZero = sourceZeroStarts.size > 1 || translationZeroStarts.size > 1;
+  // Reserve exact and unique zero-point matches before considering nearby rows.
+  const claimedTranslations = new Set(sourceTimes.filter(start => translations.has(start)));
+  let zeroBridge;
+  if (sourceZeroStarts.size === 1 && translationZeroStarts.size === 1) {
+    const [sourceStart] = sourceZeroStarts, [translationStart] = translationZeroStarts;
+    if ((sourceStart < 0 && translationStart === 0) || (sourceStart === 0 && translationStart < 0)) {
+      zeroBridge = { sourceStart, translationStart };
+      claimedTranslations.add(translationStart);
+    }
+  }
   function nearest(target, times) {
     let start = 0, end = times.length;
     while (start < end) {
@@ -368,11 +395,17 @@ function alignTranslation(original, translated, { toleranceMs = 0 } = {}) {
     return leftGap < rightGap ? before : after;
   }
   for (const line of result) {
-    if (!line.text.trim()) continue;
-    let match = translations.has(line.startMs) ? line.startMs : undefined;
-    if (match === undefined && toleranceMs > 0 && sourceCounts.get(line.startMs) === 1) {
-      const candidate = nearest(line.startMs, translationTimes);
-      if (candidate !== undefined && translations.get(candidate).size === 1 && nearest(candidate, sourceTimes) === line.startMs) match = candidate;
+    const start = alignmentStart(line);
+    if (!Number.isFinite(start) || !line.text.trim()) continue;
+    let match;
+    if (translations.has(start)) match = start;
+    else if (start === zeroBridge?.sourceStart) match = zeroBridge.translationStart;
+    else if (toleranceMs > 0 && sourceCounts.get(start) === 1 &&
+        !(ambiguousZero && sourceZeroStarts.has(start))) {
+      const candidate = nearest(start, translationTimes);
+      if (candidate !== undefined && !claimedTranslations.has(candidate) &&
+          !(ambiguousZero && translationZeroStarts.has(candidate)) &&
+          translations.get(candidate).size === 1 && nearest(candidate, sourceTimes) === start) match = candidate;
     }
     if (match !== undefined) {
       const translation = [...translations.get(match)].filter(text => text.trim() !== line.text.trim()).join('\n');
@@ -1023,10 +1056,16 @@ function createLyricsService(options) {
   async function attachSidecarTranslation(document, stem, durationMs) {
     if (!['ready', 'plain'].includes(document.status)) return document;
     for (const suffix of ['.translation.lrc', '.trans.lrc', '.zh.lrc', '.translation.txt', '.trans.txt', '.zh.txt']) {
+      const candidatePath = `${stem}${suffix}`;
       try {
-        const translation = await readFileDocument(`${stem}${suffix}`, document.trackId, durationMs, '本地译文');
+        const translation = await readFileDocument(candidatePath, document.trackId, durationMs, '本地译文');
+        if (!['ready', 'plain'].includes(translation.status)) {
+          document.translationWarning = translation.error || '本地译文没有有效正文或时间戳。';
+          continue;
+        }
+        delete document.translationWarning;
         attachTranslation(document, translation);
-        document.translationSourcePath = `${stem}${suffix}`;
+        document.translationSourcePath = candidatePath;
         break;
       } catch (error) { if (error.code !== 'ENOENT') document.translationWarning = error.message; }
     }

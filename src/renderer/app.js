@@ -1318,7 +1318,10 @@
             ? await extensions.features.addTracksToQueue(playableIds)
             : await invoke('queue:add', {trackIds: playableIds});
           if (result) {
-            if (!extensions.features?.addTracksToQueue) notify(playableIds.length === 1 ? '已加入临时队列。' : `已将 ${playableIds.length} 首曲目加入临时队列。`);
+            if (!extensions.features?.addTracksToQueue) {
+              void extensions.drawer?.refreshQueue?.();
+              notify(playableIds.length === 1 ? '已加入临时队列。' : `已将 ${playableIds.length} 首曲目加入临时队列。`);
+            }
             clearTrackSelection();
           }
         } finally {

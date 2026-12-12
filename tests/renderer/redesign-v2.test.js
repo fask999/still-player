@@ -360,7 +360,7 @@ function createDomEnv(htmlSource) {
   return {MiniEvent, MiniElement, doc};
 }
 
-async function bootRenderer(t, {tracks, player, settings, ipcOverrides = {}} = {}) {
+async function bootRenderer(t, {tracks, player, settings, ipcOverrides = {}, withoutFeatureQueueAdder = false} = {}) {
   const {MiniEvent, MiniElement, doc} = createDomEnv(HTML_SOURCE);
   const sampleTracks = tracks || [
     {id: 't1', title: 'Moonlight Sonata', artist: 'Beethoven', album: 'Masterpiece', albumArtist: 'Beethoven', codec: 'flac', sampleRate: 96000, bitsPerSample: 24, channels: 2, duration: 312, discNumber: 1, trackNumber: 1, year: 2024, genre: 'Classical', path: 'D:\\Music\\01.flac', valid: true, supported: true},
@@ -463,6 +463,11 @@ async function bootRenderer(t, {tracks, player, settings, ipcOverrides = {}} = {
   const ctx = vm.createContext(win);
   for (const file of SCRIPT_FILES) {
     vm.runInContext(SCRIPTS[file], ctx, {filename: path.join(RENDERER_DIR, file)});
+  }
+  if (withoutFeatureQueueAdder) {
+    const features = win.StillModules.find(module => module.name === 'features');
+    const create = features.create;
+    features.create = options => ({...create(options), addTracksToQueue: undefined});
   }
   doc.dispatchEvent(new MiniEvent('DOMContentLoaded'));
   await flush(12);
@@ -641,8 +646,121 @@ test('KPI-6: Listening Room 2.0 (Clean Lyrics without Floating Dock + High-Densi
   assert.equal(h.$('cabinAcousticBody').hidden, true);
 });
 
+const translationOnlySettings = {...settingsMod.DEFAULTS, lyrics: {...settingsMod.DEFAULTS.lyrics, showOriginal: false}};
+
+test('Translation-only lyrics follow visible anchors without changing the active line', async t => {
+  const translated = new Set([1, 3, 4, 5, 9, 10, 11]);
+  const lines = Array.from({length: 12}, (_, i) => ({
+    startMs: (i + 1) * 2000, endMs: (i + 2) * 2000, text: `Original ${i}`,
+    ...(translated.has(i) ? {translation: `Translation ${i}`} : {})
+  }));
+  const h = await bootRenderer(t, {
+    settings: translationOnlySettings,
+    ipcOverrides: {
+      'lyrics:resolve': ({trackId}) => ({trackId, status: 'ready', kind: 'line', lines}),
+      'player:seek': ({position}) => ({...h.runtime.app.state.player, position})
+    }
+  });
+  const {app, features} = h.runtime;
+  const moveTo = (position, state = 'paused') => app.updatePlayer({...app.state.player, position, state});
+  const scroll = h.$('lyricsScroll'), scrollTops = [];
+  scroll.clientHeight = 100;
+  scroll.scrollTo = ({top}) => { scroll.scrollTop = top; scrollTops.push(top); };
+  const expectScroll = index => assert.deepEqual(scrollTops.splice(0), [100 + index * 50 - scroll.clientHeight * .34]);
+  const pauseFollow = () => scroll.dispatchEvent(new h.MiniEvent('wheel', {bubbles: true}));
+
+  moveTo(0);
+  features.enterImmersive();
+  await flush(12);
+  const rows = h.$('lyricsBody').querySelectorAll('.lyric-line');
+  assert.equal(rows.length, lines.length);
+  rows.forEach((row, i) => {
+    assert.equal(row.hidden, !translated.has(i));
+    row.getBoundingClientRect = () => ({top: 100 + i * 50 - scroll.scrollTop});
+  });
+  function expectMarks(active, prev, next, far) {
+    for (const [cls, expected] of [['active', active], ['lyric-prev', prev], ['lyric-next', next], ['lyric-next-far', far]]) {
+      assert.deepEqual(rows.flatMap((row, i) => row.classList.contains(cls) ? [i] : []), expected < 0 ? [] : [expected], cls);
+    }
+    if (active >= 0) assert.equal(h.$('footerLyricText').textContent, lines[active].text);
+  }
+
+  expectMarks(-1, -1, 1, 3); // Before the first timed line, nothing is active or scrolled.
+  assert.deepEqual(scrollTops, []);
+  moveTo(2.5); // Hidden opening line: anchor to the first upcoming translation.
+  expectScroll(1);
+  expectMarks(0, -1, 3, 4);
+
+  moveTo(12.5, 'playing');
+  expectScroll(5);
+  for (const index of [6, 7, 8]) { // The untranslated section keeps the same anchor.
+    moveTo((index + 1) * 2 + .5, 'playing');
+    expectScroll(5);
+    expectMarks(index, 4, 9, 10);
+  }
+
+  moveTo(6.5); // Backward seek into a different hidden line, then resize while paused.
+  expectScroll(1);
+  expectMarks(2, -1, 3, 4);
+  scroll.clientHeight = 200;
+  features.layoutChanged();
+  await flush();
+  expectScroll(1);
+
+  pauseFollow();
+  assert.equal(h.$('resumeFollow').hidden, false);
+  scroll.clientHeight = 300;
+  features.layoutChanged();
+  await flush();
+  moveTo(14.5, 'playing');
+  expectMarks(6, 4, 9, 10);
+  moveTo(20.5, 'playing');
+  expectMarks(9, 5, 10, 11);
+  features.layoutChanged();
+  await flush();
+  assert.deepEqual(scrollTops, []);
+
+  moveTo(16.5);
+  assert.deepEqual(scrollTops, []);
+  h.$('resumeFollow').click();
+  expectScroll(5);
+  assert.equal(h.$('resumeFollow').hidden, true);
+
+  pauseFollow();
+  rows[10].click();
+  await flush();
+  assert.equal(h.ipcCalls.find(([ch]) => ch === 'player:seek')?.[1].position, 22);
+  expectScroll(10);
+  expectMarks(10, 9, 11, -1);
+  assert.equal(h.$('resumeFollow').hidden, true);
+});
+
+test('Translation-only lyrics with no translated rows never scroll or mark neighbors', async t => {
+  const lines = [0, 1].map(i => ({startMs: i * 2000, endMs: (i + 1) * 2000, text: `Original ${i}`}));
+  const h = await bootRenderer(t, {
+    settings: translationOnlySettings,
+    ipcOverrides: {'lyrics:resolve': ({trackId}) => ({trackId, status: 'ready', kind: 'line', lines})}
+  });
+  const {app, features} = h.runtime;
+  let scrollCalls = 0;
+  h.$('lyricsScroll').scrollTo = () => { scrollCalls++; };
+  app.updatePlayer({...app.state.player, state: 'paused', position: .5});
+  features.enterImmersive();
+  await flush(12);
+  app.updatePlayer({...app.state.player, position: 2.5});
+  features.layoutChanged();
+  await flush();
+
+  const body = h.$('lyricsBody'), rows = body.querySelectorAll('.lyric-line');
+  assert.equal(rows.filter(row => row.hidden).length, lines.length);
+  assert.equal(rows[1].classList.contains('active'), true);
+  assert.equal(body.querySelectorAll('.lyric-prev, .lyric-next, .lyric-next-far').length, 0);
+  assert.equal(scrollCalls, 0);
+});
+
 test('KPI-7: Dedicated Hi-Fi Audio Lab (Analyzer + A/B Compare + Time-based ABX Bench with keyboard)', async t => {
   const h = await bootRenderer(t, {
+    ipcOverrides: {'hifi:abxPause': () => ({accepted: true})},
     tracks: [
       {id: 't1', title: 'Moonlight Sonata', artist: 'Beethoven', album: 'Masterpiece', albumArtist: 'Beethoven', codec: 'flac', sampleRate: 96000, bitsPerSample: 24, channels: 2, duration: 312, discNumber: 1, trackNumber: 1, year: 2024, genre: 'Classical', path: 'D:\\Music\\01.flac', valid: true, supported: true},
       {id: 't2', title: 'Moonlight Master B', artist: 'Beethoven', album: 'Masterpiece', albumArtist: 'Beethoven', codec: 'flac', sampleRate: 96000, bitsPerSample: 24, channels: 2, duration: 312, discNumber: 1, trackNumber: 2, year: 2024, genre: 'Classical', path: 'D:\\Music\\02.flac', valid: true, supported: true}
@@ -670,11 +788,32 @@ test('KPI-7: Dedicated Hi-Fi Audio Lab (Analyzer + A/B Compare + Time-based ABX 
   await flush(10);
   assert.ok(h.$('hifiLabView').textContent.includes('第 1 / 4 轮'));
 
-  // Keyboard shortcut '3' previews X, 'a' submits answer A
-  h.doc.dispatchEvent(new h.MiniEvent('keydown', {key: '3', bubbles: true, cancelable: true}));
-  await flush(6);
-  h.doc.dispatchEvent(new h.MiniEvent('keydown', {key: 'a', bubbles: true, cancelable: true}));
-  await flush(6);
+  const pressKey = async key => {
+    const event = new h.MiniEvent('keydown', {key, target: h.doc.activeElement, bubbles: true, cancelable: true});
+    h.doc.dispatchEvent(event);
+    await flush();
+    return event.defaultPrevented;
+  };
+  assert.equal(await pressKey('3'), true); // Preview X so an answer would be accepted.
+  assert.ok(h.ipcCalls.some(([ch, p]) => ch === 'hifi:abxPreview' && p.choice === 'X'));
+  const callStart = h.ipcCalls.length;
+  const shortcuts = () => h.ipcCalls.slice(callStart).filter(([ch]) => ['hifi:abxPreview', 'hifi:abxAnswer', 'hifi:abxPause'].includes(ch));
+
+  // Real bootstrap registers the command palette after creating Hi-Fi Lab.
+  const palette = h.runtime.commandPalette;
+  palette.open();
+  h.$('commandPaletteClose').focus();
+  assert.equal(palette.isOpen(), true);
+  assert.equal(h.doc.activeElement.tagName, 'BUTTON');
+  for (const key of ['1', '2', '3', 'a', 'b', 'p']) assert.equal(await pressKey(key), false, key);
+  assert.deepEqual(shortcuts(), []);
+
+  palette.close();
+  assert.equal(palette.isOpen(), false);
+  for (const key of ['1', 'a', 'p']) assert.equal(await pressKey(key), true, key);
+  assert.deepEqual(shortcuts().map(([ch, p]) => [ch, p.choice ?? p.paused]), [
+    ['hifi:abxPreview', 'A'], ['hifi:abxAnswer', 'A'], ['hifi:abxPause', true]
+  ]);
   assert.ok(h.$('hifiLabView').textContent.includes('第 2 / 4 轮'));
 });
 
@@ -689,4 +828,141 @@ test('KPI-8: Settings Center 2.0 renders two-column layout and inline 1-click th
   await flush(6);
   assert.equal(h.doc.body.dataset.theme, 'warm-studio');
   h.runtime.app.closeDialog();
+});
+
+function drawerQueueTitles(h) {
+  return h.$('drawerBody').querySelectorAll('.queue-item').map(row => row.querySelector('strong').textContent);
+}
+
+test('Queue drawer refreshes once per confirmed write, and only on its queue tab', async t => {
+  const tracks = ['A', 'B', 'C'].map((title, i) => ({id: `t${i + 1}`, title, artist: 'Artist', album: 'Album', valid: true, supported: true}));
+  const [a, b, c] = tracks;
+  const titles = ids => ids.map(id => tracks.find(track => track.id === id).title);
+  let ids = [c.id], succeed = true;
+  const snapshot = () => ({selectionToken: ids.join(','), items: titles(ids).map((title, index) => ({title, index, trackId: ids[index]}))});
+  const ipcOverrides = {
+    'queue:list': snapshot,
+    'queue:add': ({trackIds}) => { if (!succeed) return false; ids.push(...trackIds); return snapshot(); },
+    'queue:remove': ({index, selectionToken}) => {
+      assert.equal(selectionToken, snapshot().selectionToken);
+      if (!succeed) return false;
+      ids.splice(index, 1);
+      return snapshot();
+    },
+    'queue:clear': () => { if (!succeed) return false; ids = []; return snapshot(); }
+  };
+  const selectBatch = h => {
+    if (!h.$('batchActionBar')?.hidden && h.$('batchAddQueue')) return h.$('batchAddQueue');
+    const rows = h.$('viewContent').querySelectorAll('.track-row');
+    for (const track of [a, b]) {
+      rows.find(row => row.querySelector('.track-name').textContent === track.title)
+        .dispatchEvent(new h.MiniEvent('click', {bubbles: true, ctrlKey: true}));
+    }
+    return h.$('batchAddQueue');
+  };
+  const assertReads = (h, start, drawerReads, dialogReads = 0) => {
+    const calls = h.ipcCalls.slice(start).map(([ch]) => ch);
+    assert.equal(calls.filter(ch => ch === 'queue:list').length, drawerReads + dialogReads, 'queue reads');
+    assert.equal(calls.filter(ch => ch === 'player:context').length, drawerReads, 'playback context reads');
+  };
+  const h = await bootRenderer(t, {tracks, ipcOverrides});
+  const {drawer, features} = h.runtime;
+  const menuButton = label => h.$('stillContextMenu').querySelectorAll('.ctx-item').find(button => button.textContent === label);
+  const dialogButton = async selector => {
+    await features.showQueue();
+    return h.$('dialogBody').querySelector(selector);
+  };
+  const actions = [
+    ['queue:add', () => { features.openTrackMenu(a, 0, null); return menuButton('加入本地临时队列'); }, [c.id, a.id]],
+    ['queue:add', () => { features.openCollectionMenu({tracks: [b, c]}); return menuButton('全部加入临时队列'); }, [c.id, a.id, b.id, c.id]],
+    ['queue:add', () => selectBatch(h), [c.id, a.id, b.id, c.id, a.id, b.id]],
+    ['queue:remove', () => dialogButton('.row-action'), [a.id, b.id, c.id, a.id, b.id], 1],
+    ['queue:clear', () => dialogButton('.dialog-actions button'), []]
+  ];
+
+  for (const tab of [null, 'signal', 'inspector', 'queue']) {
+    await t.test(tab || 'closed', async () => {
+      ids = [c.id];
+      if (tab) drawer.open(tab);
+      await flush(16);
+      const inQueue = tab === 'queue';
+      const beforeRefresh = h.ipcCalls.length;
+      await drawer.refreshQueue();
+      assertReads(h, beforeRefresh, Number(inQueue));
+      for (const [channel, prepare, expected, dialogReads] of actions) {
+        for (succeed of inQueue ? [false, true] : [true]) {
+          // Failed batch adds leave the existing selection in place for retry.
+          const control = await prepare();
+          const before = h.ipcCalls.length;
+          const beforeIds = ids.slice();
+          control.click();
+          await flush(24);
+          assert.equal(h.ipcCalls.slice(before).filter(([ch]) => ch === channel).length, 1, channel);
+          assertReads(h, before, Number(inQueue && succeed), dialogReads);
+          if (inQueue) assert.deepEqual(drawerQueueTitles(h), titles(succeed ? expected : beforeIds), channel);
+          if (h.$('dialog').open) h.runtime.app.closeDialog();
+        }
+      }
+    });
+  }
+
+  await t.test('drawer remove and clear each refresh once', async () => {
+    ids = [a.id, b.id];
+    await drawer.refreshQueue();
+    for (const [selector, expected] of [['.row-action', ['B']], ['.text-button', []]]) {
+      const before = h.ipcCalls.length;
+      h.$('drawerBody').querySelector(selector).click();
+      await flush(24);
+      assertReads(h, before, 1);
+      assert.deepEqual(drawerQueueTitles(h), expected);
+    }
+  });
+
+  await t.test('app batch fallback refreshes only after success', async t => {
+    ids = [c.id];
+    const fallback = await bootRenderer(t, {tracks, ipcOverrides, withoutFeatureQueueAdder: true});
+    fallback.runtime.drawer.open('queue');
+    await flush(16);
+    const control = selectBatch(fallback);
+    for (succeed of [false, true]) {
+      const before = fallback.ipcCalls.length;
+      control.click();
+      await flush(24);
+      assert.equal(fallback.ipcCalls.slice(before).filter(([ch]) => ch === 'queue:add').length, 1);
+      assertReads(fallback, before, Number(succeed));
+      assert.deepEqual(drawerQueueTitles(fallback), succeed ? ['C', 'A', 'B'] : ['C']);
+    }
+  });
+});
+
+test('Late queue reads cannot overwrite a closed, switched, or refreshed drawer', async t => {
+  const snapshot = title => ({items: [{title}], selectionToken: title});
+  let queue = snapshot('Initial');
+  const h = await bootRenderer(t, {ipcOverrides: {'queue:list': () => queue}});
+  const {drawer} = h.runtime;
+  const body = h.$('drawerBody');
+  const cases = [
+    ['close', () => drawer.close()],
+    ['signal tab', () => drawer.open('signal')],
+    ['inspector tab', () => drawer.open('inspector')],
+    ['new refresh', () => drawer.refreshQueue(), true],
+    ['reopen queue', () => drawer.open('queue'), true]
+  ];
+  for (const [label, supersede, showsQueue] of cases) {
+    drawer.open('queue');
+    await flush(16);
+    const delayed = Promise.withResolvers();
+    queue = delayed.promise;
+    const staleRefresh = drawer.refreshQueue();
+    queue = snapshot('Latest');
+    await supersede();
+    await flush(16);
+    if (showsQueue) assert.deepEqual(drawerQueueTitles(h), ['Latest'], label);
+    else assert.deepEqual(drawerQueueTitles(h), [], label);
+    const rendered = body.firstElementChild;
+    delayed.resolve(snapshot('Stale'));
+    await staleRefresh;
+    assert.equal(body.firstElementChild, rendered, label);
+    assert.doesNotMatch(body.textContent, /Stale/, label);
+  }
 });

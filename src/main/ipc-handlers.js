@@ -299,12 +299,30 @@ function publicAnalysis(value) {
   return tracks ? {...row, tracks: tracks.map(publicAnalysis)} : row;
 }
 
-async function resolveHifiAlbum(library, track) {
+async function refreshLibraryView(library, libraryView) {
+  const expectedVersion = libraryView.version();
   const snapshot = await library.list();
+  return {
+    snapshot,
+    replaced: libraryView.replace(snapshot, {expectedVersion}),
+    versionChanged: libraryView.version() !== expectedVersion,
+  };
+}
+
+async function resolveHifiAlbum(library, track, {libraryView} = {}) {
   const album = track?.album?.trim();
   const artist = track?.albumArtist?.trim() || track?.artist?.trim() || '';
   if (!album) throw Object.assign(new Error('此曲缺少专辑信息。'), {code: 'ERR_HIFI_ALBUM'});
-  const members = snapshot.tracks.filter(item => item.album?.trim() === album &&
+  let tracks;
+  if (libraryView) {
+    if (libraryView.matchesSnapshotState(library.getSnapshotState?.())) {
+      tracks = libraryView.tracks();
+    } else {
+      const {snapshot, replaced, versionChanged} = await refreshLibraryView(library, libraryView);
+      tracks = replaced || versionChanged ? libraryView.tracks() : (snapshot?.tracks || []);
+    }
+  } else tracks = (await library.list()).tracks;
+  const members = tracks.filter(item => item.album?.trim() === album &&
     (item.albumArtist?.trim() || item.artist?.trim() || '') === artist);
   if (!members.length || members.length > 100 || members.some(item => item.supported !== true))
     throw Object.assign(new Error('专辑包含不可播放曲目，或超出 100 曲的分析上限。'), {code: 'ERR_HIFI_ALBUM'});
@@ -316,7 +334,7 @@ async function resolveHifiAlbum(library, track) {
 }
 
 function createHandlers({library, localEngine, foobar, lyrics, settings, dialog, shell, dataDir, emit = () => {}, window, version, getRestoreInfo, getLibrarySnapshot, getLibraryTracks, findLibraryTrackByLocation, getPlayerTracks, getQueueTracks, getLibraryPlaylist, libraryReturnsDeltas = false, onSettingsChanged, coordinator, getBackendInfo, retryBackend, prepareLibraryPaths, prepareLocalPlayback, persistUIState = true, getRuntimeState = () => ({}), getSafeOwnedExitTarget, canRequestSafeOwnedExit, requestSafeOwnedExit,
-  exportDiagnostics, observeDiagnosticPlayer, observeDiagnosticSources, getLyricsTrack, decorateLibrarySnapshot = value => value, decorateTrack, readSpectrum, spectrumSupported = false, backendSetup, dacAuthorization, hifiAnalysis, abxPreview}) {
+  libraryView, exportDiagnostics, observeDiagnosticPlayer, observeDiagnosticSources, getLyricsTrack, decorateLibrarySnapshot = value => value, decorateTrack, readSpectrum, spectrumSupported = false, backendSetup, dacAuthorization, hifiAnalysis, abxPreview}) {
   const localPlayback = localEngine || foobar || {};
   const playback = coordinator || createPlaybackCoordinator({engines: {local: localPlayback}});
   const withNormalOutput = action => playback.withNormalOutput ? playback.withNormalOutput(action) : action();
@@ -516,7 +534,7 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
     const directories = [];
     for (const entry of rawPaths) {
       const value = string(entry, 'file path');
-      if (/[\u0000-\u001f\u007f]/u.test(value) || !path.isAbsolute(value) || (process.platform === 'win32' && /^(?:\\\\|\/\/)/u.test(value))) {
+      if (/[\u0000-\u001f\u007f]/u.test(value) || !path.isAbsolute(value) || (process.platform === 'win32' && /^[\\/]{2}/u.test(value))) {
         if (strictPaths) throw new Error('拖放导入文件路径无效。');
         continue;
       }
@@ -806,7 +824,7 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
       const analysis = needAnalysis();
       return hifiJob(async signal => {
         const track = await library.getTrack(string(trackId, 'track ID'));
-        const {members} = await resolveHifiAlbum(library, track);
+        const {members} = await resolveHifiAlbum(library, track, {libraryView});
         const segments = [];
         for (const member of members) {
           if (signal.aborted) throw Object.assign(new Error('已取消分析。'), {code: 'ERR_HIFI_CANCELLED'});
@@ -864,7 +882,16 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
     },
     'app:openDataFolder': async () => { const error = await shell.openPath(dataDir); if (error) throw new Error(error); return {opened: true}; },
     'app:restoreInfo': () => getRestoreInfo(),
-    'app:window': p => { const w = window(); if (p.action === 'minimize') w.minimize(); else if (p.action === 'maximize') w.isMaximized() ? w.unmaximize() : w.maximize(); else if (p.action === 'close') w.close(); else throw new Error('Invalid window action'); return {ok: true}; }
+    'app:window': p => {
+      const action = p?.action;
+      if (!['minimize', 'maximize', 'close'].includes(action)) throw new Error('Invalid window action');
+      const w = window?.();
+      if (!w || w.isDestroyed?.()) throw new Error('应用窗口不可用。');
+      if (action === 'minimize') w.minimize();
+      else if (action === 'maximize') w.isMaximized() ? w.unmaximize() : w.maximize();
+      else w.close();
+      return {ok: true};
+    }
   };
   for (const [channel, handler] of Object.entries(h)) h[channel] = (payload, caller) => {
     const allowed = commandAvailability(channel, getRuntimeState(), {payload, canRequestSafeOwnedExit});
@@ -884,4 +911,4 @@ async function invokeSafely(handler, payload, caller) {
   }
 }
 
-module.exports = {record, string, numeric, createHandlers, resolveHifiAlbum, createLibraryView, invokeSafely, mapPlayer, mapQueue, safeCoverPath, windowSize, validateDiagnosticLayout, registerApplicationSchemes, createLyricsTrackResolver, isTrustedApplicationSender, commandAvailability, validateSafeOwnedExitPayload};
+module.exports = {record, string, numeric, createHandlers, resolveHifiAlbum, createLibraryView, refreshLibraryView, invokeSafely, mapPlayer, mapQueue, safeCoverPath, windowSize, validateDiagnosticLayout, registerApplicationSchemes, createLyricsTrackResolver, isTrustedApplicationSender, commandAvailability, validateSafeOwnedExitPayload};

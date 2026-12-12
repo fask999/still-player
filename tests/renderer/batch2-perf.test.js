@@ -2684,6 +2684,22 @@ test('5.2: features.js syncLyricProximity() performs <= 6 proximity classList op
   assert.equal(domLines2[4].classList.contains('active'), true);
   assert.equal(domLines2[6].classList.contains('lyric-next'), true);
   assert.equal(domLines2[8].classList.contains('lyric-next-far'), true);
+
+  // Enter hidden Line 5, then leave it for translated Line 6.
+  for (const [line, prev, next, far] of [[5, 2, 6, 8], [6, 4, 8, 10]]) {
+    counts2.proximityOps = 0;
+    counts2.totalOps = 0;
+    h2.mockPlayer.position = line * 2 + .5;
+    h2.mockPlayer.revision++;
+    h2.app().updatePlayer({...h2.mockPlayer});
+    assert.ok(counts2.proximityOps <= 6, `Line ${line}: expected <= 6 proximity ops, got ${counts2.proximityOps}`);
+    assert.ok(counts2.totalOps <= 8, `Line ${line}: expected <= 8 total ops, got ${counts2.totalOps}`);
+    assert.equal(domLines2[prev].classList.contains('lyric-prev'), true);
+    assert.equal(domLines2[next].classList.contains('lyric-next'), true);
+    assert.equal(domLines2[far].classList.contains('lyric-next-far'), true);
+    assert.equal(domLines2[0].classList.contains('lyric-next'), false);
+    assert.equal(domLines2[2].classList.contains('lyric-next-far'), false);
+  }
 });
 
 test('5.3: features.js tick() / paintLyrics() reads state.player at most once per multi-word lyric tick (independent of word count)', async t => {

@@ -374,7 +374,7 @@
       if (qItems.length) {
         qHeader.append(button('清空', 'text-button', async () => {
           const cleared = await invoke('queue:clear');
-          if (cleared && open && activeTab === 'queue') void renderActiveTab();
+          if (cleared) void refreshQueue();
         }));
       }
       body.append(qHeader);
@@ -393,7 +393,8 @@
             try {
               await invoke('queue:remove', {index: item.index ?? index, selectionToken: renderedToken});
             } finally {
-              if (open && activeTab === 'queue') void renderActiveTab();
+              // Even a rejected removal may mean the rendered selection token is stale.
+              void refreshQueue();
             }
           }, 'close');
           remove.setAttribute('aria-label', `从队列移除 ${clean(item.title, '未知标题')}`);
@@ -513,6 +514,11 @@
       else await renderQueueTab(body, token);
     }
 
+    function refreshQueue() {
+      if (!open || activeTab !== 'queue') return;
+      return renderActiveTab();
+    }
+
     function syncFooterSignalPill() {
       const pill = $('signalPathPill');
       const label = $('signalPathLabel');
@@ -614,6 +620,7 @@
       isOpen: () => open,
       activeTab: () => activeTab,
       inspectTrack: (track, trigger) => openDrawer('inspector', {track, trigger}),
+      refreshQueue,
       playerChanged,
       syncFooterSignalPill,
       setLiveLyric,

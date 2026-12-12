@@ -1505,7 +1505,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
       const record = publishedRecords.get(id);
       if (!record) throw new Error('The track was not found in the music library.');
       if (!shell || typeof shell.showItemInFolder !== 'function') throw new Error('Opening the audio folder is unavailable.');
-      if (typeof record.path !== 'string' || !path.isAbsolute(record.path) || (process.platform === 'win32' && /^\\\\/u.test(record.path))) {
+      if (typeof record.path !== 'string' || !path.isAbsolute(record.path) || (process.platform === 'win32' && /^[\\/]{2}/u.test(record.path))) {
         throw new Error('This track path cannot be opened locally.');
       }
       const stat = await fileSystem.lstat(record.path);

@@ -15,11 +15,12 @@ const {createGStreamerTransport, childEnvironment} = require('../src/main/gstrea
 const {gstreamerRuntime} = require('../src/main/gstreamer-runtime');
 const {createMediaFileReader} = require('../src/main/media-file-safety');
 const {createLyricsService} = require('../src/main/lyrics');
-const {createLocalCoverService} = require('../src/main/local-covers');
+const {createLocalCoverService, COVER_NAMES} = require('../src/main/local-covers');
 const {createDesktopArtworkReader} = require('../src/main/desktop-artwork');
 const {createDesktopIntegration} = require('../src/main/desktop-integration');
 const {runDesktopSmoke} = require('../src/main/smoke');
-const {createHandlers} = require('../src/main/ipc-handlers');
+const {createHandlers, createLibraryView, resolveHifiAlbum} = require('../src/main/ipc-handlers');
+const {shutdownStartupServices} = require('../src/main/main');
 const {createLibraryService} = require('../src/main/library');
 const {emptySpectrum} = require('../src/main/empty-spectrum');
 const {createSettingsService} = require('../src/main/settings');
@@ -311,7 +312,11 @@ test('H14: planPcm uses probe() in loudness=off mode (0 full decodes) and analyz
     {id: 't2', title: 'Two', artist: 'Art', album: 'Alb', albumArtist: 'Art', discNumber: 1, trackNumber: 2, duration: 60, path: path.join(dir, '2.flac'), subsong: 0, valid: true, supported: true}
   ];
   const fake = createFakeGStreamerSpawn();
-  let probeCalls = 0, analyzeCalls = 0, albumCalls = 0;
+  let probeCalls = 0, analyzeCalls = 0, albumCalls = 0, listCalls = 0;
+  const snapshot = {tracks: [...tracks].reverse(), revision: 1, eventCursors: {library: {streamId: '122b6356-be34-4f41-b6f2-df0bb0c61381', sequence: 1}}};
+  const library = {getSnapshotState: () => snapshot, list() {listCalls++; return snapshot;}};
+  const libraryView = createLibraryView();
+  assert.equal(libraryView.replace(snapshot), true);
   const analysisStub = {
     async probe(src) {
       probeCalls++;
@@ -323,6 +328,7 @@ test('H14: planPcm uses probe() in loudness=off mode (0 full decodes) and analyz
     },
     async analyzeAlbum(items) {
       albumCalls++;
+      assert.deepEqual(items.map(item => item.path), tracks.map(track => track.path));
       return {
         key: 'alb-key',
         integratedLufs: -18,
@@ -346,7 +352,7 @@ test('H14: planPcm uses probe() in loudness=off mode (0 full decodes) and analyz
     spawnImpl: fake.spawnImpl,
     analysis: analysisStub,
     resolveLocation: track => ({path: track.path, startNs: 0, stopNs: -1, witness: track.path.endsWith('1.flac') ? '1:2:3:4:1' : '1:2:3:4:2'}),
-    resolveAlbum: track => ({members: tracks, memberIndex: Math.max(0, tracks.findIndex(t => t.path === track.path))}),
+    resolveAlbum: track => resolveHifiAlbum(library, track, {libraryView}),
     getLibraryTracks: () => tracks,
     getQueueTracks: () => tracks
   });
@@ -370,6 +376,76 @@ test('H14: planPcm uses probe() in loudness=off mode (0 full decodes) and analyz
   await service.play(tracks);
   assert.equal(analyzeCalls, 0);
   assert.equal(albumCalls, 1);
+  assert.equal(listCalls, 0);
+});
+
+test('album reads reuse a current view and refresh on revision or cursor mismatch', async t => {
+  const selected = {id: 'b', path: path.resolve('b.flac'), album: ' Album ', artist: 'Artist', trackNumber: 2, supported: true};
+  const related = (id, numbers) => ({...selected, id, path: path.resolve(`${id}.flac`), ...numbers});
+  const tracks = [related('disc2', {discNumber: 2, trackNumber: 1}), selected, related('a', {}), related('first', {trackNumber: 0}),
+    {...selected, id: 'other', albumArtist: 'Unrelated'}];
+  const snapshot = (rows, revision, sequence) => ({tracks: rows, revision, eventCursors: {library: {streamId: '122b6356-be34-4f41-b6f2-df0bb0c61381', sequence}}});
+  let current = snapshot(tracks, 1, 1), listCalls = 0;
+  const library = {getSnapshotState: () => current, list() {listCalls++; return current;},
+    getTrack: id => current.tracks.find(row => row.id === id), resolveGStreamerLocation: location => location};
+  const libraryView = createLibraryView();
+  const options = {libraryView};
+  assert.equal(libraryView.replace(current), true);
+  Object.freeze(libraryView.tracks());
+  const expected = ['first', 'a', 'b', 'disc2'];
+  const album = await resolveHifiAlbum(library, selected, options);
+  assert.deepEqual(album.members.map(member => member.id), expected);
+  assert.equal(album.memberIndex, 2);
+  const handlers = createHandlers({library, libraryView, localEngine: {capabilities: () => ({hifiAnalysis: 1})},
+    hifiAnalysis: {analyzeAlbum: async segments => ({paths: segments.map(segment => segment.path)})}});
+  t.after(() => handlers.closePlaybackContext());
+  assert.deepEqual(await handlers['hifi:album']({trackId: selected.id}), {paths: expected.map(id => library.getTrack(id).path)});
+  assert.equal(listCalls, 0);
+
+  const many = [selected, ...Array.from({length: 99}, (_, i) => related(`extra-${i}`, {}))];
+  current = snapshot(many, 2, 2);
+  assert.equal((await resolveHifiAlbum(library, selected, options)).members.length, 100);
+  assert.equal(listCalls, 1);
+  current = snapshot([...many, related('overflow', {})], 2, 3);
+  await assert.rejects(resolveHifiAlbum(library, selected, options), {code: 'ERR_HIFI_ALBUM'});
+  current = snapshot([selected, related('blocked', {supported: false})], 3, 4);
+  await assert.rejects(resolveHifiAlbum(library, selected, options), {code: 'ERR_HIFI_ALBUM'});
+  assert.equal(listCalls, 3);
+
+  current = {tracks: [selected]};
+  delete library.getSnapshotState;
+  assert.equal((await resolveHifiAlbum(library, selected)).memberIndex, 0);
+  assert.equal((await resolveHifiAlbum(library, selected, {libraryView: createLibraryView()})).memberIndex, 0);
+  assert.equal(listCalls, 5);
+});
+
+test('album refresh does not overwrite a view updated while list() was pending', async () => {
+  const libraryView = createLibraryView();
+  const track = {id: 'song', album: 'Album', supported: true};
+  libraryView.replace({tracks: [track]});
+  const {promise, resolve} = Promise.withResolvers();
+  const album = resolveHifiAlbum({list: () => promise}, track, {libraryView});
+  const updated = {...track, title: 'New title'};
+  assert.equal(libraryView.apply({kind: 'library-delta', baseRevision: 0, revision: 0, tracks: [updated]}), true);
+  resolve({tracks: [track]});
+  assert.deepEqual((await album).members, [updated]);
+});
+
+test('album refresh uses the snapshot without changing a view bound to another stream', async () => {
+  const libraryView = createLibraryView();
+  const track = {id: 'id-000', album: 'Album', supported: true};
+  const original = {tracks: [track], revision: 1,
+    eventCursors: {library: {streamId: '122b6356-be34-4f41-b6f2-df0bb0c61381', sequence: 1}}};
+  const snapshot = {tracks: [track, {...track, id: 'id-001'}], revision: 1,
+    eventCursors: {library: {streamId: '122b6356-be34-4f41-b6f2-df0bb0c61382', sequence: 1}}};
+  assert.equal(libraryView.replace(original), true);
+  const version = libraryView.version();
+  const library = {getSnapshotState: () => snapshot, list: () => snapshot};
+  const album = await resolveHifiAlbum(library, track, {libraryView});
+  assert.deepEqual(album.members.map(member => member.id), ['id-000', 'id-001']);
+  assert.equal(libraryView.version(), version);
+  assert.equal(libraryView.matchesSnapshotState(original), true);
+  assert.deepEqual(libraryView.tracks(), [track]);
 });
 
 test('H12: sample-contiguous 44.1 kHz FLAC CUE segments chain into a contiguous native cue plan', async t => {
@@ -578,6 +654,60 @@ test('H2: local-covers.save and desktop-artwork reject oversized PNG headers bef
   assert.equal(createFromBufferCalled, false);
 });
 
+test('local-covers skips repeat probes only for an all-ENOENT directory and rechecks positive hits', async t => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-cover-scan-'));
+  t.after(() => fsp.rm(dir, {recursive: true, force: true}));
+  const coversDir = path.join(dir, 'covers');
+  await fsp.mkdir(coversDir);
+  const target = path.join(dir, COVER_NAMES[0]);
+  let probes = 0;
+  const coverStore = createLocalCoverService({
+    storage: {coversDir, assertDirectories: async () => {}, readRegular: async () => null, writeAtomic: fsp.writeFile},
+    fileSystem: {...fsp, async lstat(file, options) {
+      if (path.dirname(file) === dir && COVER_NAMES.includes(path.basename(file))) probes++;
+      return fsp.lstat(file, options);
+    }}
+  });
+  const decorate = name => coverStore.decorate({path: path.join(dir, `${name}.flac`)});
+  assert.equal((await decorate('one')).coverUrl, '');
+  assert.equal(probes, 20);
+  assert.equal((await decorate('two')).coverUrl, '');
+  assert.equal(probes, 20);
+  await fsp.writeFile(target, makeFakePng(32, 32));
+  coverStore.clearScan();
+  const covered = await decorate('three');
+  assert.equal(covered.coverSource, 'sidecar');
+  const beforeReuse = probes;
+  assert.equal((await decorate('four')).coverUrl, covered.coverUrl);
+  assert.equal(probes, beforeReuse + 1, 'a positive hit must still inspect the named candidate');
+  await fsp.writeFile(target, 'bad image');
+  assert.equal((await decorate('five')).coverUrl, '', 'an identity change must not reuse old artwork');
+});
+
+test('local-covers does not cache directories with errors, links or invalid images', async t => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-cover-retry-'));
+  t.after(() => fsp.rm(dir, {recursive: true, force: true}));
+  const target = path.join(dir, COVER_NAMES[0]);
+  for (const problem of ['EACCES', 'EPERM', 'EIO', 'link', 'bad image', 'oversized image']) {
+    let attempts = 0;
+    if (problem === 'bad image') await fsp.writeFile(target, 'bad image');
+    if (problem === 'oversized image') await fsp.writeFile(target, makeFakePng(20000, 20000));
+    const coverStore = createLocalCoverService({fileSystem: {...fsp, async lstat(file, options) {
+      if (file === target) {
+        attempts++;
+        if (problem === 'link') return {isSymbolicLink: () => true};
+        if (problem.startsWith('E')) throw Object.assign(new Error(problem), {code: problem});
+      }
+      return fsp.lstat(file, options);
+    }}});
+    const result = await coverStore.decorate({path: path.join(dir, 'one.flac')});
+    const beforeRetry = attempts;
+    assert.equal(result.coverUrl, '', problem);
+    assert.equal((await coverStore.decorate({path: path.join(dir, 'two.flac')})).coverUrl, '', problem);
+    assert.ok(beforeRetry > 0 && attempts > beforeRetry, `${problem} must be retried for the next track`);
+  }
+});
+
 test('H3: desktop-integration beginShutdown starts placement flush before subsequent settings.close()', async () => {
   let settingsClosed = false;
   let flushedBeforeClose = false;
@@ -627,6 +757,27 @@ test('H3: desktop-integration beginShutdown starts placement flush before subseq
   await settings.close();
   assert.equal(flushedBeforeClose, true);
   assert.deepEqual(order, ['placement-flush', 'settings-close']);
+});
+
+test('startup cleanup waits for desktop before closing settings and preserves desktop failures', async () => {
+  for (const fail of [false, true]) {
+    const desktopError = new Error('placement flush failed');
+    const {promise, resolve, reject} = Promise.withResolvers();
+    const order = [];
+    const done = shutdownStartupServices({
+      desktop: {beginShutdown() {order.push('desktop'); return promise;}},
+      settings: {close() {order.push('settings');}},
+      coordinator: {beginShutdown() {order.push('coordinator'); return {settled: Promise.resolve()};}},
+      services: [() => order.push('library')]
+    });
+    const check = fail ? assert.rejects(done, error => error === desktopError) : done;
+    await new Promise(setImmediate);
+    assert.deepEqual(order, ['desktop', 'coordinator', 'library']);
+    if (fail) reject(desktopError);
+    else resolve();
+    await check;
+    assert.deepEqual(order, ['desktop', 'coordinator', 'library', 'settings']);
+  }
 });
 
 test('M9: runDesktopSmoke evaluates getDiagnostics() at end of run and fails on runtime errors', async t => {

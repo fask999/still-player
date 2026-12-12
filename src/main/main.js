@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const {pathToFileURL} = require('node:url');
 const {randomUUID} = require('node:crypto');
 const {isDeepStrictEqual} = require('node:util');
-const {createHandlers, resolveHifiAlbum, createLibraryView, invokeSafely, mapPlayer, mapQueue, safeCoverPath, windowSize, validateDiagnosticLayout, registerApplicationSchemes, createLyricsTrackResolver, isTrustedApplicationSender, commandAvailability} = require('./ipc-handlers');
+const {createHandlers, resolveHifiAlbum, createLibraryView, refreshLibraryView, invokeSafely, mapPlayer, mapQueue, safeCoverPath, windowSize, validateDiagnosticLayout, registerApplicationSchemes, createLyricsTrackResolver, isTrustedApplicationSender, commandAvailability} = require('./ipc-handlers');
 const {withSmokeLyricsFixture, SMOKE_READ_CHANNELS, validateSmokePlan, runDesktopSmoke} = require('./smoke');
 const {isApprovedPublicRequest, createPublicFetchService} = require('./public-fetch');
 const {createRuntimeLog, installRuntimeFailureHandlers, safeRuntimeErrorCode} = require('./runtime-log');
@@ -82,6 +82,12 @@ function beginCueShutdown(cueDiscovery) {
 async function waitForShutdownServices(...services) {
   const settled = await Promise.allSettled(services), failure = settled.find(value => value.status === 'rejected');
   if (failure) throw failure.reason;
+}
+function shutdownStartupServices({desktop, settings, coordinator, services = []}) {
+  const desktopDone = (async () => desktop?.beginShutdown())();
+  const settingsDone = desktopDone.catch(() => {}).then(() => settings?.close());
+  const coordinated = (async () => coordinator?.beginShutdown().settled)();
+  return waitForShutdownServices(desktopDone, coordinated, settingsDone, ...services.map(close => Promise.resolve().then(close)));
 }
 function createDesktopPlaybackCallbacks({coordinator, mapState = value => value, getRuntimeState = () => ({})}) {
   const checkWritable = () => {
@@ -249,11 +255,11 @@ async function shutdownDesktop({coordinator, foobar, backend, desktop, cueDiscov
 }
 async function run({runtimeBoundary} = {}) {
   // Install synchronously before Electron import, filesystem IO or any await.
-  let runtimeApp = null, mainWindow, desktop, pollController, local, cancelCoverCollection = () => {};
+  let runtimeApp = null, mainWindow, desktop, settings, coordinator, pollController, local, cancelCoverCollection = () => {};
   const fatalServices = [];
   let shuttingDown = false, shutdownComplete = false, shutdownFailure = null,
-    caughtFailureWork = null, closePlaybackContext = () => {};
-  let caughtCleanup = () => waitForShutdownServices(desktop?.beginShutdown(), ...fatalServices.map(close => Promise.resolve().then(close)));
+    caughtFailureWork = null, startupCleanupWork = null, closePlaybackContext = () => {};
+  let caughtCleanup = () => startupCleanupWork ??= shutdownStartupServices({desktop, settings, coordinator, services: fatalServices});
   let fatalCleanup = () => caughtCleanup();
   const runtimeLog = runtimeBoundary?.log || createRuntimeLog();
   const onFatal = () => {
@@ -313,7 +319,7 @@ async function run({runtimeBoundary} = {}) {
   const smokeMode = process.env.STILL_SMOKE_TEST === '1';
   const metadataStreamUUID = randomUUID(); let metadataSequence = 0;
   let lastState = null, lastSources = null, libraryView = null, invalidatePlaybackContext = () => {};
-  let coordinator, emittedGeneration = -1, emittedRevision = -1, cachedPlayer = null;
+  let emittedGeneration = -1, emittedRevision = -1, cachedPlayer = null;
   const currentPlayer = value => !(value.generation < (coordinator?.currentGeneration() ?? 0) ||
     (cachedPlayer && (value.generation < cachedPlayer.generation ||
       (value.generation === cachedPlayer.generation && value.revision < cachedPlayer.revision))));
@@ -353,8 +359,7 @@ async function run({runtimeBoundary} = {}) {
   fatalServices.push(closePublicFetch);
   nativeTheme.themeSource = 'dark';
   await fs.mkdir(dataDir, {recursive: true}); assertActive();
-  const settings = createSettingsService({dataDir});
-  fatalServices.push(() => settings.close());
+  settings = createSettingsService({dataDir});
   await settings.initialize(); assertActive();
   const {createLibraryService} = require('./library');
   const {createGStreamerService} = require('./gstreamer');
@@ -378,7 +383,7 @@ async function run({runtimeBoundary} = {}) {
   const hifiAnalysis = createHifiAnalysis(nativeRuntime);
   let abxPreview;
   local = createGStreamerService({dataDir, ...nativeRuntime, analysis: hifiAnalysis,
-    resolveAlbum: track => resolveHifiAlbum(library, track), enabled: !smokeMode, persistOutputSelection: !smokeMode,
+    resolveAlbum: track => resolveHifiAlbum(library, track, {libraryView}), enabled: !smokeMode, persistOutputSelection: !smokeMode,
     resolveLocation: location => library.resolveGStreamerLocation(location),
     resolveCueBatch: locations => library.resolveGStreamerCueBatch(locations),
     onUpdate: () => {
@@ -393,10 +398,6 @@ async function run({runtimeBoundary} = {}) {
     const info = local.getInfo();
     return {...info, engine: 'GStreamer', executable: nativeRuntime.executable, runtimeRoot: nativeRuntime.runtimeRoot,
       ...(shutdownFailure ? {available: false, status: 'failed', error: shutdownFailure} : {})};
-  };
-  caughtCleanup = () => {
-    const coordinated = coordinator?.beginShutdown().settled;
-    return waitForShutdownServices(desktop?.beginShutdown(), coordinated, ...fatalServices.map(close => Promise.resolve().then(close)));
   };
   let artworkUrlFor = () => '';
   try {
@@ -513,12 +514,9 @@ async function run({runtimeBoundary} = {}) {
   const observePlayer = (state, options) => {if (rememberPlayer(state, options)) diagnosticExport.observePlayer(state);};
   const observeSources = value => {desktop?.observeSources(value); diagnosticExport.observeSources(value);};
   let handlers = createHandlers({library, localEngine: local, coordinator, hifiAnalysis, abxPreview, lyrics, settings, dialog, shell, dataDir, emit,
-    window: () => mainWindow, version: app.getVersion(), getRestoreInfo,
+    window: () => mainWindow, version: app.getVersion(), getRestoreInfo, libraryView,
     getLibrarySnapshot: async () => {
-      if (!libraryView.matchesSnapshotState(library.getSnapshotState?.())) {
-        const expectedVersion = libraryView.version();
-        libraryView.replace(await library.list(), {expectedVersion});
-      }
+      if (!libraryView.matchesSnapshotState(library.getSnapshotState?.())) await refreshLibraryView(library, libraryView);
       return libraryView.snapshot();
     },
     getLibraryTracks: libraryView.tracks, findLibraryTrackByLocation: libraryView.findTrackByLocation, getPlayerTracks: state => libraryView.playerTracks(state),
@@ -694,4 +692,4 @@ async function run({runtimeBoundary} = {}) {
   }
   } catch (error) {await handleStartupError(error);}
 }
-module.exports = {createHandlers, invokeSafely, mapPlayer, mapQueue, safeCoverPath, resolveFoobarDir, initializeBackend, requiresAbnormalStartupExit, prepareLocalPlaybackLifecycle, revealBeforeBackend, guardFoobarService, settleWithin, shutdownDesktop, createDesktopPlaybackCallbacks, createDacCurrentReaders, createDacWindowConfirmation, withSmokeLyricsFixture, windowSize, validateDiagnosticLayout, validateSmokePlan, runDesktopSmoke, registerApplicationSchemes, createOnlineArtworkIntegration, createLyricsTrackResolver, isTrustedApplicationSender, isApprovedPublicRequest, createPublicFetchService, run};
+module.exports = {createHandlers, invokeSafely, mapPlayer, mapQueue, safeCoverPath, resolveFoobarDir, initializeBackend, requiresAbnormalStartupExit, prepareLocalPlaybackLifecycle, revealBeforeBackend, guardFoobarService, settleWithin, shutdownDesktop, shutdownStartupServices, createDesktopPlaybackCallbacks, createDacCurrentReaders, createDacWindowConfirmation, withSmokeLyricsFixture, windowSize, validateDiagnosticLayout, validateSmokePlan, runDesktopSmoke, registerApplicationSchemes, createOnlineArtworkIntegration, createLyricsTrackResolver, isTrustedApplicationSender, isApprovedPublicRequest, createPublicFetchService, run};

@@ -103,11 +103,11 @@
     let generation = 0, eventVersion = 0, refreshVersion = 0, pending = false, timerAnchor = 0, timerRemaining = 0;
     let subscriptionToken = null, intervalToken = null, visibilityListener = null;
     let feedback = '';
-    function current(token) {
+    function current(token, disposeInactive = true) {
       if (token !== generation || !root) return false;
       let active = false;
       try { active = isCurrent() === true; } catch (_) { /* Treat a stale host as closed. */ }
-      if (!active) dispose();
+      if (!active && disposeInactive) dispose();
       return active;
     }
     function stopPanelTimer() {
@@ -157,7 +157,9 @@
     }
     async function command(channel, payload) {
       const token = generation;
-      if (!current(token) || !state?.available || state.readOnly || pending) return;
+      // A stale command must not dispose or repaint the view.
+      if (!current(token, false)) return;
+      if (!state?.available || state.readOnly || pending) { render(); return; }
       pending = true; feedback = ''; render();
       try {
         await bridge.invoke(channel, payload);
@@ -177,7 +179,7 @@
       const label = element('label', 'desktop-controls__switch-label');
       const input = element('input'); input.type = 'checkbox';
       label.append(input, element('span', '', labelText));
-      input.addEventListener('change', () => { if (current(token)) void patch(key, input.checked); });
+      input.addEventListener('change', () => { if (current(token, false)) void patch(key, input.checked); });
       wrap.append(label);
       if (detail) wrap.append(element('p', 'desktop-controls__note', detail));
       return {wrap, input};

@@ -70,7 +70,7 @@
     ctx.restore();
   }
 
-  function createHifiLab({app}) {
+  function createHifiLab({app, extensions}) {
     const {$, node, button, clean, invoke, notify} = app;
     const lifecycle = typeof AbortController === 'function' ? new AbortController() : null;
     const opts = lifecycle ? {signal: lifecycle.signal} : undefined;
@@ -762,7 +762,7 @@
     // Keyboard shortcuts when ABX is active inside Hi-Fi Lab
     document.addEventListener('keydown', event => {
       if (!mounted || host()?.hidden || activeTab !== 'abx' || !abx || abx.status !== 'active') return;
-      if ($('dialog')?.open || app.extensions?.commandPalette?.isOpen?.() || event.ctrlKey || event.metaKey || event.altKey) return;
+      if ($('dialog')?.open || (extensions || app?.extensions)?.commandPalette?.isOpen?.() || event.ctrlKey || event.metaKey || event.altKey) return;
       if (event.target?.closest?.('input, textarea, select')) return;
       const key = event.key.toLowerCase();
       if (key === '1') { event.preventDefault(); void previewAbx('A'); }

@@ -83,7 +83,10 @@
         disabled: !app.localAvailable() || track.valid === false || track.supported === false,
         run: async () => {
           const result = await invoke('queue:add', {trackIds: [track.id]});
-          if (result) notify('已加入临时队列。');
+          if (result) {
+            void extensions.drawer?.refreshQueue?.();
+            notify('已加入临时队列。');
+          }
         }
       },
       {
@@ -221,7 +224,10 @@
     const ids = validTrackIds(trackIds);
     if (!ids.length) return null;
     const result = await invoke('queue:add', {trackIds: ids});
-    if (result) notify(ids.length === 1 ? '已加入临时队列。' : `已将 ${ids.length} 首曲目加入临时队列。`);
+    if (result) {
+      void extensions.drawer?.refreshQueue?.();
+      notify(ids.length === 1 ? '已加入临时队列。' : `已将 ${ids.length} 首曲目加入临时队列。`);
+    }
     return result;
   }
   function playlistNameDialog(list) {
@@ -334,7 +340,10 @@
           renderQueue(body, latest, token, isCurrent); notify('队列已改变，请重新选择要移除的曲目。'); return;
         }
         const result = await invoke('queue:remove', {index: item.index ?? index, selectionToken: latest.selectionToken});
-        if (result) renderQueue(body, result, token, isCurrent);
+        if (result) {
+          void extensions.drawer?.refreshQueue?.();
+          renderQueue(body, result, token, isCurrent);
+        }
       }, 'close');
       remove.title = '从队列移除'; remove.setAttribute('aria-label', `从队列移除 ${clean(item.title, '未知标题')}`);
       row.append(copy, remove); body.append(row);
@@ -343,7 +352,10 @@
       const actions = node('div', 'dialog-actions');
       actions.append(button('清空队列', 'button', async () => {
         const result = await invoke('queue:clear');
-        if (result) renderQueue(body, result, token, isCurrent);
+        if (result) {
+          void extensions.drawer?.refreshQueue?.();
+          renderQueue(body, result, token, isCurrent);
+        }
       }));
       body.append(actions);
     }
@@ -1660,7 +1672,7 @@
         });
       }
       const visibleIndex = row.hidden ? -1 : visibleRenderedLines.length;
-      const entry = {row, words, visibleIndex};
+      const entry = {row, words, visibleIndex, prevVisibleIndex: visibleRenderedLines.length - 1};
       if (!row.hidden) visibleRenderedLines.push(entry);
       body.append(row); renderedLines[index] = entry;
     });
@@ -1671,9 +1683,17 @@
     syncLyricProximity();
     paintLyrics(player);
   }
+  function visibleAnchorIndex(lineIndex) {
+    const entry = renderedLines[lineIndex];
+    if (lineIndex < 0 || !entry) return -1;
+    if (entry.visibleIndex >= 0) return entry.visibleIndex;
+    if (entry.prevVisibleIndex >= 0) return entry.prevVisibleIndex;
+    return visibleRenderedLines.length ? 0 : -1;
+  }
   function scrollToActive() {
-    const entry = renderedLines[activeLine], scroll = $('lyricsScroll');
-    if (!entry || entry.row.hidden) return;
+    const entry = visibleRenderedLines[visibleAnchorIndex(activeLine)];
+    if (!entry) return;
+    const scroll = $('lyricsScroll');
     const rowRect = entry.row.getBoundingClientRect(), scrollRect = scroll.getBoundingClientRect();
     const top = Math.max(0, scroll.scrollTop + rowRect.top - scrollRect.top - scroll.clientHeight * .34);
     scroll.scrollTo({top, behavior: motionReduced() ? 'auto' : 'smooth'});
@@ -1689,7 +1709,7 @@
       const doc = lyricDocument, player = state.player;
       if (!state.immersive || $('lyricsColumn').hidden || !follow || doc?.status !== 'ready' || $('lyricsScroll').clientHeight <= 0) return;
       const current = timeline.lineIndex(doc.lines, position(player), doc.offsetMs);
-      if (current < 0 || !renderedLines[current] || renderedLines[current].row.hidden) return;
+      if (visibleAnchorIndex(current) < 0) return;
       if (current !== activeLine) paintLyrics(player);
       else scrollToActive();
     });
@@ -1697,7 +1717,7 @@
   function syncLyricProximity() {
     for (const entry of markedProximity) entry.row.classList.remove(entry.cls);
     markedProximity.length = 0;
-    const activePos = activeLine >= 0 ? (renderedLines[activeLine]?.visibleIndex ?? -1) : -1;
+    const activePos = visibleAnchorIndex(activeLine);
     const mark = (idx, cls) => {
       const target = visibleRenderedLines[idx];
       if (!target) return;

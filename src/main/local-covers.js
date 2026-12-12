@@ -28,7 +28,7 @@ function createLocalCoverService({storage, fileSystem, coverTransform} = {}) {
   const variants = new Map();
   // Only identities, URLs and dimensions are shared during a scan. Reusing an
   // entry still checks the named regular file and every directory ancestor.
-  const sidecars = new Map(), managed = new Map();
+  const sidecars = new Map(), managed = new Map(), missedDirs = new Map();
   async function save(bytes) {
     if (!ArrayBuffer.isView(bytes) || !bytes.byteLength || bytes.byteLength > COVER_LIMITS.maxSourceBytes) return '';
     bytes = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -56,15 +56,23 @@ function createLocalCoverService({storage, fileSystem, coverTransform} = {}) {
     return {...image, bytes};
   }
   async function sidecar(audioPath) {
+    const dir = path.dirname(audioPath), dirKey = process.platform === 'win32' ? dir.toLowerCase() : dir;
+    if (missedDirs.has(dirKey)) return {};
+    let allMissing = true;
     for (const name of COVER_NAMES) {
-      const target = path.join(path.dirname(audioPath), name);
+      const target = path.join(dir, name);
       try {
         const cached = sidecars.get(target);
-        if (cached && (await reader.inspect(target)).identity === cached.identity) {
-          const image = await load(cached.url).catch(() => null);
-          if (image) return {url: cached.url, image};
+        if (cached) {
+          const {identity} = await reader.inspect(target);
+          allMissing = false;
+          if (identity === cached.identity) {
+            const image = await load(cached.url).catch(() => null);
+            if (image) return {url: cached.url, image};
+          }
         }
         const {bytes, identity} = await reader.read(target, {maxBytes: COVER_LIMITS.maxSourceBytes});
+        allMissing = false;
         if (!allowedDimensions(imageDimensions(bytes))) continue;
         const url = await save(bytes);
         const image = await load(url);
@@ -72,8 +80,11 @@ function createLocalCoverService({storage, fileSystem, coverTransform} = {}) {
           remember(sidecars, target, {identity, url});
           return {url, image};
         }
-      } catch { /* An absent, linked, oversized or unreadable candidate grants no additional access. */ }
+      } catch (error) {
+        if (error?.code !== 'ENOENT') allMissing = false;
+      }
     }
+    if (allMissing) remember(missedDirs, dirKey, true);
     return {};
   }
   async function variant(sourceUrl, size, sourceBytes, maxEdge, previous) {
@@ -124,7 +135,7 @@ function createLocalCoverService({storage, fileSystem, coverTransform} = {}) {
     result._coverVariants = {thumbnail: small, large};
     return result;
   }
-  function clearScan() { sidecars.clear(); managed.clear(); }
+  function clearScan() { sidecars.clear(); managed.clear(); missedDirs.clear(); }
   return {save, decorate, clearScan, clear() { clearScan(); variants.clear(); }};
 }
 

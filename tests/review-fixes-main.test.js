@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const EventEmitter = require('node:events');
+const {createHash} = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
@@ -18,6 +19,9 @@ const {createGStreamerService, ABX_MAX_DURATION_SECONDS, ABX_MIN_DURATION_SECOND
 const {createPlaybackCoordinator} = require('../src/main/playback-coordinator');
 const {gstreamerRuntime} = require('../src/main/gstreamer-runtime');
 const {createMediaFileReader} = require('../src/main/media-file-safety');
+const {createLyricsService, parseLyrics} = require('../src/main/lyrics');
+const {createMetadataCoverService, LIMITS: COVER_LIMITS} = require('../src/main/metadata-covers');
+const {lineIndex} = require('../src/renderer/timeline');
 
 const APP_ROOT = path.resolve(__dirname, '..');
 
@@ -379,6 +383,32 @@ test('file dialog skips linked folders and files under them without dropping saf
   assert.deepEqual(result.folders, []);
 });
 
+test('app:window validates the action before checking whether the window is available', async t => {
+  const unexpected = () => assert.fail('a destroyed window must not be controlled');
+  let currentWindow = null, lookups = 0;
+  const handlers = createHandlers({window: () => {lookups++; return currentWindow;}});
+  t.after(() => handlers.closePlaybackContext());
+  const control = handlers['app:window'];
+  for (const unavailable of [null, undefined, {isDestroyed: () => true, minimize: unexpected, isMaximized: unexpected, close: unexpected}]) {
+    currentWindow = unavailable;
+    const before = lookups;
+    assert.throws(() => control({action: 'invalid'}), {message: 'Invalid window action'});
+    assert.equal(lookups, before);
+    for (const action of ['minimize', 'maximize', 'close']) {
+      assert.throws(() => control({action}), {message: '应用窗口不可用。'});
+      assert.deepEqual(await invokeSafely(control, {action}), {ok: false, error: '应用窗口不可用。'});
+    }
+  }
+  const actions = [];
+  currentWindow = {minimize: () => actions.push('minimize'), isMaximized: () => true,
+    unmaximize: () => actions.push('unmaximize'), close: () => actions.push('close')};
+  for (const action of ['minimize', 'maximize', 'close']) assert.deepEqual(control({action}), {ok: true});
+  assert.deepEqual(actions, ['minimize', 'unmaximize', 'close']);
+});
+
+const uncPaths = ['\\\\server\\share\\backslash.flac', '//server/share/slash.flac',
+  '\\/server\\share\\backslash-slash.flac', '/\\server\\share\\slash-backslash.flac'];
+
 test('R2: file dialog skips UNC and invalid paths without dropping local selections', async t => {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-dialog-paths-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
@@ -399,7 +429,19 @@ test('R2: file dialog skips UNC and invalid paths without dropping local selecti
   assert.deepEqual(calls.splice(0), [[localFile]]);
 
   const invalidPaths = ['relative.flac', path.join(dir, 'control\u0001.wav')];
-  if (process.platform === 'win32') invalidPaths.unshift('\\\\server\\share\\remote.flac', '//server/share/remote.flac');
+  const remoteProbes = [];
+  if (process.platform === 'win32') {
+    invalidPaths.unshift(...uncPaths);
+    const remotePaths = new Set([...uncPaths, ...uncPaths.map(file => path.resolve(file))]);
+    const {lstat} = fsp;
+    t.mock.method(fsp, 'lstat', (file, ...args) => {
+      if (remotePaths.has(file)) {
+        remoteProbes.push(file);
+        throw new Error('The test must not access the network');
+      }
+      return lstat(file, ...args);
+    });
+  }
   for (const invalidPath of invalidPaths) {
     for (const mixed of [[localFile, invalidPath], [invalidPath, localFile]]) {
       filePaths = mixed;
@@ -411,6 +453,29 @@ test('R2: file dialog skips UNC and invalid paths without dropping local selecti
     await assert.rejects(handlers['library:importDropped']({paths: filePaths}), /拖放导入文件路径无效/);
     assert.deepEqual(calls, []);
   }
+  assert.deepEqual(remoteProbes, []);
+});
+
+test('library.reveal rejects all Windows UNC prefixes before touching the file or shell', {skip: process.platform !== 'win32'}, async t => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-reveal-unc-'));
+  t.after(() => fsp.rm(dir, {recursive: true, force: true}));
+  await fsp.writeFile(path.join(dir, 'library.json'), JSON.stringify({tracks: uncPaths.map(path => ({path})), playlists: []}));
+  const shell = {showItemInFolder: t.mock.fn()};
+  const lstat = t.mock.fn(fsp.lstat);
+  const library = createLibraryService({dataDir: dir, shell, fileSystem: {...fsp, lstat}});
+  // Exercise the reveal boundary with raw spellings rather than normalizing them when restoring the fixture.
+  const resolve = path.resolve;
+  const resolver = t.mock.method(path, 'resolve', (...parts) => parts.length === 1 && uncPaths.includes(parts[0]) ? parts[0] : resolve(...parts));
+  const {tracks} = await library.initialize();
+  resolver.mock.restore();
+  assert.deepEqual(tracks.map(track => track.path), uncPaths);
+  lstat.mock.resetCalls();
+  // Do not access a real share even if the guard regresses.
+  lstat.mock.mockImplementation(async () => ({isSymbolicLink: () => false, isFile: () => true}));
+  for (const {id} of tracks) await assert.rejects(library.reveal(id), {message: 'This track path cannot be opened locally.'});
+  assert.equal(lstat.mock.callCount(), 0);
+  assert.equal(shell.showItemInFolder.mock.callCount(), 0);
+  await library.close();
 });
 
 for (const changeFile of [true, false]) {
@@ -465,3 +530,244 @@ test('a regular audio file with unreadable tags remains valid and resolves for p
   assert.match(track.metadataError, /Damaged tags/);
   assert.equal((await library.resolveGStreamerLocation({path: file, subsong: 0})).path, file);
 });
+
+const spans = rows => rows.map(({startMs, endMs}) => [startMs, endMs]);
+
+test('lyrics apply file offsets without shifting playback duration or reversing word spans', () => {
+  const advanced = parseLyrics('[offset:1500]\n[00:00.50]<00:00.50>a<00:00.75>b\n[00:09.50]<00:09.50>c', {durationMs: 10000});
+  assert.deepEqual(spans(advanced.lines), [[0, 8000], [8000, 10000]]);
+  assert.deepEqual(advanced.lines.map(line => spans(line.words)), [[[0, 0], [0, 8000]], [[8000, 10000]]]);
+  assert.deepEqual(spans(parseLyrics('[offset:-1500]\n[00:00.50]a', {durationMs: 10000}).lines), [[2000, 10000]]);
+  assert.deepEqual(spans(parseLyrics('[offset:500]\n[00:01.00]<00:02.00>a').lines), [[500, 1500]]);
+  assert.deepEqual(spans(parseLyrics('[00:00.50]a\n[00:00.50]b\n[00:02.50]c').lines), [[500, 2500], [500, 2500], [2500, undefined]]);
+});
+
+test('zero-clamped lyrics select the active interval and do not combine distinct translations', () => {
+  const clipped = parseLyrics('[offset:2000]\n[00:00.50]A\n[00:01.50]B', {
+    durationMs: 3000, translation: '[offset:2000]\n[00:00.50]译 A\n[00:01.50]译 B'
+  });
+  assert.deepEqual(spans(clipped.lines), [[0, 0], [0, 3000]]);
+  assert.deepEqual(clipped.lines.map(line => line.translation), [undefined, '译 B']);
+  assert.equal(lineIndex(clipped.lines, 0, 0), 1);
+  const endedLast = clipped.lines.toReversed();
+  assert.equal(lineIndex(endedLast, 0, 0), 0);
+  assert.equal(lineIndex([...endedLast, ...Array.from({length: 15}, () => ({startMs: 3000}))], 0, 0), 0);
+  assert.equal(lineIndex(clipped.lines, 3, 0), -1);
+
+  // Genuine equal starts still share translations, unlike distinct but overlapping clipped starts.
+  const overlap = parseLyrics('[offset:2000]\n[500,3500](500,3500,0)A\n[500,2500](500,2500,0)B\n[1500,3500](1500,3500,0)C', {
+    durationMs: 10000,
+    translation: '[offset:2000]\n[500,3500](500,3500,0)译 A\n[500,2500](500,2500,0)译 B\n[1500,3500](1500,3500,0)译 C'
+  });
+  assert.deepEqual(spans(overlap.lines), [[0, 2000], [0, 1000], [0, 3000]]);
+  assert.deepEqual(overlap.lines.map(line => line.translation), ['译 A\n译 B', '译 A\n译 B', '译 C']);
+
+  const sameStart = parseLyrics('[00:00.50]A\n[00:00.50]B', {translation: '[00:00.50]译 A\n[00:00.50]译 B'});
+  assert.deepEqual(sameStart.lines.map(line => line.translation), ['译 A\n译 B', '译 A\n译 B']);
+});
+
+for (const [kind, suffix, text, lineTranslation, plainTranslation, warning] of [
+  ['adopts timed text and clears old warnings', '.zh.lrc', '[00:00.50]定时译文', '定时译文', undefined, undefined],
+  ['adopts plain text and keeps its new warning', '.translation.txt', '纯文本译文', undefined, '纯文本译文', '译文没有可靠的时间戳，已保留完整文本。'],
+  ['keeps the final warning when all candidates fail', '.trans.txt', '<html>not lyrics</html>', undefined, undefined, '收到的是 HTML 页面，无法作为歌词解析。']
+]) {
+  test(`sidecar translation ${kind}`, async t => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-translation-'));
+    const stem = path.join(dir, 'song'), trackId = 'track';
+    const service = createLyricsService({dataDir: path.join(dir, 'data'),
+      getTrack: () => ({id: trackId, path: `${stem}.wav`, duration: 10}),
+      getSettings: () => ({lyrics: {onlineEnabled: false, cacheEnabled: false}})});
+    t.after(async () => {await service.close(); await fsp.rm(dir, {recursive: true, force: true});});
+    await fsp.writeFile(`${stem}.lrc`, '[00:00.50]Original');
+    await fsp.writeFile(`${stem}.translation.lrc`, '[00:99]invalid');
+    await fsp.mkdir(`${stem}.trans.lrc`); // Non-ENOENT failure must not stop later candidates.
+    await fsp.writeFile(`${stem}${suffix}`, text);
+
+    const result = await service.resolve({trackId});
+    assert.equal(result.status, 'ready');
+    assert.equal(result.lines[0].translation, lineTranslation);
+    assert.equal(result.plainTranslation, plainTranslation);
+    assert.equal(result.translationWarning, warning);
+    assert.equal(result.translationSourcePath, lineTranslation || plainTranslation ? `${stem}${suffix}` : undefined);
+  });
+}
+
+const coverTrack = {id: 'cover-track', artist: 'artist', album: 'album'};
+async function coverIndexFixture(t, contents, onChange) {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-cover-index-'));
+  const index = path.join(dir, 'index.json');
+  const fetchImpl = t.mock.fn(async () => Response.json({count: 0, releases: []}));
+  const service = createMetadataCoverService({cacheDirectory: dir, contact: 'fixture@example.com',
+    artworkUrlFor: () => '', fetchImpl, onChange});
+  t.after(async () => {await service.close(); await fsp.rm(dir, {recursive: true, force: true});});
+  await fsp.writeFile(index, contents);
+  return {service, index, fetchImpl};
+}
+
+for (const [name, contents] of [
+  ['bad JSON', '{'], ['non-object root', '[]'],
+  ['bad v2 entries', '{"version":2,"entries":{}}'],
+  ['too many v2 entries', JSON.stringify({version: 2, entries: Array(COVER_LIMITS.maxEntries + 1).fill(null)})],
+  ...[1, 0, -1, 1.5, '3', 'bad', null, undefined].map(version =>
+    [`version ${JSON.stringify(version)}`, JSON.stringify({version, entries: []})])
+]) {
+  test(`cover cache starts empty with ${name} and only replaces the index after a query`, {timeout: 5000}, async t => {
+    const change = Promise.withResolvers();
+    const {service, index, fetchImpl} = await coverIndexFixture(t, contents, change.resolve);
+    const {ino} = await fsp.stat(index, {bigint: true});
+    await service.initialize();
+    assert.equal(await fsp.readFile(index, 'utf8'), contents);
+    assert.equal((await fsp.stat(index, {bigint: true})).ino, ino);
+    assert.equal(service.decorateTrack(coverTrack).coverMetadataStatus, 'queued');
+    await change.promise;
+    assert.equal(service.decorateTrack(coverTrack).coverMetadataStatus, 'no-match');
+    assert.equal(fetchImpl.mock.callCount(), 1);
+    if (ino !== 0n) assert.notEqual((await fsp.stat(index, {bigint: true})).ino, ino);
+    const stored = JSON.parse(await fsp.readFile(index, 'utf8'));
+    assert.equal(stored.version, 2);
+    assert.equal(stored.entries.length, 1);
+    assert.equal(stored.entries[0].status, 'no-match');
+    assert.deepEqual(await fsp.readdir(path.dirname(index)), ['index.json']);
+  });
+}
+
+test('cover cache skips bad v2 rows and keeps valid entries', async t => {
+  const key = createHash('sha256').update(JSON.stringify([coverTrack.artist, coverTrack.album])).digest('hex');
+  const entry = {key, artist: coverTrack.artist, album: coverTrack.album, checkedAt: Date.now(), status: 'no-match'};
+  const contents = JSON.stringify({version: 2, entries: [null, false, {}, entry, {...entry, status: 'invalid'}]});
+  const {service, index, fetchImpl} = await coverIndexFixture(t, contents);
+  await service.initialize();
+  assert.equal(service.decorateTrack(coverTrack).coverMetadataStatus, 'no-match');
+  assert.equal(fetchImpl.mock.callCount(), 0);
+  assert.equal(await fsp.readFile(index, 'utf8'), contents);
+});
+
+for (const [name, contents] of [
+  ['future version 3', '{"version":3,"entries":[]}'],
+  ['future version 2.5', '{"version":2.5,"entries":[]}'],
+  ['oversized index', ' '.repeat(COVER_LIMITS.maxIndexBytes + 1)],
+  ['hard-linked index', '{"version":2,"entries":[]}']
+]) {
+  test(`cover cache fails closed and leaves the ${name} untouched`, async t => {
+    const {service, index, fetchImpl} = await coverIndexFixture(t, contents);
+    if (name === 'hard-linked index') await fsp.link(index, `${index}.link`);
+    await service.initialize();
+    assert.equal(service.decorateTrack(coverTrack).coverMetadataStatus, 'cache-unavailable');
+    await service.close();
+    assert.equal(fetchImpl.mock.callCount(), 0);
+    assert.deepEqual(await fsp.readFile(index), Buffer.from(contents));
+  });
+}
+
+const clippedZeroLyrics = '[offset:2000]\n[00:00.50]A\n[00:01.50]B';
+const playbackZeroTranslation = '[00:00.00]译 B';
+
+test('zero-point lyrics match an unshifted translation to the only active clamped line', () => {
+  const {lines} = parseLyrics(clippedZeroLyrics, {durationMs: 3000, translation: playbackZeroTranslation});
+  assert.deepEqual(spans(lines), [[0, 0], [0, 3000]]);
+  assert.deepEqual(lines.map(line => line.translation), [undefined, '译 B']);
+});
+
+test('zero-point lyrics apply the same fallback to a local translation sidecar', async t => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-translation-'));
+  const stem = path.join(dir, 'song'), trackId = 'track';
+  const service = createLyricsService({dataDir: path.join(dir, 'data'),
+    getTrack: () => ({id: trackId, path: `${stem}.wav`, duration: 3}),
+    getSettings: () => ({lyrics: {onlineEnabled: false, cacheEnabled: false}})});
+  t.after(async () => {await service.close(); await fsp.rm(dir, {recursive: true, force: true});});
+  await fsp.writeFile(`${stem}.lrc`, clippedZeroLyrics);
+  await fsp.writeFile(`${stem}.translation.lrc`, playbackZeroTranslation);
+
+  const result = await service.resolve({trackId});
+  assert.equal(result.translationSourcePath, `${stem}.translation.lrc`);
+  assert.deepEqual(spans(result.lines), [[0, 0], [0, 3000]]);
+  assert.deepEqual(result.lines.map(line => line.translation), [undefined, '译 B']);
+});
+
+test('zero-point lyrics match the only active clamped translation, not the ended one', () => {
+  const {lines} = parseLyrics('[00:00.00]B', {
+    durationMs: 3000, translation: '[offset:2000]\n[00:00.50]译 A\n[00:01.50]译 B'
+  });
+  assert.equal(lines[0].translation, '译 B');
+});
+
+test('zero-point lyrics keep an exact match when a clamped line also starts at zero', () => {
+  const {lines} = parseLyrics('[offset:2000]\n[1500,3500](1500,3500,0)B\n[2000,3000](2000,3000,0)C', {
+    translation: '[00:00.00]译 C'
+  });
+  assert.deepEqual(spans(lines), [[0, 3000], [0, 3000]]);
+  assert.deepEqual(lines.map(line => line.translation), [undefined, '译 C']);
+});
+
+test('zero-point lyrics do not bridge distinct overlapping clamped starts', () => {
+  const overlap = '[offset:1000]\n[200,3800](200,3800,0)A\n[500,3500](500,3500,0)B';
+  const original = parseLyrics(overlap, {translation: playbackZeroTranslation});
+  assert.deepEqual(spans(original.lines), [[0, 3000], [0, 3000]]);
+  assert.deepEqual(original.lines.map(line => line.translation), [undefined, undefined]);
+
+  const translated = parseLyrics('[00:00.00]C', {
+    translation: '[offset:1000]\n[200,3800](200,3800,0)T1\n[600,3400](600,3400,0)T2'
+  });
+  assert.deepEqual(translated.lines.map(line => line.translation), [undefined]);
+});
+
+test('overlapping clamped and exact-zero translations require an exact match', () => {
+  const translation = '[offset:1000]\n[200,3800](200,3800,0)T1\n[1000,3000](1000,3000,0)T2';
+  assert.deepEqual(spans(parseLyrics(translation).lines), [[0, 3000], [0, 3000]]);
+  const clamped = parseLyrics('[offset:1000]\n[00:00.50]A', {translation});
+  assert.deepEqual(clamped.lines.map(line => line.translation), [undefined]);
+  const exact = parseLyrics('[00:00.00]A', {translation});
+  assert.deepEqual(exact.lines.map(line => line.translation), ['T2']);
+});
+
+const nearZeroYrc = '[offset:1000]\n[970,3030](970,3030,0)Y1\n[990,3010](990,3010,0)Y2';
+const nearZeroSpans = [[0, 3000], [0, 3000]];
+for (const [name, stamp, yrc, expectedSpans] of [
+  ['0ms', '00:00.00', nearZeroYrc, nearZeroSpans],
+  ['30ms', '00:00.03', nearZeroYrc, nearZeroSpans],
+  ['0ms with a closer nonzero line', '00:00.00',
+    `${nearZeroYrc}\n[1005,2995](1005,2995,0)Y3`, [...nearZeroSpans, [5, 3000]]]
+]) {
+  test(`ambiguous zero-point translations reject a fuzzy match from ${name}`, () => {
+    const {lines} = parseLyrics(`[${stamp}]A`, {durationMs: 3000, translation: yrc});
+    assert.deepEqual(lines.map(line => line.translation), [undefined]);
+  });
+
+  test(`ambiguous zero-point originals reject a fuzzy match to ${name}`, () => {
+    const {lines} = parseLyrics(yrc, {durationMs: 3000, translation: `[${stamp}]T`});
+    assert.deepEqual(spans(lines), expectedSpans);
+    assert.deepEqual(lines.map(line => line.translation), expectedSpans.map(() => undefined));
+  });
+}
+
+test('ambiguous zero-point translations still allow a 50ms match between nonzero lines', () => {
+  const translation = `${nearZeroYrc}\n[2050,1950](2050,1950,0)T`;
+  const {lines} = parseLyrics('[00:01.00]A', {durationMs: 3000, translation});
+  assert.deepEqual(lines.map(line => line.translation), ['T']);
+});
+
+test('ambiguous zero-point translations still allow an exact 0ms match', () => {
+  const translation = `${nearZeroYrc}\n[1000,3000](1000,3000,0)T`;
+  const {lines} = parseLyrics('[00:00.00]A', {durationMs: 3000, translation});
+  assert.deepEqual(lines.map(line => line.translation), ['T']);
+});
+
+for (const [name, original, translation, expected] of [
+  ['claim an exact-zero translation before a nearby original',
+    '[offset:1000]\n[00:00.50]A\n[00:01.04]B', '[00:00.00]T', ['T', undefined]],
+  ['bridge a clamped translation with a later original outside tolerance',
+    '[00:00.00]A\n[00:00.04]B', '[offset:1000]\n[00:00.98]T', ['T', undefined]],
+  ['bridge a clamped translation with a later original inside tolerance',
+    '[00:00.00]A\n[00:00.02]B', '[offset:1000]\n[00:00.98]T', ['T', undefined]],
+  ['bridge the zero pair and still match the unclaimed nearby pair',
+    '[offset:1000]\n[00:00.97]A\n[00:01.04]B', '[00:00.00]T1\n[00:00.01]T2', ['T1', 'T2']],
+  ['share an exact-zero translation across identical original starts',
+    '[00:00.00]A\n[00:00.00]B', '[00:00.00]T', ['T', 'T']],
+  ['share a bridged translation across identical clamped starts without giving it to a later row',
+    '[offset:1000]\n[00:00.50]A\n[00:00.50]B\n[00:01.04]C', '[00:00.00]T', ['T', 'T', undefined]]
+]) {
+  test(`zero-point lyrics ${name}`, () => {
+    const {lines} = parseLyrics(original, {durationMs: 3000, translation});
+    assert.deepEqual(lines.map(line => line.translation), expected);
+  });
+}
