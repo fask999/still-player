@@ -6,6 +6,7 @@ const {createHash} = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
+const tempRoot = fs.realpathSync.native(os.tmpdir());
 const path = require('node:path');
 const {PassThrough} = require('node:stream');
 const test = require('node:test');
@@ -149,7 +150,7 @@ test('#1 main: hifi-abx backend returns pValue:null for 0 answers, exploratory f
 });
 
 test('#2 main: gstreamer queueRemove rejects stale selectionToken without deleting C, and removes only B with fresh token', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-q-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-review-q-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
   const tracks = ['A', 'B', 'C'].map(name => ({
     id: `tr-${name}`, title: name, artist: 'Test', path: path.join(dir, `${name}.wav`), subsong: 0, valid: true, supported: true
@@ -196,7 +197,7 @@ test('#3 & #4 & #6 main: hifi:choose probes actual 96 kHz rate, ABX max duration
   assert.equal(ABX_MAX_DURATION_SECONDS, 10);
   assert.equal(ABX_MIN_DURATION_SECONDS, 0.2);
 
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-hifi-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-review-hifi-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
 
   const wav96a = path.join(dir, 'sample-96k-a.wav');
@@ -269,7 +270,7 @@ test('#3 & #4 & #6 main: hifi:choose probes actual 96 kHz rate, ABX max duration
 });
 
 test('#5 main + preload: importDroppedFiles imports dropped audio files via restricted webUtils bridge without opening dialog, while library:import dialog stays working', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-drop-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-review-drop-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
 
   const wav1 = path.join(dir, 'drop-one.wav');
@@ -343,7 +344,7 @@ test('#5 main + preload: importDroppedFiles imports dropped audio files via rest
 });
 
 test('folder dialog rejects a linked root exactly as drag and drop does', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-dialog-link-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-review-dialog-link-'));
   const library = createLibraryService({dataDir: path.join(dir, 'data'), gstreamerCue: true});
   t.after(async () => { await library.close(); await fsp.rm(dir, {recursive: true, force: true}); });
   const music = path.join(dir, 'music');
@@ -363,7 +364,7 @@ test('folder dialog rejects a linked root exactly as drag and drop does', async 
 });
 
 test('file dialog skips linked folders and files under them without dropping safe selections', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-dialog-mixed-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-review-dialog-mixed-'));
   const library = createLibraryService({dataDir: path.join(dir, 'data'), gstreamerCue: true});
   t.after(async () => { await library.close(); await fsp.rm(dir, {recursive: true, force: true}); });
   const music = path.join(dir, 'music');
@@ -411,7 +412,7 @@ const uncPaths = ['\\\\server\\share\\backslash.flac', '//server/share/slash.fla
   '\\/server\\share\\backslash-slash.flac', '/\\server\\share\\slash-backslash.flac'];
 
 test('R2: file dialog skips UNC and invalid paths without dropping local selections', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-dialog-paths-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-review-dialog-paths-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
   const localFile = path.join(dir, 'song.wav');
   writePcmWav(localFile, {durationSec: 0.1});
@@ -458,7 +459,7 @@ test('R2: file dialog skips UNC and invalid paths without dropping local selecti
 });
 
 test('library.reveal rejects all Windows UNC prefixes before touching the file or shell', {skip: process.platform !== 'win32'}, async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-reveal-unc-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-review-reveal-unc-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
   await fsp.writeFile(path.join(dir, 'library.json'), JSON.stringify({tracks: uncPaths.map(path => ({path})), playlists: []}));
   const shell = {showItemInFolder: t.mock.fn()};
@@ -481,7 +482,7 @@ test('library.reveal rejects all Windows UNC prefixes before touching the file o
 
 for (const changeFile of [true, false]) {
   test(`refresh rejects a linked ancestor with ${changeFile ? 'changed file metadata' : 'a matching cached source identity'} and recovers when restored`, async t => {
-    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-refresh-link-'));
+    const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-review-refresh-link-'));
     const dataDir = path.join(dir, 'data');
     const library = createLibraryService({dataDir, gstreamerCue: true});
     t.after(async () => { await library.close(); await fsp.rm(dir, {recursive: true, force: true}); });
@@ -517,7 +518,7 @@ for (const changeFile of [true, false]) {
 }
 
 test('a regular audio file with unreadable tags remains valid and resolves for playback', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-bad-tags-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-review-bad-tags-'));
   const library = createLibraryService({dataDir: path.join(dir, 'data'), gstreamerCue: true,
     metadataParser: async () => { throw new Error('Damaged tags'); }});
   t.after(async () => { await library.close(); await fsp.rm(dir, {recursive: true, force: true}); });
@@ -573,7 +574,7 @@ for (const [kind, suffix, text, lineTranslation, plainTranslation, warning] of [
   ['keeps the final warning when all candidates fail', '.trans.txt', '<html>not lyrics</html>', undefined, undefined, '收到的是 HTML 页面，无法作为歌词解析。']
 ]) {
   test(`sidecar translation ${kind}`, async t => {
-    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-translation-'));
+    const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-review-translation-'));
     const stem = path.join(dir, 'song'), trackId = 'track';
     const service = createLyricsService({dataDir: path.join(dir, 'data'),
       getTrack: () => ({id: trackId, path: `${stem}.wav`, duration: 10}),
@@ -599,7 +600,7 @@ for (const [label, contents] of [
   ['invalid UTF-8', Buffer.from([0xff, 0xfe, 0x41])]
 ]) {
   test('startup keeps an ' + label + ' library intact until explicit reset', async t => {
-    const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-library-preserve-'));
+    const dataDir = await fsp.mkdtemp(path.join(tempRoot, 'still-library-preserve-'));
     const file = path.join(dataDir, 'library.json');
     const library = createLibraryService({dataDir});
     t.after(async () => {await library.close(); await fsp.rm(dataDir, {recursive: true, force: true});});
@@ -617,7 +618,7 @@ for (const [label, contents] of [
 }
 
 test('a partial library can still play healthy tracks without writing back the filtered snapshot', async t => {
-  const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-library-partial-'));
+  const dataDir = await fsp.mkdtemp(path.join(tempRoot, 'still-library-partial-'));
   const file = path.join(dataDir, 'library.json'), audio = path.join(dataDir, 'valid.wav');
   const library = createLibraryService({dataDir, gstreamerCue: true, returnDeltas: true});
   t.after(async () => {await library.close(); await fsp.rm(dataDir, {recursive: true, force: true});});
@@ -639,7 +640,7 @@ test('a partial library can still play healthy tracks without writing back the f
 
 for (const contents of ['{', '{"version":1}', JSON.stringify({version: 2, bindings: {}, offsets: {track: 345}, cache: {}})]) {
   test('unreadable lyrics stay read-only without replacing the original: ' + contents.slice(0, 12), async t => {
-    const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-lyrics-preserve-'));
+    const dataDir = await fsp.mkdtemp(path.join(tempRoot, 'still-lyrics-preserve-'));
     const folder = path.join(dataDir, 'lyrics'), file = path.join(folder, 'state.json');
     await fsp.mkdir(folder); await fsp.writeFile(file, contents);
     const lyrics = createLyricsService({dataDir, getTrack: () => null});
@@ -652,7 +653,7 @@ for (const contents of ['{', '{"version":1}', JSON.stringify({version: 2, bindin
 }
 
 test('unchanged playlist operations do not write, advance cursors, emit, or trigger renderer resync', async t => {
-  const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-playlist-noop-'));
+  const dataDir = await fsp.mkdtemp(path.join(tempRoot, 'still-playlist-noop-'));
   const file = path.join(dataDir, 'library.json'), changes = [], rename = t.mock.fn(fsp.rename);
   const library = createLibraryService({dataDir, returnDeltas: true, onDelta: delta => changes.push(delta), fileSystem: {...fsp, rename}});
   t.after(async () => {await library.close(); await fsp.rm(dataDir, {recursive: true, force: true});});
@@ -684,7 +685,7 @@ test('unchanged playlist operations do not write, advance cursors, emit, or trig
 });
 
 test('indexed playback keeps exact large and filtered orders, checks cursors and yields to cancellation', async t => {
-  const tracks = Array.from({length: 100000}, (_, index) => ({id: 'tr' + index, path: path.join(os.tmpdir(), index + '.flac'), valid: index !== 1}));
+  const tracks = Array.from({length: 100000}, (_, index) => ({id: 'tr' + index, path: path.join(tempRoot, index + '.flac'), valid: index !== 1}));
   const saved = Array.from({length: 50001}, (_, index) => tracks[index % 10].id);
   const snapshot = {tracks, playlists: [{id: 'saved', name: 'Repeats', trackIds: saved}], revision: 35, eventCursors: {
     library: {streamId: '12345678-1234-1234-1234-123456789012', sequence: 1}, metadata: {streamId: 'other', sequence: 2}}};
@@ -735,7 +736,7 @@ test('indexed playback keeps exact large and filtered orders, checks cursors and
 
 const coverTrack = {id: 'cover-track', artist: 'artist', album: 'album'};
 async function coverIndexFixture(t, contents, onChange) {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-cover-index-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-review-cover-index-'));
   const index = path.join(dir, 'index.json');
   const fetchImpl = t.mock.fn(async () => Response.json({count: 0, releases: []}));
   const service = createMetadataCoverService({cacheDirectory: dir, contact: 'fixture@example.com',
@@ -850,7 +851,7 @@ test('zero-point lyrics match an unshifted translation to the only active clampe
 });
 
 test('zero-point lyrics apply the same fallback to a local translation sidecar', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-translation-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-review-translation-'));
   const stem = path.join(dir, 'song'), trackId = 'track';
   const service = createLyricsService({dataDir: path.join(dir, 'data'),
     getTrack: () => ({id: trackId, path: `${stem}.wav`, duration: 3}),

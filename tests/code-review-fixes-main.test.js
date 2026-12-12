@@ -5,6 +5,7 @@ const EventEmitter = require('node:events');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
+const tempRoot = fs.realpathSync.native(os.tmpdir());
 const path = require('node:path');
 const {PassThrough} = require('node:stream');
 const test = require('node:test');
@@ -180,7 +181,7 @@ function createFakeGStreamerSpawn({outputs} = {}) {
 }
 
 test('C1: hifi-analysis compare(alignmentMode: abx) aligns scaled/dithered/shifted masters while keeping exact mode strict', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-c1-abx-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-c1-abx-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
 
   const rt = gstreamerRuntime({appRoot: APP_ROOT, dataDir: dir});
@@ -241,7 +242,7 @@ test('C1: hifi-analysis compare(alignmentMode: abx) aligns scaled/dithered/shift
 });
 
 test('C2: PCM-active seek on a queued track preserves next queued track, original segment, and reuses pcmPolicy', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-c2-seek-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-c2-seek-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
 
   const tracks = ['A', 'B', 'C'].map(name => ({
@@ -304,7 +305,7 @@ test('C2: PCM-active seek on a queued track preserves next queued track, origina
 });
 
 test('H14: planPcm uses probe() in loudness=off mode (0 full decodes) and analyzeAlbum() once in album mode', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-h14-pcm-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-h14-pcm-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
 
   const tracks = [
@@ -449,7 +450,7 @@ test('album refresh uses the snapshot without changing a view bound to another s
 });
 
 test('H12: sample-contiguous 44.1 kHz FLAC CUE segments chain into a contiguous native cue plan', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-h12-cue-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-h12-cue-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
 
   const flacPath = path.join(dir, 'album.flac');
@@ -493,7 +494,7 @@ test('H12: sample-contiguous 44.1 kHz FLAC CUE segments chain into a contiguous 
 test('H10 & M16: gstreamer-transport drains stdout after exit-before-close and isolates onEvent exceptions', async () => {
   let activeChild;
   const transport = createGStreamerTransport({
-    executable: path.join(os.tmpdir(), 'fake-helper.exe'),
+    executable: path.join(tempRoot, 'fake-helper.exe'),
     onEvent() {
       throw new Error('listener boom');
     },
@@ -562,7 +563,7 @@ test('H15: childEnvironment strips mixed-case keys case-insensitively on Windows
 });
 
 test('H1: lyrics sidecar reader rejects symlinked sidecar files and UNC paths', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-h1-lyrics-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-h1-lyrics-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
 
   const secret = path.join(dir, 'secret.txt');
@@ -608,7 +609,7 @@ test('H1: lyrics sidecar reader rejects symlinked sidecar files and UNC paths', 
 });
 
 test('H2: local-covers.save and desktop-artwork reject oversized PNG headers before decode', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-h2-cover-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-h2-cover-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
 
   const hugePng = makeFakePng(20000, 20000);
@@ -655,7 +656,7 @@ test('H2: local-covers.save and desktop-artwork reject oversized PNG headers bef
 });
 
 test('local-covers skips repeat probes only for an all-ENOENT directory and rechecks positive hits', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-cover-scan-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-cover-scan-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
   const coversDir = path.join(dir, 'covers');
   await fsp.mkdir(coversDir);
@@ -685,7 +686,7 @@ test('local-covers skips repeat probes only for an all-ENOENT directory and rech
 });
 
 test('local-covers does not cache directories with errors, links or invalid images', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-cover-retry-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-cover-retry-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
   const target = path.join(dir, COVER_NAMES[0]);
   for (const problem of ['EACCES', 'EPERM', 'EIO', 'link', 'bad image', 'oversized image']) {
@@ -781,7 +782,7 @@ test('startup cleanup waits for desktop before closing settings and preserves de
 });
 
 test('M9: runDesktopSmoke evaluates getDiagnostics() at end of run and fails on runtime errors', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-m9-smoke-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-m9-smoke-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
 
   const diagEntries = [];
@@ -815,7 +816,7 @@ test('M9: runDesktopSmoke evaluates getDiagnostics() at end of run and fails on 
 });
 
 test('H16 & M8: player:spectrum without readSpectrum returns emptySpectrum; importDropped handles multi-folder & rejects UNC', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-h16-m8-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-h16-m8-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
 
   const folderA = path.join(dir, 'albumA');
@@ -857,7 +858,7 @@ test('H16 & M8: player:spectrum without readSpectrum returns emptySpectrum; impo
 });
 
 test('M10: settings.initialize preserves valid settings despite unknown/invalid keys and backs up corrupt JSON', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-m10-settings-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-m10-settings-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
 
   const settingsFile = path.join(dir, 'settings.json');
@@ -884,7 +885,7 @@ test('M10: settings.initialize preserves valid settings despite unknown/invalid 
   await service.close();
 
   // Corrupt JSON still triggers backup and default fallback
-  const dir2 = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-m10-corrupt-'));
+  const dir2 = await fsp.mkdtemp(path.join(tempRoot, 'still-m10-corrupt-'));
   t.after(() => fsp.rm(dir2, {recursive: true, force: true}));
   await fsp.writeFile(path.join(dir2, 'settings.json'), '{not valid json');
   const service2 = createSettingsService({dataDir: dir2});
@@ -963,7 +964,7 @@ function writeTypedWav(filePath, {sampleRate = 48000, channels = 2, durationSec 
 }
 
 test('M2 + H13 + C1 offline integration: real still-gstreamer probes/analyzes synthetic WAVs and streams equal-loudness ABX preview WAVs', async t => {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-m2-offline-'));
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-m2-offline-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
 
   const rt = gstreamerRuntime({appRoot: APP_ROOT, dataDir: dir});
