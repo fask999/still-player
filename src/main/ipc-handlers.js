@@ -593,7 +593,9 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
     },
     'app:bootstrap': async () => {
       const sources = await sourceStatus();
+      const lyricsState = await lyrics?.initialize?.();
       return {library: await snapshot(), player: await player(), settings: settings.get(), ...sources,
+        ...(lyricsState?.warning ? {lyricsWarning: '歌词状态只读，已保留原文件。暂时无法保存绑定和偏移。'} : {}),
         capabilities: {engine: localEngine ? 'GStreamer' : 'foobar2000', transport: localEngine ? 'owned-stdio' : 'Beefweb', nativeDialogs: true,
           ...(typeof localPlayback.capabilities === 'function' ? await localPlayback.capabilities() : {}),
           persistUIState, exportDiagnostics: persistUIState && typeof exportDiagnostics === 'function', externalLyrics: true,

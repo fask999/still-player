@@ -970,28 +970,9 @@ function createLyricsService(options) {
   async function readState() {
     return readRegular(statePath);
   }
-  async function pruneRecoveryCopies(protectedFile, protectedIdentity) {
-    const pattern = /^state-corrupt-\d+(?:-[a-f0-9-]{36})?\.json$/;
-    const backups = [];
-    const directory = await io.opendir(folder);
-    let count = 0;
-    for await (const item of directory) {
-      if (++count > 4096) throw storageError('歌词恢复目录条目过多，无法保证恢复副本数量上限。');
-      if (!pattern.test(item.name)) continue;
-      const file = path.join(folder, item.name), info = await regular(file);
-      if (info) backups.push({file, time: timestamp(info.mtimeMs)});
-    }
-    backups.sort((a, b) => Number(b.file === protectedFile) - Number(a.file === protectedFile) || b.time - a.time || b.file.localeCompare(a.file));
-    for (const item of backups.slice(3)) {
-      await safeDirectory();
-      if (!sameIdentity(await regular(protectedFile), protectedIdentity)) throw storageError('最新歌词恢复副本已改变，已停止清理旧副本。');
-      if (await regular(item.file)) await io.unlink(item.file);
-    }
-  }
   async function initialize() {
     if (closed) throw new Error('歌词服务已关闭。');
     if (!initializing) initializing = storageTask(async () => {
-      let recoveryNotice;
       try {
         await safeDirectory(true);
         await io.mkdir(folder, {recursive: true, mode: 0o700});
@@ -1000,37 +981,12 @@ function createLyricsService(options) {
           stateIdentity = stored.identity;
           activeGraphs++; reportStorage('graph-open');
           try {
-            let loaded;
-            try {
-              loaded = parseStoredState(stored.bytes);
-              reportStorage('graph-parsed', loaded);
-            } catch (error) {
-              loaded = null;
-              // Never move away the sole original. Commit a complete, fsynced
-              // recovery copy before replacing corrupt state with an empty file.
-              const backup = path.join(folder, `state-corrupt-${Date.now()}-${randomUUID()}.json`);
-              const copied = await atomicWrite(backup, stored.bytes);
-              if (!copied) throw storageError('歌词恢复副本未保存，原文件保持不变。');
-              const verifyBackup = async () => {
-                const verified = await readRegular(backup, copied, stored.bytes.length);
-                if (!verified || !verified.bytes.equals(stored.bytes)) throw storageError('最新歌词恢复副本不完整，原文件保持不变。');
-              };
-              await verifyBackup();
-              recoveryNotice = `歌词状态文件损坏，已保留副本：${error.message}`;
-              // The new independently verified copy and the original both exist.
-              // Retention must also run when replacing state keeps failing.
-              await pruneRecoveryCopies(backup, copied).catch(() => {recoveryNotice += '；旧恢复副本清理失败，恢复副本数量可能超过 3 份。';});
-              await verifyBackup();
-              const identity = await atomicWrite(statePath, JSON.stringify(state), {expected: stored.identity});
-              if (!identity) throw storageError('歌词状态恢复未保存，原文件保持不变。');
-              stateIdentity = identity;
-              state.recoveryWarning = recoveryNotice;
-            }
-            if (loaded) publishState(loaded);
-            loaded = null;
+            const loaded = parseStoredState(stored.bytes);
+            reportStorage('graph-parsed', loaded);
+            publishState(loaded);
           } finally {activeGraphs--; reportStorage('graph-close');}
         }
-      } catch (error) {readOnly(error); if (recoveryNotice) state.recoveryWarning += `；${recoveryNotice}`;}
+      } catch (error) {readOnly(error);}
       return {supportedFormats: [...supportedFormats], ...(state.recoveryWarning ? {warning: state.recoveryWarning} : {})};
     });
     return initializing;

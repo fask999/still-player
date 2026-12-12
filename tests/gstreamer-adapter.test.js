@@ -520,6 +520,71 @@ test('coordinator volume changes wait for a dispatched open without cancelling i
   assert.deepEqual(writes.at(-1).args, ['0.4']);
 });
 
+for (const method of ['play', 'next', 'previous']) {
+  test('a mute behind an older gain reaches native open before ' + method, async t => {
+    const held = delayed();
+    const native = ownedChild({onCommand({row, normal}) {
+      if (row.name !== 'volume' || row.args[0] !== '0.8') return false;
+      held.resolve(normal); return true;
+    }});
+    const {service, dataDir} = await fixture(t, {native});
+    const coordinator = createPlaybackCoordinator({engines: {local: service}, preemptPreview: () => ({released: true})});
+    t.after(() => coordinator.close());
+    await coordinator.play({input: {locations: [select(OTHER), select(AUDIO), select(OTHER)], startIndex: 1}});
+    const stale = assert.rejects(coordinator.command('setVolume', 0.8), {code: 'STILL_CANCELLED'});
+    const acknowledge = await held.promise;
+    const mute = coordinator.command('setVolume', 0);
+    if (method === 'play') await turn();
+    const switching = method === 'play' ? coordinator.play({input: [OTHER]}) : coordinator.command(method);
+    acknowledge();
+    const [, , playing] = await Promise.all([stale, mute, switching]);
+    assert.equal(playing.currentTrack.path, OTHER);
+    assert.equal(native.commands.filter(row => row.name === 'open').at(-1).args[5], '0');
+    assert.deepEqual(JSON.parse(await fs.readFile(path.join(dataDir, 'gstreamer-volume.json'), 'utf8')), {version: 1, volume: 0});
+  });
+}
+
+test('mute delayed by preview release blocks open, but stop can cancel both', async t => {
+  const {service, native} = await fixture(t);
+  const released = {released: true}, gate = delayed();
+  let hold = false;
+  const coordinator = createPlaybackCoordinator({engines: {local: service}, preemptPreview: () => {
+    if (hold) {hold = false; return gate.promise;}
+    return released;
+  }});
+  t.after(() => coordinator.close());
+  await coordinator.play({input: [AUDIO]});
+  hold = true;
+  const mute = assert.rejects(coordinator.command('setVolume', 0), {code: 'STILL_CANCELLED'});
+  const switching = assert.rejects(coordinator.play({input: [OTHER]}), {code: 'STILL_CANCELLED'});
+  try {
+    await until(() => !hold);
+    await turn();
+    await coordinator.command('stop');
+  } finally {gate.resolve(released);}
+  await Promise.all([mute, switching]);
+  assert.equal(native.commands.filter(row => row.name === 'open').length, 1);
+  assert.equal(native.commands.some(row => row.name === 'volume'), false);
+});
+
+test('a rejected pending mute cannot open the next track at the previous gain', async t => {
+  const held = delayed();
+  const native = ownedChild({onCommand({row, fail}) {
+    if (row.name !== 'volume') return false;
+    held.resolve(() => fail('VOLUME_FAILED', false)); return true;
+  }});
+  const {service} = await fixture(t, {native});
+  const coordinator = createPlaybackCoordinator({engines: {local: service}});
+  t.after(() => coordinator.close());
+  await coordinator.play({input: [AUDIO]});
+  const mute = assert.rejects(coordinator.command('setVolume', 0), {code: 'VOLUME_FAILED'});
+  const rejectGain = await held.promise;
+  const switching = assert.rejects(coordinator.play({input: [OTHER]}), {code: 'VOLUME_FAILED'});
+  rejectGain();
+  await Promise.all([mute, switching]);
+  assert.equal(native.commands.filter(row => row.name === 'open').length, 1);
+});
+
 test('R1: play delayed by ABX release does not cancel a newer mute waiting on native gain', async t => {
   const firstGain = delayed(), playRelease = delayed(), muteRelease = delayed();
   const native = ownedChild({onCommand({row, normal}) {

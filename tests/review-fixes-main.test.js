@@ -592,6 +592,64 @@ for (const [kind, suffix, text, lineTranslation, plainTranslation, warning] of [
   });
 }
 
+for (const [label, contents] of [
+  ['unsupported', JSON.stringify({version: 3, revision: 9, tracks: [], playlists: []})],
+  ['malformed', '{"tracks": ['], ['invalid structure', '{"version":2,"tracks":[]}'],
+  ['invalid UTF-8', Buffer.from([0xff, 0xfe, 0x41])]
+]) {
+  test('startup keeps an ' + label + ' library intact until explicit reset', async t => {
+    const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-library-preserve-'));
+    const file = path.join(dataDir, 'library.json');
+    const library = createLibraryService({dataDir});
+    t.after(async () => {await library.close(); await fsp.rm(dataDir, {recursive: true, force: true});});
+    await fsp.writeFile(file, contents);
+    const snapshot = await library.initialize();
+    assert.equal(snapshot.status.readOnly, true);
+    await assert.rejects(library.createPlaylist('blocked'), /read-only/);
+    assert.deepEqual(await fsp.readFile(file), Buffer.from(contents));
+    assert.deepEqual(await fsp.readdir(dataDir), ['library.json']);
+    const reset = await library.reset();
+    assert.deepEqual(await fsp.readFile(reset.status.backupPath), Buffer.from(contents));
+    assert.equal(JSON.parse(await fsp.readFile(file, 'utf8')).version, 2);
+    assert.equal(reset.status.readOnly, false);
+  });
+}
+
+test('a partial library can still play healthy tracks without writing back the filtered snapshot', async t => {
+  const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-library-partial-'));
+  const file = path.join(dataDir, 'library.json'), audio = path.join(dataDir, 'valid.wav');
+  const library = createLibraryService({dataDir, gstreamerCue: true, returnDeltas: true});
+  t.after(async () => {await library.close(); await fsp.rm(dataDir, {recursive: true, force: true});});
+  writePcmWav(audio);
+  const bytes = JSON.stringify({version: 2, revision: 9, tracks: [{path: audio, id: 'good', valid: true}, {path: 'relative', id: 'bad'}],
+    playlists: [{id: 'one', name: 'saved', trackIds: ['good', 'bad', 'good']}, null], folders: [dataDir, 9]});
+  await fsp.writeFile(file, bytes);
+  const snapshot = await library.initialize();
+  assert.equal(snapshot.status.error.code, 'ERR_LIBRARY_PARTIAL');
+  assert.equal(snapshot.revision, 9);
+  assert.equal(snapshot.tracks.length, 1);
+  assert.deepEqual(snapshot.playlists[0].trackIds, [snapshot.tracks[0].id, snapshot.tracks[0].id]);
+  assert.deepEqual(snapshot.folders, [dataDir]);
+  assert.equal((await library.resolveGStreamerLocation(snapshot.tracks[0])).path, audio);
+  await assert.rejects(library.renamePlaylist('one', 'change'), /read-only/);
+  await assert.rejects(library.planCoverCollection(), /read-only/);
+  assert.equal(await fsp.readFile(file, 'utf8'), bytes);
+});
+
+for (const contents of ['{', '{"version":1}', JSON.stringify({version: 2, bindings: {}, offsets: {track: 345}, cache: {}})]) {
+  test('unreadable lyrics stay read-only without replacing the original: ' + contents.slice(0, 12), async t => {
+    const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-lyrics-preserve-'));
+    const folder = path.join(dataDir, 'lyrics'), file = path.join(folder, 'state.json');
+    await fsp.mkdir(folder); await fsp.writeFile(file, contents);
+    const lyrics = createLyricsService({dataDir, getTrack: () => null});
+    t.after(async () => {await lyrics.close(); await fsp.rm(dataDir, {recursive: true, force: true});});
+    assert.match((await lyrics.initialize()).warning, /已保留原文件/);
+    await assert.rejects(lyrics.setOffset({trackId: 'track', offsetMs: 123}), {code: 'LYRICS_STORAGE_READ_ONLY'});
+    assert.equal(await fsp.readFile(file, 'utf8'), contents);
+    assert.deepEqual(await fsp.readdir(folder), ['state.json']);
+  });
+}
+
 const coverTrack = {id: 'cover-track', artist: 'artist', album: 'album'};
 async function coverIndexFixture(t, contents, onChange) {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-review-cover-index-'));

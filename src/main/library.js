@@ -331,16 +331,24 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
 
   function restoreStored(stored) {
     if (!stored || !Array.isArray(stored.tracks) || !Array.isArray(stored.playlists) || (stored.folders !== undefined && !Array.isArray(stored.folders))) throw new Error('The saved music library has an invalid structure.');
-    if (stored.version !== undefined && stored.version !== 1 && stored.version !== 2) throw new Error('The saved music library version is unsupported.');
+    if (stored.version !== undefined && stored.version !== 1 && stored.version !== 2) throw Object.assign(new Error('当前版本不支持此曲库格式，请使用兼容版本打开。'), {code: 'ERR_LIBRARY_VERSION'});
     for (const key of ['excludedTrackIds', 'importedPlaylistIds']) if (stored[key] !== undefined && (!Array.isArray(stored[key]) || stored[key].some(id => typeof id !== 'string'))) throw new Error(`The saved music library ${key} has an invalid structure.`);
     if (stored.revision !== undefined && (!Number.isSafeInteger(stored.revision) || stored.revision < 0)) throw new Error('The saved music library revision is invalid.');
     const restoredRecords = new Map();
     const aliases = new Map();
+    let skipped = 0;
     for (const item of stored.tracks) {
-      if (!item || typeof item.path !== 'string' || !path.isAbsolute(item.path)) throw new Error('The saved music library contains an invalid track.');
-      const base = emptyTrack(item.path, item.subsong);
-      aliases.set(item.id, base.id);
-      const restored = { ...base, ...cleanMetadata(item), valid: item.valid === true, _fileValid: item.valid === true };
+      if (typeof item?.path !== 'string' || !path.isAbsolute(item.path) || item.path.includes('\0')) {skipped++; continue;}
+      let base, restored;
+      try {
+        base = emptyTrack(item.path, item.subsong);
+        restored = { ...base, ...cleanMetadata(item), valid: item.valid === true, _fileValid: item.valid === true };
+      } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        skipped++; continue;
+      }
+      if (restoredRecords.has(base.id) || (typeof item.id === 'string' && aliases.has(item.id))) {skipped++; continue;}
+      if (typeof item.id === 'string') aliases.set(item.id, base.id);
       for (const key of ['error', 'metadataError', 'metadataSource', 'source', 'sourceScope', '_sourceSize', '_sourceMtime',
         '_foobarMetadata', '_foobarSupported', '_fileValid', '_cueMetadata', ...CUE_RECORD_FIELDS]) if (item[key] !== undefined) restored[key] = item[key];
       if (typeof item._sourceIdentity === 'string' && /^-?\d{1,20}(?::-?\d{1,20}){4}$/u.test(item._sourceIdentity)) restored._sourceIdentity = item._sourceIdentity;
@@ -359,19 +367,21 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
       applySupport(restored);
       restoredRecords.set(base.id, restored);
     }
-    const restoredPlaylists = stored.playlists.map(item => {
-      if (!item || typeof item.id !== 'string' || typeof item.name !== 'string' || !Array.isArray(item.trackIds) || item.trackIds.some(id => typeof id !== 'string')) throw new Error('The saved music library contains an invalid playlist.');
-      return {
+    const restoredPlaylists = [], playlistIds = new Set();
+    for (const item of stored.playlists) {
+      if (typeof item?.id !== 'string' || playlistIds.has(item.id) || typeof item.name !== 'string' || !Array.isArray(item.trackIds) || item.trackIds.some(id => typeof id !== 'string')) {skipped++; continue;}
+      playlistIds.add(item.id);
+      restoredPlaylists.push({
         id: item.id, name: item.name, trackIds: orderedIds(item.trackIds.map(id => aliases.get(id) || id), restoredRecords),
         createdAt: item.createdAt || new Date().toISOString(), updatedAt: item.updatedAt || new Date().toISOString(),
         ...(Array.isArray(item._importedTrackIds) ? { _importedTrackIds: item._importedTrackIds.filter(id => typeof id === 'string').map(id => aliases.get(id) || id) } : {}),
         ...(item.source ? { source: item.source, sourcePlaylistId: item.sourcePlaylistId, sourceScope: item.sourceScope || 'existing-playlists' } : {}),
-      };
-    });
-    const restoredFolders = stored.folders || [];
-    if (restoredFolders.some(item => typeof item !== 'string' || !path.isAbsolute(item))) throw new Error('The saved music library contains an invalid folder.');
+      });
+    }
+    const restoredFolders = (stored.folders || []).filter(item => typeof item === 'string' && path.isAbsolute(item) && !item.includes('\0'));
+    skipped += (stored.folders?.length || 0) - restoredFolders.length;
     return {
-      records: restoredRecords, playlists: restoredPlaylists,
+      records: restoredRecords, playlists: restoredPlaylists, skipped,
       folders: [...new Map(restoredFolders.map(item => [canonicalPath(item), path.resolve(item)])).values()],
       excludedTrackIds: new Set(stored.excludedTrackIds || []),
       importedPlaylistIds: new Set(stored.importedPlaylistIds || restoredPlaylists.filter(item => item.source === 'foobar2000').map(item => item.id)),
@@ -384,16 +394,16 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
       let stored, restored, backupPath = '', maintenanceError = '';
       try {
         const bytes = await storage.readDatabase();
-        let invalid;
         if (bytes !== null) {
-          try {
-            stored = JSON.parse(bytes.toString('utf8'));
-            restored = restoreStored(stored);
-          } catch (error) { invalid = error; }
+          try {stored = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes));}
+          catch {
+            if (options.reset !== true) throw Object.assign(new Error('曲库文件无法解析，请检查原文件或从备份恢复。'), {code: 'ERR_LIBRARY_PARSE'});
+          }
+          if (options.reset !== true) restored = restoreStored(stored);
         }
-        if (options.reset === true || invalid) {
+        if (options.reset === true) {
           if (bytes !== null) {
-            backupPath = await storage.backup(bytes, invalid ? 'corrupt' : 'reset');
+            backupPath = await storage.backup(bytes, 'reset');
             // A verified independent backup is enough to retire older copies;
             // repeated replacement failures must not accumulate unbounded files.
             await storage.pruneBackups(backupPath, bytes).catch(error => { maintenanceError = error.message; });
@@ -402,7 +412,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
           const recoveredRevision = Number.isSafeInteger(stored?.revision) && stored.revision >= 0 ? nextRevision(stored.revision) : 1;
           await storage.writeDatabase({ version: 2, tracks: [], playlists: [], folders: [], excludedTrackIds: [], importedPlaylistIds: [], revision: recoveredRevision });
           revision = recoveredRevision;
-          status = { status: 'recovered', readOnly: false, recovered: true, backupPath, message: invalid ? 'The unreadable library was backed up and replaced with an empty library.' : 'The library was backed up and reset.' };
+          status = { status: 'recovered', readOnly: false, recovered: true, backupPath, message: 'The library was backed up and reset.' };
           if (maintenanceError) status.maintenanceError = maintenanceError;
           stored = null;
         }
@@ -417,6 +427,9 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
       if (!stored) { publish(); initializationAvailable = true; return; }
       revision = Number.isSafeInteger(stored.revision) && stored.revision >= 0 ? stored.revision : 0;
       ({ records, playlists, folders, excludedTrackIds, importedPlaylistIds } = restored);
+      if (restored.skipped) {
+        readOnly(Object.assign(new Error('已跳过 ' + restored.skipped + ' 条异常记录，仅显示可读取的内容，未修改原文件。'), {code: 'ERR_LIBRARY_PARTIAL'}));
+      }
       publish();
       initializationAvailable = true;
     })();

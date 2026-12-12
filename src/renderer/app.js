@@ -260,7 +260,9 @@
   function libraryWritable() { return state.library?.status?.readOnly !== true; }
   function markLibraryWrite(element, disabled = false) { element.dataset.libraryWrite = 'true'; element.dataset.libraryBaseDisabled = String(disabled); element.disabled = disabled || !libraryWritable(); libraryWrites.add(element); return element; }
   function paintLibraryStatus() {
-    const status = state.library?.status, message = status?.readOnly ? '音乐库为只读状态' : status?.recovered ? (status.backupPath ? '原库已备份，索引已重建' : '库索引已重建') : '';
+    const status = state.library?.status;
+    const message = status?.error?.code === 'ERR_LIBRARY_PARTIAL' ? '音乐库只读，已跳过异常记录' :
+      status?.readOnly ? '音乐库只读，已保留原文件' : status?.recovered ? (status.backupPath ? '原库已备份，索引已重建' : '库索引已重建') : '';
     const target = $('libraryState'); if (target.textContent !== message) target.textContent = message; target.hidden = !message; target.title = status?.message || '';
     for (const element of libraryWrites) element.disabled = !libraryWritable() || element.dataset.libraryBaseDisabled === 'true' || element.dataset.busy === 'true';
     syncBatchActionBar();
@@ -3279,6 +3281,7 @@
         if (active) item.setAttribute('aria-current', 'page'); else item.removeAttribute('aria-current');
       });
       applySettings(data.settings || {}); updatePlayer(data.player);
+      if (data.lyricsWarning) notify(data.lyricsWarning, {tone: 'error'});
       if (data.selectedSource === 'local') setBrowseSource('local');
     }
     else { state.ready = true; updatePlayer(state.player); }

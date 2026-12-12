@@ -259,7 +259,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     const generation = intent;
     const localSignal = volumeRequest === undefined ? intentController.signal : volumeController.signal;
     const signal = external?.signal ? AbortSignal.any([external.signal, localSignal]) : localSignal;
-    return {signal, check() {
+    return {signal, waitForVolume: external?.waitForVolume, check() {
       if (closed || (volumeRequest === undefined ? generation !== intent : volumeRequest !== volumeIntent)) throw cancelled();
       checkExternal(external);
     }};
@@ -268,7 +268,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   function disableAuto() {autoAllowed = false; ended = null;}
   function cancelPending(hint = {}) {
     cancelIntents();
-    cancelVolumeIntents();
+    if (!hint.preserveVolume) cancelVolumeIntents();
     if (hint.intent !== 'command' || hint.source !== 'local' || !retainedControls.has(hint.method)) disableAuto();
     return inFlight?.then(() => {}, () => {}) || Promise.resolve();
   }
@@ -857,6 +857,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     const unverifiedNextFile = kind === 'files' && (settings.loudness.mode !== 'off' ||
       settings.rateRules.some(rule => rule.deviceId === resolvedOutput?.id && rule.mode === 'fixed'));
     const next = unverifiedNextFile ? [] : await findContinuations(kind, target, segment, context);
+    if (context.waitForVolume) await context.waitForVolume();
     return write(context, async () => {
       if (!guard() || (target.queued && queue[0] !== target.entry)) return null;
       if (status !== 'ready' || host !== connection) throw errorWith('STILL_GSTREAMER_UNAVAILABLE', '本地 GStreamer 播放进程不可用。');
