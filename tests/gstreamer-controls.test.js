@@ -3,7 +3,6 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const test = require('node:test');
-const {setTimeout: delay} = require('node:timers/promises');
 const {createHandlers, invokeSafely} = require('../src/main/ipc-handlers');
 const {createPlaybackCoordinator} = require('../src/main/playback-coordinator');
 

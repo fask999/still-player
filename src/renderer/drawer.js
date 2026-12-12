@@ -142,7 +142,7 @@
   }
 
   function createDrawer({app, extensions}) {
-    const {$, node, icon, button, clean, time, invoke, notify} = app;
+    const {$, node, icon, button, clean, time, invoke} = app;
     const lifecycle = typeof AbortController === 'function' ? new AbortController() : null;
     const opts = lifecycle ? {signal: lifecycle.signal} : undefined;
     let open = false;

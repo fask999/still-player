@@ -1255,7 +1255,7 @@ test('4.2: bootstrap.createRuntime handles DI, module validation, start() idempo
 
   // Optional helper modules absent -> passed as null
   const logNoOpt = [];
-  const runtimeNoOpt = bootstrap.createRuntime(baseModules(logNoOpt));
+  bootstrap.createRuntime(baseModules(logNoOpt));
   assert.equal(logNoOpt[0].appDeps.coverPool, null);
   assert.equal(logNoOpt[0].appDeps.popover, null);
 

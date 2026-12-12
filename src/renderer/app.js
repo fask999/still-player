@@ -22,7 +22,7 @@
   let volumeWheelTimer = null, showRemainingTime = false;
   const selectedTrackIndices = new Set();
   let selectionAnchorIndex = -1, batchActionBarState = null, playlistDragState = null;
-  let localScroll = 0, seenPlayerGeneration = -1, seenPlayerRevision = -1, localRetryPending = false;
+  let seenPlayerGeneration = -1, seenPlayerRevision = -1, localRetryPending = false;
   const zhCollator = new Intl.Collator('zh-CN', {numeric: true});
   let activeGlassPopover = null, activeContextMenu = null, activeContextReturn = null;
   let searchTimer = null, searchVersion = 0, composingSearch = false, normalizedQuery = '';

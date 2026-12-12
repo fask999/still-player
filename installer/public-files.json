@@ -41,18 +41,6 @@
       "path": "native/desktop-media/bin/runtime-manifest.json"
     },
     {
-      "path": "src/main/apple-artwork.js"
-    },
-    {
-      "path": "src/main/apple-diagnostics.js"
-    },
-    {
-      "path": "src/main/apple-music.js"
-    },
-    {
-      "path": "src/main/apple-official-web.js"
-    },
-    {
       "path": "src/main/backend-bootstrap.js"
     },
     {
@@ -108,6 +96,9 @@
     },
     {
       "path": "src/main/embedded-lyrics.js"
+    },
+    {
+      "path": "src/main/empty-spectrum.js"
     },
     {
       "path": "src/main/entry.js"
@@ -254,6 +245,9 @@
       "path": "src/main/window-placement.js"
     },
     {
+      "path": "src/renderer/acoustic-stage.js"
+    },
+    {
       "path": "src/renderer/app.js"
     },
     {
@@ -266,6 +260,9 @@
       "path": "src/renderer/bootstrap.js"
     },
     {
+      "path": "src/renderer/command-palette.js"
+    },
+    {
       "path": "src/renderer/cover-pool.js"
     },
     {
@@ -275,10 +272,16 @@
       "path": "src/renderer/desktop-controls.js"
     },
     {
+      "path": "src/renderer/drawer.js"
+    },
+    {
       "path": "src/renderer/features.js"
     },
     {
       "path": "src/renderer/glass.js"
+    },
+    {
+      "path": "src/renderer/hifi-lab.js"
     },
     {
       "path": "src/renderer/index.html"
@@ -300,6 +303,9 @@
     },
     {
       "path": "src/renderer/timeline.js"
+    },
+    {
+      "path": "src/renderer/tokens.css"
     }
   ]
 }

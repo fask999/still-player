@@ -1,6 +1,5 @@
 'use strict';
 
-const {createHash} = require('node:crypto');
 
 const SETTINGS_VERSION = 1;
 const RESAMPLE_QUALITY = 10;

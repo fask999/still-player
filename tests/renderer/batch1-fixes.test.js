@@ -327,9 +327,6 @@ function createDomEnvironment(clock) {
   function camelToKebab(str) {
     return str.replace(/[A-Z]/g, ch => `-${ch.toLowerCase()}`);
   }
-  function kebabToCamel(str) {
-    return str.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
-  }
 
   function matchSimpleSelector(el, sel, scopeNode) {
     if (!el || el.nodeType !== 1) return false;

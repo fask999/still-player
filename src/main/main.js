@@ -20,7 +20,6 @@ const {createNativeCoverTransform} = require('./native-cover-transform');
 const {createDesktopIntegration, desktopWindowOptions} = require('./desktop-integration');
 const {createDesktopArtworkReader} = require('./desktop-artwork');
 const {appDataDirectory, gstreamerRuntime} = require('./gstreamer-runtime');
-const dacContextChanged = () => Object.assign(new Error('当前设备或会话已改变，请重新发起 DAC 授权。'), {code: 'STILL_DAC_CONTEXT_CHANGED'});
 function sameDacState(left, right) {
   return Boolean(left && right && left.session === right.session && left.selectionEpoch === right.selectionEpoch &&
     left.output.typeId === right.output.typeId && left.output.deviceId === right.output.deviceId && left.output.endpoint === right.output.endpoint);
@@ -295,7 +294,7 @@ async function run({runtimeBoundary} = {}) {
     return caughtFailureWork;
   };
   try {
-  const {app, BrowserWindow, ipcMain, protocol, net, session, dialog, shell, Menu, screen, safeStorage, nativeTheme, nativeImage, powerSaveBlocker, globalShortcut} = require('electron');
+  const {app, BrowserWindow, ipcMain, protocol, net, session, dialog, shell, Menu, screen, nativeTheme, nativeImage, powerSaveBlocker, globalShortcut} = require('electron');
   runtimeApp = app;
   registerApplicationSchemes(protocol);
   const root = path.resolve(__dirname, '../..');

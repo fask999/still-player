@@ -22,6 +22,7 @@
 #ifdef G_OS_WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <glib/gwin32.h>
 #include <fcntl.h>
 #include <io.h>
 #else
@@ -3415,6 +3416,15 @@ main(int argc, char **argv)
         return 1;
     }
     GST_DEBUG_CATEGORY_INIT(still_native_debug, "still-native", 0, "STILL native playback");
+#ifdef G_OS_WIN32
+    gchar **capture_args = test_capture ? g_win32_get_command_line() : NULL;
+    if (test_capture && (!capture_args || g_strv_length(capture_args) != 3)) {
+        g_strfreev(capture_args);
+        return 1;
+    }
+    if (capture_args)
+        argv = capture_args;
+#endif
 
     /* Pipe threads may be in OS I/O at exit, so their state lives until process exit. */
     Input *input = g_new0(Input, 1);
@@ -3462,6 +3472,9 @@ main(int argc, char **argv)
     g_cond_signal(&feed->changed);
     g_mutex_unlock(&feed->lock);
     g_thread_join(analyzer);
+#ifdef G_OS_WIN32
+    g_strfreev(capture_args);
+#endif
     const gboolean flushed = wire_shutdown(wire);
     return released && flushed && !g_atomic_int_get(&input->failed) ? 0 : 1;
 }

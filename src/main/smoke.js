@@ -37,14 +37,14 @@ function withSmokeLyricsFixture(handlers, {enabled, smokeMode, track} = {}) {
 const SMOKE_READ_CHANNELS = new Set(['app:bootstrap', 'app:restoreInfo', 'source:status', 'library:list', 'player:state', 'player:context', 'player:spectrum', 'queue:list', 'audio:outputs', 'audio:details', 'settings:get', 'desktop:status', 'dac:list', 'lyrics:resolve', 'lyrics:search', 'lyrics:preview']);
 const DEFAULT_SMOKE_PLAN = [
   {action: 'click', selector: '[data-view="library"]'},
-  {action: 'assert', selector: '#pageTitle', text: '曲目库'}, {action: 'screenshot', name: '01-library'},
-  {action: 'click', selector: '[data-view="albums"]'}, {action: 'assert', selector: '#pageTitle', text: '专辑'}, {action: 'screenshot', name: '02-albums'},
+  {action: 'assert', selector: '[data-view="library"][aria-current="page"]', text: '曲目'}, {action: 'screenshot', name: '01-library'},
+  {action: 'click', selector: '[data-view="albums"]'}, {action: 'assert', selector: '[data-view="albums"][aria-current="page"]', text: '专辑'}, {action: 'screenshot', name: '02-albums'},
   {action: 'click', selector: '[data-view="artists"]'}, {action: 'screenshot', name: '03-artists'},
   {action: 'click', selector: '[data-view="playlists"]'}, {action: 'screenshot', name: '04-playlists'},
   {action: 'click', selector: '[data-view="library"]'}, {action: 'fill', selector: '#search', value: 'STILL smoke search'},
   {action: 'screenshot', name: '05-search'}, {action: 'fill', selector: '#search', value: ''},
-  {action: 'click', selector: '#queueButton'}, {action: 'wait', ms: 1000}, {action: 'assert', selector: '#dialog[open]'},
-  {action: 'screenshot', name: '06-queue'}, {action: 'click', selector: '#closeDialog'},
+  {action: 'click', selector: '#footerQueueButton'}, {action: 'wait', ms: 1000}, {action: 'assert', selector: '#stillDrawer:not([hidden]) #drawerTabQueue[aria-selected="true"]'},
+  {action: 'screenshot', name: '06-queue'}, {action: 'click', selector: '#drawerClose'},
   {action: 'click', selector: '#audioButton'}, {action: 'wait', ms: 1500}, {action: 'assert', selector: '#dialog[open]'},
   {action: 'screenshot', name: '07-settings'}, {action: 'click', selector: '#closeDialog'},
   {action: 'click', selector: '#nowTitle', optional: true}, {action: 'wait', ms: 200}, {action: 'screenshot', name: '08-now-playing-entry'},

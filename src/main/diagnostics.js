@@ -14,10 +14,6 @@ const HANDOFF_CODES = new Set(['STILL_HANDOFF_BUSY', 'STILL_HANDOFF_DRAIN_UNVERI
   'STILL_HANDOFF_SESSION_UNVERIFIED', 'STILL_HANDOFF_OUTPUT_SCOPE_UNVERIFIED', 'STILL_HANDOFF_QUIET_RESTART_UNVERIFIED', 'STILL_HANDOFF_NOT_STOPPED', 'STILL_HANDOFF_EXIT_UNVERIFIED',
   'STILL_HANDOFF_RESTORE_REQUIRED', 'STILL_HANDOFF_RESTORE_CONFLICT', 'STILL_HANDOFF_RESTORE_UNVERIFIED',
   'STILL_OUTPUT_RELEASE_UNVERIFIED', 'STILL_OUTPUT_RELEASE_BUSY', 'STILL_OUTPUT_RELEASE_UNKNOWN', 'STILL_CANCELLED']);
-const HANDOFF_PHASES = new Set(['snapshot', 'shared-probe', 'released', 'probe-failed', 'owned-exit', 'standby', 'blocked', 'restored']);
-const PROBE_STAGES = new Set(['CreateDeviceEnumerator', 'GetDevice', 'GetId', 'GetState', 'Activate', 'CastAudioClient', 'GetMixFormat', 'ReadMixFormat', 'Initialize', 'Complete']);
-const PROBE_HRESULT_SOURCES = new Set(['native-return', 'managed-exception', 'not-called', 'legacy-native-return-inferred']);
-const PROBE_RESOURCES = new Set(['MixFormat', 'AudioClient', 'Device', 'Enumerator']);
 const SAFE_CODES = new Set([
   ...HANDOFF_CODES,
   'STILL_CANCELLED', 'STILL_BACKEND_EXITED', 'STILL_HTTP_TIMEOUT', 'STILL_TRANSPORT_UNCERTAIN',
@@ -159,12 +155,6 @@ function sources(raw) {
   const collection = own(raw, 'sources') || raw;
   return compact({selectedSource: enumValue(own(raw, 'selectedSource'), SOURCES), sources: compact({local: source(own(collection, 'local'), 'local')})});
 }
-function queue(raw) {
-  if (!raw || typeof raw !== 'object') return undefined;
-  return compact({items: safeArray(own(raw, 'items'), 5, value => metadata(value)), offset: integer(own(raw, 'offset'), 1000000),
-    limit: integer(own(raw, 'limit'), 1000000), total: integer(own(raw, 'total'), 1000000), position: integer(own(raw, 'position'), 1000000),
-    hasMore: bool(own(raw, 'hasMore')), errorCode: errorCode(raw)});
-}
 function backend(raw) {
   if (!raw || typeof raw !== 'object') return undefined;
   return compact({pid: integer(own(raw, 'pid'), 0x7fffffff), backendId: uuid(own(raw, 'backendId')), sessionId: uuid(own(raw, 'sessionId')),
@@ -210,32 +200,6 @@ function build(raw) {
     arch: enumValue(own(raw, 'arch'), new Set(['x64', 'arm64'])), builtAt: date(own(raw, 'builtAt')), buildId: hash(own(raw, 'buildId')) || uuid(own(raw, 'buildId')),
     sourceFrozenSnapshot: hash(own(raw, 'sourceFrozenSnapshot')), manifestSha256: hash(own(raw, 'manifestSha256')),
     stillExecutableSha256: hash(own(raw, 'stillExecutableSha256')), mainSha256: hash(own(raw, 'mainSha256'))});
-}
-function handoffProbe(raw) {
-  if (raw === null) return null;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const nullableEnum = (value, values) => value === null ? null : enumValue(value, values);
-  const hr = value => value === null ? null : typeof value === 'string' && /^0x[a-f0-9]{8}$/i.test(value) ? value : undefined;
-  const endpoint = own(raw, 'endpoint'), observedEndpoint = own(raw, 'observedEndpoint'), exitCode = own(raw, 'probeExitCode');
-  const endpointId = value => value === null ? null : typeof value === 'string' && /^\{0\.0\.0\.00000000\}\.\{[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\}$/i.test(value) ? value : undefined;
-  const endpointState = own(raw, 'endpointState');
-  return compact({classification: enumValue(own(raw, 'classification'), new Set(['released', 'busy', 'unknown', 'disconnected', 'mismatch', 'invalid'])),
-    trustedEndpoint: bool(own(raw, 'trustedEndpoint')), endpoint: endpointId(endpoint), observedEndpoint: endpointId(observedEndpoint),
-    endpointStatus: enumValue(own(raw, 'endpointStatus'), new Set(['missing', 'inactive', 'active', 'unknown'])),
-    endpointStatusVerified: bool(own(raw, 'endpointStatusVerified')),
-    endpointState: endpointState === null ? null : [1, 2, 4, 8].includes(endpointState) ? endpointState : undefined,
-    hresult: hr(own(raw, 'hresult')), operation: nullableEnum(own(raw, 'operation'), new Set(['Initialize'])),
-    mode: nullableEnum(own(raw, 'mode'), new Set(['shared', 'exclusive-check'])), startCalled: bool(own(raw, 'startCalled')),
-    stage: nullableEnum(own(raw, 'stage'), PROBE_STAGES), failureStage: nullableEnum(own(raw, 'failureStage'), PROBE_STAGES),
-    hresultSource: nullableEnum(own(raw, 'hresultSource'), PROBE_HRESULT_SOURCES),
-    nativeResults: safeArray(own(raw, 'nativeResults'), 12, row => row && typeof row === 'object' ? compact({stage: nullableEnum(own(row, 'stage'), PROBE_STAGES), hresult: hr(own(row, 'hresult'))}) : undefined),
-    cleanupComplete: bool(own(raw, 'cleanupComplete')),
-    cleanupFailures: safeArray(own(raw, 'cleanupFailures'), 12, row => row && typeof row === 'object' ? compact({resource: nullableEnum(own(row, 'resource'), PROBE_RESOURCES), hresult: hr(own(row, 'hresult'))}) : undefined),
-    initializeCalled: bool(own(raw, 'initializeCalled')), initializeBoundaryVerified: bool(own(raw, 'initializeBoundaryVerified')),
-    clientActivated: bool(own(raw, 'clientActivated')),
-    initialized: bool(own(raw, 'initialized')), probeChildExited: bool(own(raw, 'probeChildExited')),
-    probeExitCode: exitCode === null ? null : Number.isSafeInteger(exitCode) && exitCode >= -0x80000000 && exitCode <= 0xffffffff ? exitCode : undefined,
-    actualDacRate: null});
 }
 function handoff(raw) {
   if (!raw || typeof raw !== 'object') return undefined;

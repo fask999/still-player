@@ -81,7 +81,7 @@ foreach ($key in $buildEnvironment.Keys) {
 }
 Push-Location -LiteralPath $build
 try {
-  & $env:ComSpec /d /c compile.cmd
+  & $env:ComSpec /d /c .\compile.cmd
   if ($LASTEXITCODE -ne 0) {throw "GStreamer Windows compilation failed. Build directory: $build"}
 } finally {
   Pop-Location

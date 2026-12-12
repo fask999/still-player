@@ -124,7 +124,7 @@ async function writeSigned32Fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), 'still-gst-signed32-'));
   t.after(() => rm(directory, {recursive: true, force: true}));
   const fixture = join(directory, 'signed32.wav');
-  const capture = join(directory, 'rendered.pcm');
+  const capture = join(directory, 'rendered-静室.pcm');
   const sampleRate = 44_100;
   const frameBytes = 8;
   const frames = 2 * sampleRate;
