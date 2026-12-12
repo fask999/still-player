@@ -127,9 +127,26 @@
       publish({full: false, structural, changedTrackIds, coverTrackIds, playlistsChanged: delta.playlists !== undefined, foldersChanged: delta.folders !== undefined, statusChanged});
       return true;
     }
+    function playbackPayload(payload, playlistId) {
+      const {trackIds, ...selection} = payload;
+      if (selection.source !== 'local' || !Array.isArray(trackIds) || trackIds.length <= 256 || !cursors.library || revision() === null) return payload;
+      const libraryOrder = {revision: revision(), eventCursors: {library: {...cursors.library}}};
+      const saved = playlistId && value.playlists.find(list => list.id === playlistId)?.trackIds;
+      if (saved?.length === trackIds.length && trackIds.every((id, index) => id === saved[index])) {
+        libraryOrder.kind = 'playlist'; libraryOrder.playlistId = playlistId;
+      } else if (trackIds.length === value.tracks.length && trackIds.every((id, index) => id === value.tracks[index].id)) {
+        libraryOrder.kind = 'library';
+      } else {
+        libraryOrder.kind = 'positions';
+        libraryOrder.positions = Uint32Array.from(trackIds, id => positions.get(id) ?? 0xffffffff);
+      }
+      return {...selection, libraryOrder};
+    }
     return {
+      playbackPayload,
       receive(input) {
         if (disposed || !record(input)) return false;
+        if (input.kind === 'library-delta' && input.unchanged === true && input.revision === revision() && !input.eventId) return true;
         if (input.kind === 'library-delta') return ingestDelta(input);
         if (install(input, !initialized)) return true;
         const unknownStream = sources.some(source => cursors[source] && cursor(input.eventCursors?.[source]) && cursors[source].streamId !== input.eventCursors[source].streamId);

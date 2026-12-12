@@ -675,7 +675,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
       try {
         importSelection = await operation();
         if (skipUnchanged && !changes.recordUndo.size && playlists === changes.playlists && folders === changes.folders && !changes.setUndo.length) {
-          return returnDeltas ? makeDelta(changes, revision) : list();
+          return returnDeltas ? {...makeDelta(changes, revision), unchanged: true} : list();
         }
         saving = true;
         await persist();
@@ -1081,11 +1081,11 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
     }
   }
 
-  function requirePlaylist(id) {
+  function requirePlaylist(id, writable = true) {
     const index = playlists.findIndex(item => item.id === id);
     let playlist = playlists[index];
     if (!playlist) throw new Error('The saved playlist was not found.');
-    if (transaction && !transaction.writablePlaylistIds.has(id)) {
+    if (writable && transaction && !transaction.writablePlaylistIds.has(id)) {
       playlist = { ...playlist, trackIds: [...playlist.trackIds] };
       writablePlaylists()[index] = playlist;
       transaction.writablePlaylistIds.add(id);
@@ -1096,6 +1096,17 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
   function playlistName(name) {
     if (typeof name !== 'string' || !name.trim()) throw new Error('A playlist name is required.');
     return name.trim().slice(0, 240);
+  }
+
+  function editPlaylist(id, change) {
+    return mutate(() => {
+      const current = requirePlaylist(id, false);
+      const {name = current.name, trackIds = current.trackIds} = change(current);
+      if (name === current.name && trackIds.length === current.trackIds.length &&
+          (trackIds === current.trackIds || trackIds.every((track, index) => track === current.trackIds[index]))) return;
+      const index = playlists.indexOf(current);
+      writablePlaylists()[index] = {...current, name, trackIds, updatedAt: new Date().toISOString()};
+    }, {skipUnchanged: true});
   }
 
   function addPlaylist(name, trackIds = [], id = `playlist_${crypto.randomUUID()}`) {
@@ -1471,46 +1482,47 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
         for (const candidate of playlists) {
           if (candidate.trackIds.some(id => removals.has(id))) { const playlist = requirePlaylist(candidate.id); playlist.trackIds = playlist.trackIds.filter(id => !removals.has(id)); playlist.updatedAt = new Date().toISOString(); }
         }
-      });
+      }, {skipUnchanged: true});
     },
     createPlaylist(name) {
       return mutate(() => { addPlaylist(name); });
     },
     renamePlaylist(id, name) {
-      return mutate(() => { const playlist = requirePlaylist(id); playlist.name = playlistName(name); playlist.updatedAt = new Date().toISOString(); });
+      return editPlaylist(id, () => ({name: playlistName(name)}));
     },
     deletePlaylist(id) {
-      return mutate(() => { requirePlaylist(id); playlists = playlists.filter(item => item.id !== id); });
+      return mutate(() => { requirePlaylist(id, false); playlists = playlists.filter(item => item.id !== id); });
     },
     setPlaylistTracks(id, ids) {
-      return mutate(() => { const playlist = requirePlaylist(id); playlist.trackIds = orderedIds(ids, records); playlist.updatedAt = new Date().toISOString(); });
+      return editPlaylist(id, () => ({trackIds: orderedIds(ids, records)}));
     },
     addPlaylistTracks(id, ids) {
-      return mutate(() => {
-        const playlist = requirePlaylist(id);
+      return editPlaylist(id, playlist => {
         const existing = new Set(playlist.trackIds);
-        playlist.trackIds.push(...uniqueIds(ids, records).filter(track => !existing.has(track)));
-        playlist.updatedAt = new Date().toISOString();
+        const additions = uniqueIds(ids, records).filter(track => !existing.has(track));
+        return additions.length ? {trackIds: playlist.trackIds.concat(additions)} : {};
       });
     },
     removePlaylistTracks(id, ids) {
-      return mutate(() => { const playlist = requirePlaylist(id); const removals = new Set(uniqueIds(ids, records)); playlist.trackIds = playlist.trackIds.filter(item => !removals.has(item)); playlist.updatedAt = new Date().toISOString(); });
+      return editPlaylist(id, playlist => {
+        const removals = new Set(uniqueIds(ids, records));
+        return {trackIds: playlist.trackIds.filter(item => !removals.has(item))};
+      });
     },
     removePlaylistItem(id, index) {
-      return mutate(() => {
-        const playlist = requirePlaylist(id);
+      return editPlaylist(id, playlist => {
         if (!Number.isInteger(index) || index < 0 || index >= playlist.trackIds.length) throw new Error('The playlist item index is out of range.');
-        playlist.trackIds.splice(index, 1);
-        playlist.updatedAt = new Date().toISOString();
+        return {trackIds: playlist.trackIds.toSpliced(index, 1)};
       });
     },
     movePlaylistItem(id, fromIndex, toIndex) {
-      return mutate(() => {
-        const playlist = requirePlaylist(id);
+      return editPlaylist(id, playlist => {
         if (![fromIndex, toIndex].every(index => Number.isInteger(index) && index >= 0 && index < playlist.trackIds.length)) throw new Error('The playlist item index is out of range.');
-        const [item] = playlist.trackIds.splice(fromIndex, 1);
-        playlist.trackIds.splice(toIndex, 0, item);
-        playlist.updatedAt = new Date().toISOString();
+        if (fromIndex === toIndex) return {};
+        const trackIds = [...playlist.trackIds];
+        const [item] = trackIds.splice(fromIndex, 1);
+        trackIds.splice(toIndex, 0, item);
+        return {trackIds};
       });
     },
     async reveal(id) {

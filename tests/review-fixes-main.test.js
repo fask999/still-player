@@ -13,7 +13,8 @@ const vm = require('node:vm');
 
 const {createAbxService} = require('../src/main/hifi-abx');
 const {createHifiAnalysis} = require('../src/main/hifi-analysis');
-const {createHandlers, invokeSafely} = require('../src/main/ipc-handlers');
+const {createHandlers, createLibraryView, invokeSafely} = require('../src/main/ipc-handlers');
+const {createLibraryState} = require('../src/renderer/library-state');
 const {createLibraryService} = require('../src/main/library');
 const {createGStreamerService, ABX_MAX_DURATION_SECONDS, ABX_MIN_DURATION_SECONDS} = require('../src/main/gstreamer');
 const {createPlaybackCoordinator} = require('../src/main/playback-coordinator');
@@ -649,6 +650,88 @@ for (const contents of ['{', '{"version":1}', JSON.stringify({version: 2, bindin
     assert.deepEqual(await fsp.readdir(folder), ['state.json']);
   });
 }
+
+test('unchanged playlist operations do not write, advance cursors, emit, or trigger renderer resync', async t => {
+  const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'still-playlist-noop-'));
+  const file = path.join(dataDir, 'library.json'), changes = [], rename = t.mock.fn(fsp.rename);
+  const library = createLibraryService({dataDir, returnDeltas: true, onDelta: delta => changes.push(delta), fileSystem: {...fsp, rename}});
+  t.after(async () => {await library.close(); await fsp.rm(dataDir, {recursive: true, force: true});});
+  const bytes = JSON.stringify({version: 2, revision: 9, tracks: ['one', 'two'].map(id => ({id, path: path.join(dataDir, id + '.wav')})),
+    playlists: [{id: 'list', name: 'Saved', updatedAt: '2020-01-01', trackIds: ['one', 'one']}]});
+  await fsp.writeFile(file, bytes);
+  const snapshot = await library.initialize(), [first, second] = snapshot.tracks.map(track => track.id);
+  const fetchSnapshot = t.mock.fn(), store = createLibraryState({fetchSnapshot});
+  store.receive({...snapshot, eventCursors: {...snapshot.eventCursors, metadata: {streamId: 'meta', sequence: 0}}});
+  for (const delta of await Promise.all([
+    library.renamePlaylist('list', ' Saved '), library.setPlaylistTracks('list', [first, first]),
+    library.addPlaylistTracks('list', [first]), library.addPlaylistTracks('list', []), library.removePlaylistTracks('list', [second]),
+    library.movePlaylistItem('list', 0, 0), library.movePlaylistItem('list', 0, 1), library.remove(['missing'])
+  ])) {
+    assert.equal(delta.unchanged, true);
+    assert.equal(store.receive(delta), true);
+  }
+  await assert.rejects(library.movePlaylistItem('list', 2, 2), /out of range/);
+  await assert.rejects(library.addPlaylistTracks('missing', []), /not found/);
+  await assert.rejects(library.renamePlaylist('list', ' '), /required/);
+  assert.deepEqual(library.list(), snapshot);
+  assert.equal(await fsp.readFile(file, 'utf8'), bytes);
+  assert.deepEqual([changes.length, rename.mock.callCount(), fetchSnapshot.mock.callCount()], [0, 0, 0]);
+  const added = await library.addPlaylistTracks('list', [second, second]);
+  assert.deepEqual(added.playlists[0].trackIds, [first, first, second]);
+  assert.deepEqual([added.revision, changes.length, rename.mock.callCount()], [10, 1, 1]);
+  assert.equal(store.receive(added), true);
+  assert.deepEqual(store.snapshot().playlists, library.list().playlists);
+});
+
+test('indexed playback keeps exact large and filtered orders, checks cursors and yields to cancellation', async t => {
+  const tracks = Array.from({length: 100000}, (_, index) => ({id: 'tr' + index, path: path.join(os.tmpdir(), index + '.flac'), valid: index !== 1}));
+  const saved = Array.from({length: 50001}, (_, index) => tracks[index % 10].id);
+  const snapshot = {tracks, playlists: [{id: 'saved', name: 'Repeats', trackIds: saved}], revision: 35, eventCursors: {
+    library: {streamId: '12345678-1234-1234-1234-123456789012', sequence: 1}, metadata: {streamId: 'other', sequence: 2}}};
+  const store = createLibraryState({}), view = createLibraryView();
+  assert.ok(store.receive(snapshot)); assert.ok(view.replace(snapshot));
+  const getTrack = t.mock.fn(() => assert.fail('indexed playback must not clone individual tracks'));
+  let prepared, cancelled = false;
+  const coordinator = {async play({prepare}) {
+    prepared = await prepare({check() {if (cancelled) throw new Error('cancelled');}});
+    return {currentTrack: prepared.locations[prepared.startIndex], source: 'local', state: 'playing'};
+  }};
+  const handlers = createHandlers({localEngine: {}, library: {getTrack, getSnapshotState: () => snapshot}, libraryView: view,
+    coordinator, getPlayerTracks: view.playerTracks});
+  t.after(() => handlers.closePlaybackContext());
+  const play = input => handlers['player:play'](structuredClone(input));
+  const request = (trackIds, startIndex, list) => store.playbackPayload({source: 'local', trackId: trackIds[startIndex], trackIds, startIndex}, list);
+  const all = tracks.map(track => track.id), natural = request(all, 99999);
+  assert.equal(natural.libraryOrder.kind, 'library');
+  assert.equal(Object.hasOwn(natural, 'trackIds'), false);
+  assert.equal((await play(natural)).currentTrackId, 'tr99999');
+  assert.deepEqual([prepared.startIndex, prepared.locations.length], [99998, 99999]);
+  const playlist = request(saved, 50000, 'saved');
+  assert.equal(playlist.libraryOrder.kind, 'playlist');
+  assert.equal((await play(playlist)).skippedCount, 5000);
+  assert.deepEqual([prepared.playlistName, prepared.startIndex, prepared.locations.at(-1).id], ['Repeats', 45000, 'tr0']);
+  for (const size of [10000, 50000, 50001, 100000]) {
+    const order = all.slice(0, size).reverse();
+    order[10] = order[11]; order[12] = 'removed';
+    const reversed = request(order, 11);
+    assert.equal(reversed.libraryOrder.positions.byteLength, size * 4);
+    assert.equal((await play(reversed)).skippedCount, 2);
+    assert.equal(prepared.startIndex, 11);
+    assert.deepEqual(prepared.locations.map(track => track.id), order.filter(id => id !== 'tr1' && id !== 'removed'));
+  }
+  await assert.rejects(play({...natural, trackId: 'tr1', startIndex: 1}), /unavailable/);
+  await assert.rejects(play({...natural, startIndex: 5}), /位置不一致/);
+  await assert.rejects(play({...natural, trackIds: all}), /参数冲突/);
+  await assert.rejects(play({...natural, libraryOrder: {...natural.libraryOrder, revision: 34}}), /已改变/);
+  await assert.rejects(play({...natural, libraryOrder: {...natural.libraryOrder, kind: 'positions', positions: new Uint32Array(1000001)}}), /100 万/);
+  await assert.rejects(play({trackId: all[0], trackIds: all}), /50000/);
+  setImmediate(() => {cancelled = true;});
+  await assert.rejects(play(natural), /cancelled/);
+  cancelled = false;
+  setImmediate(() => {snapshot.revision++;});
+  await assert.rejects(play(natural), /已改变/);
+  assert.equal(getTrack.mock.callCount(), 0);
+});
 
 const coverTrack = {id: 'cover-track', artist: 'artist', album: 'album'};
 async function coverIndexFixture(t, contents, onChange) {

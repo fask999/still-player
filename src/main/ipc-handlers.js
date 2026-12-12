@@ -42,7 +42,8 @@ function string(value, label = 'ID') {
   return value;
 }
 function ids(value) {
-  if (!Array.isArray(value) || value.length > 50000) throw new Error('Track IDs must be an array');
+  if (!Array.isArray(value)) throw new Error('Track IDs must be an array');
+  if (value.length > 50000) throw new Error('单次最多可提交 50000 个曲目 ID。');
   return value.map(id => string(id));
 }
 function numeric(value, min, max, label) {
@@ -96,6 +97,22 @@ function createLibraryView() {
     if (key) {if (!locations.has(key)) locations.set(key, new Set()); locations.get(key).add(track.id);}
   }
   function tracks() {return cachedTracks ||= order.map(id => records.get(id)).filter(Boolean);}
+  function playbackOrder(reference) {
+    if (reference.kind === 'library') return {length: order.length, at: index => records.get(order[index])};
+    if (reference.kind === 'playlist') {
+      const id = string(reference.playlistId), playlist = playlists.find(item => item.id === id);
+      if (!playlist) throw new Error('播放列表已改变，请刷新后重试。');
+      return {length: playlist.trackIds.length, name: playlist.name, at: index => records.get(playlist.trackIds[index])};
+    }
+    const {positions} = reference;
+    if (reference.kind !== 'positions' || !(positions instanceof Uint32Array) || !(positions.buffer instanceof ArrayBuffer)) throw new Error('播放顺序无效。');
+    return {length: positions.length, at(index) {
+      const position = positions[index];
+      if (position === 0xffffffff) return null;
+      if (position >= order.length) throw new Error('曲目位置超出音乐库范围。');
+      return records.get(order[position]);
+    }};
+  }
   function findTrackByLocation(file, {subsong} = {}) {
     const requestedPath = canonicalPlaybackContextPath(file);
     if (!requestedPath || !Number.isSafeInteger(subsong) || subsong < 0) return null;
@@ -169,7 +186,7 @@ function createLibraryView() {
         current?.streamId === source.streamId && current.sequence === source.sequence;
     },
     snapshot: () => ({tracks: tracks(), playlists, folders, revision, status, eventCursors: structuredClone(eventCursors)}),
-    tracks, findTrackByLocation, getTracks: ids => ids.map(id => records.get(id)).filter(Boolean), getPlaylist: id => playlists.find(item => item.id === id),
+    tracks, playbackOrder, findTrackByLocation, getTracks: ids => ids.map(id => records.get(id)).filter(Boolean), getPlaylist: id => playlists.find(item => item.id === id),
     playerTracks: state => match([state.currentTrack || {}, {id: state.currentTrackId, path: state.currentTrack?.path || state.path,
       subsong: state.currentTrack?.subsong ?? state.subsong}]),
     queueTracks: queue => match(queue.items || []),
@@ -480,6 +497,34 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
     if (track.valid === false) throw new Error(`Audio file is unavailable: ${track.title || track.path}`);
     return playbackLocation(track, Boolean(localEngine));
   }
+  async function prepareIndexedPlayback(payload, context, selected) {
+    const reference = record(payload.libraryOrder), selectedIndex = payload.startIndex;
+    if (!localEngine || !libraryView || Object.hasOwn(payload, 'trackIds') || Object.hasOwn(payload, 'playlistId')) throw new Error('播放顺序参数冲突。');
+    function check() {
+      context.check();
+      if (!libraryView.matchesSnapshotState(reference) || (library.getSnapshotState && !libraryView.matchesSnapshotState(library.getSnapshotState()))) {
+        throw new Error('音乐库已改变，请刷新后重新播放。');
+      }
+    }
+    check();
+    const order = libraryView.playbackOrder(reference);
+    if (order.length > 1000000) throw new Error('播放序列超过 100 万项。');
+    if (!Number.isSafeInteger(selectedIndex) || selectedIndex < 0 || selectedIndex >= order.length || order.at(selectedIndex)?.id !== selected) {
+      throw new Error('所选曲目与播放位置不一致，请刷新后重试。');
+    }
+    checkedLocation(order.at(selectedIndex), selected);
+    const locations = [];
+    let startIndex = 0;
+    for (let index = 0; index < order.length; index++) {
+      if (index && index % 4096 === 0) {await new Promise(setImmediate); check();}
+      const track = order.at(index);
+      if (!track || track.valid === false || track.supported === false ||
+          (track.subsong !== undefined && (!Number.isSafeInteger(track.subsong) || track.subsong < 0))) continue;
+      if (index === selectedIndex) startIndex = locations.length;
+      locations.push(track);
+    }
+    return {locations, startIndex, skippedCount: order.length - locations.length, ...(order.name ? {playlistName: order.name} : {})};
+  }
   async function locations(trackIds) {
     const requested = ids(trackIds);
     const result = [];
@@ -676,6 +721,11 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
       let skippedCount = 0;
       return playback.play({source, prepare: async context => {
       const selected = string(p.trackId);
+      if (Object.hasOwn(p, 'libraryOrder')) {
+        const prepared = await prepareIndexedPlayback(p, context, selected);
+        skippedCount = prepared.skippedCount;
+        return prepared;
+      }
       let order = p.trackIds;
       let playlistName;
       if (p.playlistId && (!order || localEngine)) {

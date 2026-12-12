@@ -127,6 +127,17 @@ async function fixture(t, config = {}) {
   return {service: create(), native, create, dataDir};
 }
 
+test('large playlists keep duplicated occurrence indices across native navigation', async t => {
+  const {service} = await fixture(t);
+  const locations = Array(50003).fill(AUDIO);
+  locations[50001] = OTHER;
+  const first = await service.play({locations, startIndex: 50000});
+  assert.equal(first.playbackList.index, 50000);
+  assert.equal((await service.next()).currentTrack.path, OTHER);
+  assert.equal((await service.next()).playbackList.index, 50002);
+  assert.equal((await service.previous()).playbackList.index, 50001);
+});
+
 test('reads are lazy and a disabled service never creates a native process', async t => {
   const {service, native} = await fixture(t, {enabled: false});
   assert.equal((await service.getState()).state, 'unavailable');

@@ -43,20 +43,22 @@ function pcmExtension(file) {
 function locationsFrom(input) {
   const items = Array.isArray(input) ? input : input?.locations;
   if (!Array.isArray(items) || items.length === 0) throw new Error('没有选择可播放曲目。');
-  return items.map(value => {
-    const item = typeof value === 'string' ? {path: value, subsong: 0} : value;
-    const subsong = item?.subsong === undefined ? 0 : item.subsong;
-    if (typeof item?.path !== 'string' || !item.path || /[\0\r\n]/.test(item.path) || !integer(subsong)) throw new Error('曲目路径或子曲索引无效。');
-    const track = {path: item.path, subsong, supported: true};
-    for (const field of ['id', 'title', 'artist', 'album', 'albumArtist', 'codec']) {
-      if (typeof item[field] === 'string') track[field] = item[field];
-    }
-    for (const field of ['sampleRate', 'bitsPerSample', 'channels']) {
-      if (integer(item[field], 1)) track[field] = item[field];
-    }
-    track.title ||= path.basename(item.path);
-    return Object.freeze(track);
-  });
+  return items;
+}
+
+function playbackTrack(value) {
+  const item = typeof value === 'string' ? {path: value, subsong: 0} : value;
+  const subsong = item?.subsong === undefined ? 0 : item.subsong;
+  if (typeof item?.path !== 'string' || !item.path || /[\0\r\n]/.test(item.path) || !integer(subsong)) throw new Error('曲目路径或子曲索引无效。');
+  const track = {path: item.path, subsong, supported: true};
+  for (const field of ['id', 'title', 'artist', 'album', 'albumArtist', 'codec']) {
+    if (typeof item[field] === 'string') track[field] = item[field];
+  }
+  for (const field of ['sampleRate', 'bitsPerSample', 'channels']) {
+    if (integer(item[field], 1)) track[field] = item[field];
+  }
+  track.title ||= path.basename(item.path);
+  return Object.freeze(track);
 }
 
 function decodeSelection(raw) {
@@ -549,9 +551,14 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     finally {if (stateRead?.work === work) stateRead = null;}
   }
 
-  function makePlaylist(entries, name) {
+  async function makePlaylist(items, name, context) {
+    const entries = [];
+    for (let index = 0; index < items.length; index++) {
+      if (index && index % 4096 === 0) {await new Promise(setImmediate); context.check();}
+      entries.push({id: ++entryCounter, track: playbackTrack(items[index])});
+    }
     return {id: `gstreamer-list-${randomUUID()}`, name: typeof name === 'string' && name ? name.slice(0, 500) : '当前播放列表',
-      entries: entries.map(track => ({id: ++entryCounter, track}))};
+      entries};
   }
   function shuffled(size, anchor) {
     const rows = Array.from({length: size}, (_, index) => index).filter(index => index !== anchor);
@@ -1118,10 +1125,10 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
 
   return {
     initialize, retry: () => initialize({reconnect: true}), getInfo, capabilities, getState, cancelPending, readSpectrum,
-    play(input, external) {return act(external, context => {
+    play(input, external) {return act(external, async context => {
       const tracks = locationsFrom(input), index = input?.startIndex ?? 0;
       if (!integer(index, 0, tracks.length - 1)) throw new Error('播放起始位置无效。');
-      return start(targetFor(makePlaylist(tracks, input?.playlistName), index), context);
+      return start(targetFor(await makePlaylist(tracks, input?.playlistName, context), index), context);
     });},
     toggle: external => act(external, context => changePlayback('toggle', context), true),
     pause: external => act(external, context => changePlayback('pause', context), true),
@@ -1173,7 +1180,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     queueList: queueSnapshot,
     queueAdd(input) {
       if (closed) throw cancelled();
-      const tracks = locationsFrom(input);
+      const tracks = locationsFrom(input).map(playbackTrack);
       const append = () => {
         if (closed) throw cancelled();
         queue = [...queue, ...tracks.map(track => ({id: ++entryCounter, track}))]; queueRevision++;

@@ -1188,7 +1188,8 @@
     pendingLocalPlay = payload.source === 'local' && Array.isArray(payload.trackIds) ? {trackId: payload.trackId, previousListId} : null;
     pendingRow = row; row.classList.add('preparing'); row.setAttribute('aria-busy', 'true');
     try {
-      const result = await invoke('player:play', payload, {isCurrent: () => generation === playbackGeneration});
+      const request = libraryStore.playbackPayload(payload, state.detail?.type === 'playlist' ? state.detail.id : null);
+      const result = await invoke('player:play', request, {isCurrent: () => generation === playbackGeneration});
       if (generation === playbackGeneration && result) {
         const list = result.playbackList;
         // Only a confirmed new deck with the unmodified requested order proves duplicate positions.
