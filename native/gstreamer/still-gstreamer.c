@@ -2293,7 +2293,6 @@ send_state_at_position(Playback *playback, gint64 id)
 }
 
 #ifdef G_OS_WIN32
-static void snapshot_dsd_progress(Playback *playback);
 static void update_dsd_progress(Playback *playback);
 #endif
 
@@ -2301,7 +2300,7 @@ static void
 send_state(Playback *playback, gint64 id)
 {
 #ifdef G_OS_WIN32
-    snapshot_dsd_progress(playback);
+    update_dsd_progress(playback);
 #endif
     update_position(playback);
     advance_cue_ranges(playback);
@@ -2343,20 +2342,6 @@ fail_and_release(Playback *playback, gint64 id, const gchar *code, const gchar *
 }
 
 #ifdef G_OS_WIN32
-static void
-snapshot_dsd_progress(Playback *playback)
-{
-    if (!playback->dsd || playback->teardown_failed)
-        return;
-    StillDsdError error = {0};
-    StillDsdState observed = {0};
-    if (still_dsd_win_state(playback->dsd, &observed, &error) != 0) {
-        playback->dsd_state = observed;
-        playback->position_ns = (gint64) observed.position_ns;
-        playback->playing = observed.playing != 0;
-    }
-}
-
 static void
 update_dsd_progress(Playback *playback)
 {

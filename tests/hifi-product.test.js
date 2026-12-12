@@ -340,7 +340,7 @@ test('normal typed DSD route reads actual helper carrier capacity, pauses, seeks
       const settings = {version: 1, routes: [{mode: 'dop', deviceId: out, bitRate: 2822400, wasapiMode: 'push', containerBits: width}]};
       await fs.writeFile(path.join(dir, 'gstreamer-dsd-endpoints.json'), JSON.stringify(settings));
       const wire = [];
-      t.after(() => fs.writeFile(path.join(dir, 'dsd-wire.json'), JSON.stringify(wire, null, 2)));
+      if (evidence) t.after(() => fs.writeFile(path.join(dir, 'dsd-wire.json'), JSON.stringify(wire, null, 2)));
       const local = createGStreamerService({dataDir: dir, executable: dsdProtocol, resolveLocation: () => segment,
         spawnImpl: (exe, _, options) =>
           withFixtureOutput(exe, [width === 24 ? 'dop24' : 'dop32'], {...options, cwd: dir}, out, row => wire.push(row))});
@@ -373,6 +373,12 @@ test('normal typed DSD route reads actual helper carrier capacity, pauses, seeks
         throw new Error('DSD fixture did not release at EOS');
       };
       const ended = await stopped();
+      assert.equal(wire.filter(row => row.event === 'end').length, 1);
+      for (const row of wire) {
+        if (!row.dsdTransport) continue;
+        assert.equal(row.dsdTransport.released, row.released);
+        if (row.id && row.dsdTransport.eos) assert.equal(row.state, 'stopped');
+      }
       assert.equal(ended.dsdTransport.eos, true);
       assert.equal(ended.dsdTransport.released, true);
       assert.ok(BigInt(ended.dsdTransport.releaseQpc) >= BigInt(ended.dsdTransport.lastSubmitQpc));
