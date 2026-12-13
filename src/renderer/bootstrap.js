@@ -27,8 +27,7 @@
     return readonly;
   }
 
-  function createRuntime(definitions, {desktopControls = typeof window === 'undefined' ? null : window.STILLDesktopControls,
-    dacAuthorization = typeof window === 'undefined' ? null : window.STILLDacAuthorization} = {}) {
+  function createRuntime(definitions, {desktopControls = typeof window === 'undefined' ? null : window.STILLDesktopControls} = {}) {
     const registry = new Map();
     for (const entry of definitions) {
       if (!entry || typeof entry.name !== 'string' || typeof entry.create !== 'function' || registry.has(entry.name)) throw new Error('Invalid or duplicate renderer module');
@@ -54,9 +53,6 @@
     if (commandPalette) extensions.commandPalette = commandPalette;
     const desktopModule = desktopControls?.createModule({app, features});
     if (desktopModule) features.registerSettingsSection('desktop', ctx => desktopModule.render(ctx));
-    const dacModule = dacAuthorization?.createModule({app});
-    if (dacModule) features.registerSettingsSection('dac-authorization', ctx => app.state.capabilities?.dacAuthorization === true &&
-      app.state.capabilities.persistUIState === true && app.state.player?.readOnly !== true ? dacModule.render(ctx) : null);
     let initialized = false, disposed = false;
     function dispose() {
       if (disposed) return;

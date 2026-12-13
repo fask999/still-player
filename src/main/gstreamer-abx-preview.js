@@ -12,7 +12,7 @@ const {createAbxService} = require('./hifi-abx');
 const {createMediaFileReader} = require('./media-file-safety');
 const {childEnvironment, createGStreamerTransport, encodeNativeText} = require('./gstreamer-transport');
 const {integer, validVolume, decodePcm, decodeSubmittedSignalPath} = require('./gstreamer-protocol');
-const {errorWith} = require('./foobar-transport');
+const {errorWith} = require('./transport-primitives');
 
 const previewProblem = () => errorWith('ABX_PREVIEW_FAILED', '盲听预览未确认按已验证的路线运行。');
 const releaseProblem = () => errorWith('ABX_RELEASE_UNVERIFIED', '盲听预览的设备释放尚未确认。');

@@ -3,7 +3,7 @@
 STILL · 静室是一款面向 **Windows x64** 与 **Ubuntu x64** 的独立本地 Hi-Fi 桌面音乐播放器。基于原生 **GStreamer** 播放与离线分析引擎，配合 **Acoustic Gallery 2.0** 界面，在安静克制的唱片库、可视化信号路径与音频实验室之间专注本地无损聆听。
 
 > **当前发布概览**
-> - **当前源码：1.1.4**。本次更新修复封面重复查询、整张专辑反复分析和快速切歌时的静音问题，并保护异常曲库与歌词文件。此版本仅更新源码，不替换下列安装包。
+> - **当前源码：1.2.0**。本次更新拆分 GStreamer 协议与 ABX 预览模块，移除已退役的旧 foobar2000 播放后端及相关授权模块，并将播放协调与主进程收敛为纯本地 GStreamer 生命周期。此版本仅更新源码，不替换下列安装包。
 > - **最新预发布（推荐体验）**：[`installers-1.1.3-preview.3`](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.3) — **STILL 1.1.3（Acoustic Gallery 2.0 + GStreamer 原生 Hi-Fi 引擎 + 真 20Hz 实时频谱）**，提供 Windows x64 与 Ubuntu x64 安装包。
 > - **历史稳定版（旧架构）**：[`v1.1.2`](https://github.com/fask999/still-player/releases/tag/v1.1.2) — 旧版 Windows（foobar2000 + Apple Music）发布包。
 
@@ -59,7 +59,7 @@ STILL · 静室是一款面向 **Windows x64** 与 **Ubuntu x64** 的独立本�
 
 ## 源码与开发
 
-本分支保存 STILL 1.1.4 源码。1.1.3 预发布安装包对应的源码见 [`244f7c06b1b38986c4ba5b5a534137d6837337e4`](https://github.com/fask999/still-player/commit/244f7c06b1b38986c4ba5b5a534137d6837337e4)。
+本分支保存 STILL 1.2.0 源码。本次源码更新精简了播放架构：拆分 GStreamer 协议、ABX 预览与曲目格式模块，移除已退役的旧 foobar2000 后端及相关授权模块，`playback-coordinator.js` 与 `main.js` 收敛为纯本地播放协调与生命周期，现有音质与界面行为保持不变，也不替换 1.1.3 预发布安装包。1.1.3 预发布安装包对应的源码见 [`244f7c06b1b38986c4ba5b5a534137d6837337e4`](https://github.com/fask999/still-player/commit/244f7c06b1b38986c4ba5b5a534137d6837337e4)。
 
 现有安装包的下载、校验值和源码出处以各自发布页为准。此分支的变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 

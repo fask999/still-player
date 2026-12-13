@@ -15,24 +15,8 @@ import zipfile
 ELECTRON_SHA256 = "9dafab2c57ce209f8f716f8f3e4fddd8ffe0820e2455bfbbfc00b0fc13e03a3b"
 ARCHIVE_ROOT = PurePosixPath("Still-GStreamer")
 LINUX_EXCLUDED_MAIN_FILES = frozenset({
-    "backend.js",
-    "backend-bootstrap.js",
     "backend-job.js",
-    "cue-inspector.js",
-    "cue-playback-guard.js",
-    "cue-read-lease.js",
-    "dac-authorization.js",
-    "dac-authorization-store.js",
-    "existing-context-scope.js",
-    "foobar.js",
-    "foobar-handoff.js",
-    "foobar-output-connection.js",
-    "foobar-session.js",
-    "output-release-evidence.js",
-    "owned-output-handoff.js",
-    "player-spectrum.js",
     "public-installation.js",
-    "spectrum-client.js",
 })
 
 

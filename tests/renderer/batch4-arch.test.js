@@ -1212,7 +1212,7 @@ test('4.2: bootstrap.createRuntime handles DI, module validation, start() idempo
   function baseModules(log, opts = {}) {
     const appInstance = {
       state: {
-        capabilities: opts.capabilities || {dacAuthorization: true, persistUIState: true},
+        capabilities: opts.capabilities || {persistUIState: true},
         player: opts.player || {readOnly: false}
       },
       start: () => { log.push('app.start'); return 'started'; },
@@ -1259,7 +1259,7 @@ test('4.2: bootstrap.createRuntime handles DI, module validation, start() idempo
   assert.equal(logNoOpt[0].appDeps.coverPool, null);
   assert.equal(logNoOpt[0].appDeps.popover, null);
 
-  // Full DI with optional helper modules + desktopControls + dacAuthorization
+  // Full DI with optional helper modules + desktopControls
   const logFull = [];
   const runtimeFull = bootstrap.createRuntime(
     [
@@ -1274,15 +1274,13 @@ test('4.2: bootstrap.createRuntime handles DI, module validation, start() idempo
           dispose: () => logFull.push('desktopModule.dispose')
         })
       },
-      dacAuthorization: {
-        createModule: () => ({render: () => 'dac-el'})
-      }
+      get dacAuthorization() {assert.fail('retired settings hook must not be read');}
     }
   );
   assert.deepEqual(logFull[0].appDeps.coverPool, {id: 'cp'});
   assert.deepEqual(logFull[0].appDeps.popover, {id: 'pop'});
   assert.equal(runtimeFull.features.registeredSections.get('desktop')({}), 'desktop-el');
-  assert.equal(runtimeFull.features.registeredSections.get('dac-authorization')({}), 'dac-el');
+  assert.equal(runtimeFull.features.registeredSections.has('dac-authorization'), false);
 
   // start() idempotency
   assert.equal(runtimeFull.start(), 'started');

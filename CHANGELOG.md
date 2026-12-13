@@ -1,5 +1,14 @@
 # 更新日志（CHANGELOG）
 
+## [1.2.0 源码更新] - 2026-12-13
+
+- 拆分 `src/main/gstreamer-protocol.js`、`src/main/gstreamer-abx-preview.js` 与 `src/renderer/track-format.js`，并新增项目约定 `AGENTS.md`。
+- 移除 18 个已退役的旧 foobar2000 播放后端、旧频谱/输出交接及旧 CUE/DAC 授权模块（含 `src/main/foobar-transport.js`），仍在使用的传输安全原语迁入 `src/main/transport-primitives.js`。
+- 将 `src/main/playback-coordinator.js` 与 `src/main/main.js` 精简为纯本地 GStreamer 播放协调与生命周期，移除 8 条退役 IPC 通道（`backend:setupStatus/Begin/Complete/Cancel`、`dac:list/prepare/confirm/revoke`）及其渲染端死挂钩；保留 `backend:retry`、`app:safeOwnedExit*`、现有音质、UI 行为、历史曲库来源兼容、CUE/DSD、ABX 互斥抢占与设备释放证据、睡眠定时与安全关闭保护。
+- 同步 `installer/public-files.json`（88 个公开文件）、`scripts/package-gstreamer-linux.py` 及 `package.json`/`package-lock.json` 版本号至 `1.2.0`。
+- 验证：`npm run lint` 退出码 0（零警告）；`npm run build` 退出码 0（`STILL 1.2.0`，88 个公开文件校验通过）；离线 `npm test` 379 项（359 通过、0 失败、20 项原生跳过，与基线一致）；原生夹具 `npm test` 381 项全部通过；Electron 隔离只读 smoke 31 步（29 通过、2 项可选跳过、0 失败，`nodeExposed: false`）。
+- 此更新不含新安装包；未做真实 DAC/WASAPI/DSD 硬件实机验收，也未构建安装包。
+
 ## [1.1.4 源码更新] - 2026-12-12
 
 - 仅为可见曲目和当前播放项请求在线封面。缓存淘汰不再触发新查询，未命中和失败的结果保留冷却时间。
@@ -69,7 +78,7 @@
 
 
 
-本文件记录 **STILL · 静室**（当前基线版本 `1.1.4`）的历次变更。后续每次项目修改均应同步补充至本日志。
+本文件记录 **STILL · 静室**（当前基线版本 `1.2.0`）的历次变更。后续每次项目修改均应同步补充至本日志。
 
 ---
 

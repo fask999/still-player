@@ -9,7 +9,7 @@ const {MAX_LINE, createGStreamerTransport, encodeNativeText, protocolError} = re
 const {integer, activeState, validOutputId, validOutputMode, validVolume,
   decodeSelection, decodeCapabilities, decodeDsd, decodeState} = require('./gstreamer-protocol');
 const {createGStreamerAbxPreview, ABX_MIN_DURATION_SECONDS, ABX_MAX_DURATION_SECONDS} = require('./gstreamer-abx-preview');
-const {errorWith} = require('./foobar-transport');
+const {errorWith} = require('./transport-primitives');
 const {emptySpectrum} = require('./empty-spectrum');
 const {createGStreamerAudioPreferences, validPrecisionPolicy} = require('./gstreamer-audio-preferences');
 const {resolvePcmPolicy, projectPcmMeasurement, encodePcmPlan, normalizePcmPreferences} = require('./hifi-pcm-policy');

@@ -3,9 +3,7 @@ const {contextBridge, ipcRenderer, webUtils} = require('electron');
 const channels = new Set([
   'app:bootstrap', 'app:openDataFolder', 'app:restoreInfo', 'app:exportDiagnostics',
   'app:safeOwnedExitStatus', 'app:safeOwnedExit',
-  'backend:setupStatus', 'backend:setupBegin', 'backend:setupComplete', 'backend:setupCancel',
   'desktop:status', 'desktop:sleepTimer:set', 'desktop:sleepTimer:cancel',
-  'dac:list', 'dac:prepare', 'dac:confirm', 'dac:revoke',
   'source:status', 'backend:retry',
   'library:list', 'library:requestCovers', 'library:import', 'library:refresh', 'library:remove', 'library:reveal',
   'playlist:create', 'playlist:rename', 'playlist:delete', 'playlist:addTracks', 'playlist:removeItem', 'playlist:moveItem',
@@ -15,7 +13,7 @@ const channels = new Set([
   'hifi:abxState', 'hifi:abxStart', 'hifi:abxPreview', 'hifi:abxAnswer', 'hifi:abxPause', 'hifi:abxFinish', 'hifi:abxCancel',
   'settings:get', 'settings:update', 'lyrics:resolve', 'lyrics:search', 'lyrics:preview', 'lyrics:bind', 'lyrics:import', 'lyrics:offset', 'lyrics:unbind'
 ]);
-const events = new Set(['player', 'library', 'settings', 'source', 'error', 'backend-setup', 'desktop', 'cue-discovery']);
+const events = new Set(['player', 'library', 'settings', 'source', 'error', 'desktop', 'cue-discovery']);
 function unwrapIpcResponse(response) {
   if (!response || response.ok !== true) {
     const error = new Error(response?.error || 'Application command failed');

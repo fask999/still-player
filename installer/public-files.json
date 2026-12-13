@@ -41,37 +41,16 @@
       "path": "native/desktop-media/bin/runtime-manifest.json"
     },
     {
-      "path": "src/main/backend-bootstrap.js"
-    },
-    {
       "path": "src/main/backend-job.js"
     },
     {
       "path": "src/main/backend-output-policy.json"
     },
     {
-      "path": "src/main/backend.js"
-    },
-    {
       "path": "src/main/bounded-serial-fetch.js"
     },
     {
       "path": "src/main/cue-import.js"
-    },
-    {
-      "path": "src/main/cue-inspector.js"
-    },
-    {
-      "path": "src/main/cue-playback-guard.js"
-    },
-    {
-      "path": "src/main/cue-read-lease.js"
-    },
-    {
-      "path": "src/main/dac-authorization-store.js"
-    },
-    {
-      "path": "src/main/dac-authorization.js"
     },
     {
       "path": "src/main/dac-identity.js"
@@ -104,28 +83,7 @@
       "path": "src/main/entry.js"
     },
     {
-      "path": "src/main/existing-context-scope.js"
-    },
-    {
       "path": "src/main/flac-cuesheet.js"
-    },
-    {
-      "path": "src/main/foobar-decks.js"
-    },
-    {
-      "path": "src/main/foobar-handoff.js"
-    },
-    {
-      "path": "src/main/foobar-output-connection.js"
-    },
-    {
-      "path": "src/main/foobar-session.js"
-    },
-    {
-      "path": "src/main/foobar-transport.js"
-    },
-    {
-      "path": "src/main/foobar.js"
     },
     {
       "path": "src/main/gstreamer-abx-preview.js"
@@ -197,19 +155,10 @@
       "path": "src/main/online-artwork.js"
     },
     {
-      "path": "src/main/output-release-evidence.js"
-    },
-    {
-      "path": "src/main/owned-output-handoff.js"
-    },
-    {
       "path": "src/main/playback-context.js"
     },
     {
       "path": "src/main/playback-coordinator.js"
-    },
-    {
-      "path": "src/main/player-spectrum.js"
     },
     {
       "path": "src/main/preload.js"
@@ -245,7 +194,7 @@
       "path": "src/main/smoke.js"
     },
     {
-      "path": "src/main/spectrum-client.js"
+      "path": "src/main/transport-primitives.js"
     },
     {
       "path": "src/main/window-placement.js"

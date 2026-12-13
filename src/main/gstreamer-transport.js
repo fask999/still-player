@@ -3,7 +3,7 @@
 const {ChildProcess, spawn} = require('node:child_process');
 const {randomUUID} = require('node:crypto');
 const path = require('node:path');
-const {boundedMilliseconds, errorWith} = require('./foobar-transport');
+const {boundedMilliseconds, errorWith} = require('./transport-primitives');
 
 const MAX_LINE = 65536;
 const SIGKILL_GRACE_MS = 1500;

@@ -20,64 +20,6 @@ const {createNativeCoverTransform} = require('./native-cover-transform');
 const {createDesktopIntegration, desktopWindowOptions} = require('./desktop-integration');
 const {createDesktopArtworkReader} = require('./desktop-artwork');
 const {appDataDirectory, gstreamerRuntime} = require('./gstreamer-runtime');
-function sameDacState(left, right) {
-  return Boolean(left && right && left.session === right.session && left.selectionEpoch === right.selectionEpoch &&
-    left.output.typeId === right.output.typeId && left.output.deviceId === right.output.deviceId && left.output.endpoint === right.output.endpoint);
-}
-function currentOwnedDacState(rawFoobar, backend) {
-  const state = rawFoobar.getDacAuthorizationState?.(), info = backend.getInfo();
-  return state?.session && info.owned === true && info.available === true && !info.pendingHandoff && state.session === backend.getSession?.() ? state : null;
-}
-function createDacCurrentReaders({rawFoobar, backend, coordinator, isActive}) {
-  function getCurrent() {
-    if (!isActive()) return null;
-    const state = currentOwnedDacState(rawFoobar, backend);
-    const versionScope = state && backend.getDacVersionScope?.(state.session);
-    return versionScope ? {...state, generation: coordinator.currentGeneration(), versionScope} : null;
-  }
-  return {getCurrent, async readCurrent({signal} = {}) {
-    const before = getCurrent();
-    if (!before || signal?.aborted) return null;
-    const fresh = await rawFoobar.readDacAuthorizationState({signal}), current = getCurrent();
-    return !signal?.aborted && sameDacState(before, fresh) && sameDacState(before, current) && before.generation === current.generation &&
-      JSON.stringify(before.versionScope) === JSON.stringify(current.versionScope) ? current : null;
-  }};
-}
-function createDacWindowConfirmation({dialog, getWindow, getGeneration, getSignal, isActive}) {
-  return async (preview, caller) => {
-    const window = getWindow(), signal = getSignal();
-    const current = () => !signal.aborted && isActive() && window && window === getWindow() && !window.isDestroyed() &&
-      window.webContents === caller.sender && caller.windowGeneration === getGeneration();
-    if (!current() || !['hardware-instance', 'windows-endpoint'].includes(preview?.scope)) return false;
-    const endpointOnly = preview.scope === 'windows-endpoint';
-    const labels = {'exclusive-check': '短暂申请所选 PCM 格式的独占音频流并释放',
-      'owned-exit-fallback': '交接条件满足时正常关闭 STILL 的专属播放内核'};
-    const scopeDetail = endpointOnly ? [
-      '本次授权只绑定这台电脑上当前的 Windows 音频端点。',
-      '此范围可用于缺少可确认的稳定唯一标识的设备。',
-      '换接口、端点 GUID 变化或设备重新枚举后，需要再次确认。',
-      '如果 Windows 无法区分替换后的物理设备，这项授权也无法区分。'
-    ] : [
-      '此授权绑定经核验的 USB 硬件实例和当前 Windows 音频端点。',
-      '换接口、端点 GUID 变化或设备重新枚举后，需要重新核验并确认。'
-    ];
-    const detail = [...scopeDetail, ...preview.capabilities.map(capability => labels[capability]),
-      `验证格式为 48 kHz、${preview.validationFormat.bits} 位、双声道 PCM。`, '授权期限为 30 天，可在音频设置中撤销。'].join('\n');
-    const result = await dialog.showMessageBox(window, {type: 'warning', title: endpointOnly ? 'USB DAC Windows 端点授权' : 'USB DAC 硬件实例授权',
-      message: endpointOnly ? '授权 STILL 使用这台电脑上的当前 Windows 音频端点？' : '授权 STILL 使用这台 USB 设备和当前 Windows 音频端点？',
-      detail, buttons: ['取消', '确认授权'], cancelId: 0, defaultId: 0, noLink: true, signal});
-    return Boolean(current() && result?.response === 1);
-  };
-}
-function beginCueShutdown(cueDiscovery) {
-  let closing;
-  try {closing = Promise.resolve(cueDiscovery?.close());}
-  catch (error) {closing = Promise.reject(error);}
-  // Closing invalidates discovery synchronously. Retain a failure for the
-  // shutdown waiter even when backend exit takes longer than this promise.
-  closing.catch(() => {});
-  return closing;
-}
 async function waitForShutdownServices(...services) {
   const settled = await Promise.allSettled(services), failure = settled.find(value => value.status === 'rejected');
   if (failure) throw failure.reason;
@@ -135,122 +77,17 @@ async function createOnlineArtworkIntegration({protocol, createArtworkService}) 
     return {artworkUrlFor: value => artwork.urlFor(value), closeArtwork};
   } catch (error) {await closeArtwork(); throw error;}
 }
-async function resolveFoobarDir(startDirectory, override) {
-  if (override) return path.resolve(override);
-  return path.join(path.resolve(startDirectory), 'backend', 'foobar2000');
-}
-async function initializeBackend(backend, options) {
-  try {return await backend.initialize(backend.getInfo?.().pendingHandoff ? {...options, start: false} : options);}
-  catch (error) {
-    if (requiresAbnormalStartupExit(backend, error) || requiresGracefulStartupFailure(backend)) throw error;
-    return {...backend.getInfo(), available: false, error: error.message};
-  }
-}
-function requiresAbnormalStartupExit(backend, error) {
-  const info = backend.getInfo();
-  return error?.code === 'STILL_BACKEND_STARTUP_UNCERTAIN' && error.abnormalStartupExitRequired === true &&
-    info.startupCreated === true && info.abnormalStartupExitRequired === true && info.available !== true &&
-    info.nativeReadySeen === false && info.sessionId == null && !backend.getSession?.();
-}
-function requiresGracefulStartupFailure(backend) {
-  const info = backend.getInfo();
-  return info.owned === true && info.nativeReadySeen === true;
-}
-async function prepareLocalPlaybackLifecycle({backend, foobar, bridge, isBridgeReady, onBridgeReady, getCuePlaybackRequests}, input, context) {
-  context.check();
-  const cueRequests = getCuePlaybackRequests ? await getCuePlaybackRequests(input.locations) : [];
-  context.check();
-  const paths = [...new Set([...input.locations.map(item => item.path), ...cueRequests.flatMap(request => [request.path, ...request.references])])];
-  const prepared = await backend.preparePaths({paths, deferRestart: true}); context.check();
-  const before = backend.getInfo();
-  let connected = false;
-  if (prepared.restartRequired || !before.available || !isBridgeReady()) {
-    // A retired handoff lifetime has no state or device to probe. Only the
-    // explicit local-play request below may construct its fresh replacement.
-    if (!before.pendingHandoff) {
-      await foobar.cancelPending(); context.check();
-      const current = await foobar.getState(); context.check();
-      if (current.available) {await foobar.stop(context); context.check();}
-    }
-    onBridgeReady(false);
-    const info = await backend.ensureStarted({paths, allowRestart: true, explicitLocalPlay: true, signal: context.signal}); context.check();
-    const state = await bridge.connect(info); context.check();
-    if (state.available !== true) throw new Error(state.error || '重载后的专属播放连接尚未就绪。');
-    connected = true;
-  }
-  await bridge.verifyHandoffRestore(context); context.check();
-  if (connected) onBridgeReady(true);
-}
 async function revealBeforeBackend({openWindow, initialize}) {
   await openWindow();
   // Do not adopt/await this promise: the visible UI and its quit handler must
   // remain usable throughout slow process inspection and backend startup.
   return {completion: Promise.resolve().then(initialize)};
 }
-function guardFoobarService(service, getBackendInfo) {
-  const canRead = () => {const info = getBackendInfo(); return !info.pendingHandoff && info.status !== 'standby' &&
-    ((info.verified ?? info.available) || info.readVerified === true);};
-  const canAccess = () => {const info = getBackendInfo(); return !info.pendingHandoff && info.status !== 'standby' &&
-    info.available === true && (info.verified ?? true);};
-  const offline = async () => {
-    const info = getBackendInfo();
-    return {available: false, state: 'unavailable', position: 0, duration: 0, volume: null, currentTrack: null,
-      backendReachable: false, ...(!info.pendingHandoff && info.status !== 'standby' && typeof service.outputConnection === 'function' ? {outputConnection: await service.outputConnection()} : {}),
-      error: info.error || (info.status === 'starting' ? '专属本地内核正在启动。' : '专属本地内核尚未通过进程与端口核验。')};
-  };
-  return new Proxy(service, {get(target, name) {
-    if (name === 'playbackContext') return (...args) => canRead() ? target.playbackContext(...args) :
-      Promise.resolve({status: 'unavailable', playlist: null, currentIndex: null, items: [], reason: 'backend-unavailable'});
-    if (name === 'getState') return () => canRead() ? target.getState() : offline();
-    if (name === 'audioDetails') return () => target.audioDetails({readBackend: Boolean(canRead())});
-    if (name === 'capabilities') return () => ({...target.capabilities(), ...(!canAccess() ? {playback: false, installedOrReachable: false} : {})});
-    const value = target[name];
-    if (typeof value !== 'function') return value;
-    if (['initialize', 'cancelPending', 'close', 'restoreInfo', 'on', 'off', 'disposeAfterProcessExit', 'outputConnection', 'transportStatus',
-      'getHandoffStatus', 'finishOutputHandoff', 'prepareOutputHandoff', 'releaseOutput', 'getAudioTransportStatus', 'needsColdHandoffRestore'].includes(name)) return value.bind(target);
-    if (['outputs', 'queueList', 'librarySnapshot'].includes(name)) return (...args) => {
-      if (!canRead()) return offline().then(state => {throw new Error(state.error);});
-      return value.apply(target, args);
-    };
-    return (...args) => {
-      if (!canAccess()) return offline().then(state => {throw new Error(state.error);});
-      return value.apply(target, args);
-    };
-  }});
-}
 function settleWithin(promise, milliseconds) {
   return new Promise(resolve => {
     const timer = setTimeout(() => resolve({settled: false}), milliseconds);
     Promise.resolve(promise).then(value => {clearTimeout(timer); resolve({settled: true, value});}, error => {clearTimeout(timer); resolve({settled: true, error});});
   });
-}
-async function shutdownDesktop({coordinator, foobar, backend, desktop, cueDiscovery, cuePlaybackGuard, closeServices = [], syncPromise, smokeMode = false,
-  bridgeSessionBound = true, cancelStartupRecovery = false, stopGraceMs = 500, drainTimeoutMs = 5000}) {
-  const desktopDone = desktop?.beginShutdown();
-  const cueDone = beginCueShutdown(cueDiscovery);
-  cuePlaybackGuard?.beginShutdown();
-  // Quiesce every queued write lane synchronously before coordinator cancellation.
-  const hasShutdownPermit = typeof foobar.beginShutdownWrites === 'function';
-  const shutdownWrites = hasShutdownPermit ? foobar.beginShutdownWrites() : null;
-  // Cancellation is synchronous. Never await a possibly blocked HTTP fence
-  // before giving the independently verified owned process its graceful exit.
-  const {settled: coordinatorDone} = coordinator.beginShutdown();
-  const owned = backend.getInfo().owned === true;
-  if (!smokeMode && owned) await settleWithin(Promise.resolve().then(() => {
-    if (!hasShutdownPermit) return foobar.stop(); // Compatibility for old DI stubs only.
-    if (typeof shutdownWrites?.stop !== 'function') throw new Error('专属后端未提供安全退出控制许可。');
-    return shutdownWrites.stop();
-  }), stopGraceMs);
-  let result;
-  try {result = await backend.close({cancelStartupRecovery});}
-  finally {await waitForShutdownServices(desktopDone, cueDone, cuePlaybackGuard?.close());}
-  if (result?.exitEvidence && bridgeSessionBound) foobar.markBackendExited(result.exitEvidence);
-  else if (owned && bridgeSessionBound) throw new Error('专属后端未提供经核验的退出证据；未宣称关闭成功。');
-  const drains = Promise.resolve(desktopDone).then(() => Promise.all([coordinatorDone, foobar.close(), ...closeServices.map(close => close()), Promise.resolve(syncPromise)]));
-  const outcome = await settleWithin(drains, drainTimeoutMs);
-  if (!outcome.settled) throw new Error('专属进程退出后，仍未确认所有控制与数据保存结束。窗口保留，可查看诊断后再次退出。');
-  if (outcome.error) throw outcome.error;
-  return result;
 }
 async function run({runtimeBoundary} = {}) {
   // Install synchronously before Electron import, filesystem IO or any await.
@@ -692,4 +529,4 @@ async function run({runtimeBoundary} = {}) {
   }
   } catch (error) {await handleStartupError(error);}
 }
-module.exports = {createHandlers, invokeSafely, mapPlayer, mapQueue, safeCoverPath, resolveFoobarDir, initializeBackend, requiresAbnormalStartupExit, prepareLocalPlaybackLifecycle, revealBeforeBackend, guardFoobarService, settleWithin, shutdownDesktop, shutdownStartupServices, createDesktopPlaybackCallbacks, createDacCurrentReaders, createDacWindowConfirmation, withSmokeLyricsFixture, windowSize, validateDiagnosticLayout, validateSmokePlan, runDesktopSmoke, registerApplicationSchemes, createOnlineArtworkIntegration, createLyricsTrackResolver, isTrustedApplicationSender, isApprovedPublicRequest, createPublicFetchService, run};
+module.exports = {createHandlers, invokeSafely, mapPlayer, mapQueue, safeCoverPath, revealBeforeBackend, settleWithin, shutdownStartupServices, createDesktopPlaybackCallbacks, withSmokeLyricsFixture, windowSize, validateDiagnosticLayout, validateSmokePlan, runDesktopSmoke, registerApplicationSchemes, createOnlineArtworkIntegration, createLyricsTrackResolver, isTrustedApplicationSender, isApprovedPublicRequest, createPublicFetchService, run};

@@ -6,10 +6,9 @@ const {createMediaFileReader} = require('./media-file-safety');
 const {emptySpectrum} = require('./empty-spectrum');
 const {createPlaybackCoordinator} = require('./playback-coordinator');
 const {createPlaybackContextService, canonicalPlaybackContextPath} = require('./playback-context');
-const {dataFields, readOwn} = require('./dac-identity');
 const RECOVERY_READ_CHANNELS = new Set(['app:bootstrap', 'app:window', 'app:openDataFolder', 'app:restoreInfo', 'app:exportDiagnostics',
   'app:safeOwnedExitStatus', 'source:status', 'library:list', 'settings:get', 'player:state', 'player:context', 'player:spectrum',
-  'queue:list', 'audio:outputs', 'audio:details', 'backend:setupStatus', 'desktop:status', 'dac:list']);
+  'queue:list', 'audio:outputs', 'audio:details', 'desktop:status']);
 const READ_ONLY_MESSAGE = '安全退出尚未完成；当前仅保留只读状态与诊断，播放和更改操作已关闭。请查看诊断后再次退出。';
 function commandAvailability(channel, {fatal = false, shuttingDown = false, readOnly = false} = {}, {payload, canRequestSafeOwnedExit} = {}) {
   if (fatal || shuttingDown) return {ok: false, error: '应用正在安全退出，命令已关闭。'};
@@ -263,32 +262,6 @@ function playbackLocation(track, withMetadata = false) {
   }
   return location;
 }
-function validateDacPayload(channel, payload) {
-  let result;
-  if (channel === 'dac:list') result = dataFields(payload, []);
-  if (channel === 'dac:prepare') {
-    const fields = dataFields(payload, ['scope', 'capabilities', 'validationFormat']);
-    const choices = fields?.capabilities, format = dataFields(fields?.validationFormat, ['sampleRate', 'bits', 'channels']);
-    if (['hardware-instance', 'windows-endpoint'].includes(fields?.scope) &&
-        Array.isArray(choices) && choices.length >= 1 && choices.length <= 2 && Reflect.ownKeys(choices).length === choices.length + 1 &&
-        format?.sampleRate === 48000 && [16, 24, 32].includes(format.bits) && format.channels === 2) {
-      const capabilities = Array.from({length: choices.length}, (_, index) => readOwn(choices, String(index)));
-      if (capabilities.every(value => ['exclusive-check', 'owned-exit-fallback'].includes(value)) && new Set(capabilities).size === capabilities.length) {
-        result = {scope: fields.scope, capabilities, validationFormat: format};
-      }
-    }
-  }
-  if (channel === 'dac:confirm') {
-    const fields = dataFields(payload, ['token']);
-    if (typeof fields?.token === 'string' && fields.token.length === 43 && /^[A-Za-z0-9_-]{43}$/u.test(fields.token)) result = fields;
-  }
-  if (channel === 'dac:revoke') {
-    const fields = dataFields(payload, ['authorizationId']);
-    if (typeof fields?.authorizationId === 'string' && fields.authorizationId.length === 36 && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(fields.authorizationId)) result = fields;
-  }
-  if (!result) throw new Error('DAC 授权请求无效。');
-  return result;
-}
 function hifiInput(value, fields, optional = []) {
   if (!value || (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)) {
     throw new TypeError('音频工具请求格式无效。');
@@ -350,9 +323,9 @@ async function resolveHifiAlbum(library, track, {libraryView} = {}) {
   return {members, memberIndex};
 }
 
-function createHandlers({library, localEngine, foobar, lyrics, settings, dialog, shell, dataDir, emit = () => {}, window, version, getRestoreInfo, getLibrarySnapshot, getLibraryTracks, findLibraryTrackByLocation, getPlayerTracks, getQueueTracks, getLibraryPlaylist, libraryReturnsDeltas = false, onSettingsChanged, coordinator, getBackendInfo, retryBackend, prepareLibraryPaths, prepareLocalPlayback, persistUIState = true, getRuntimeState = () => ({}), getSafeOwnedExitTarget, canRequestSafeOwnedExit, requestSafeOwnedExit,
-  libraryView, exportDiagnostics, observeDiagnosticPlayer, observeDiagnosticSources, getLyricsTrack, decorateLibrarySnapshot = value => value, decorateTrack, decorateLibraryTrack = decorateTrack, readSpectrum, spectrumSupported = false, backendSetup, dacAuthorization, hifiAnalysis, abxPreview}) {
-  const localPlayback = localEngine || foobar || {};
+function createHandlers({library, localEngine, lyrics, settings, dialog, shell, dataDir, emit = () => {}, window, version, getRestoreInfo, getLibrarySnapshot, getLibraryTracks, findLibraryTrackByLocation, getPlayerTracks, getQueueTracks, getLibraryPlaylist, libraryReturnsDeltas = false, onSettingsChanged, coordinator, getBackendInfo, retryBackend, prepareLibraryPaths, persistUIState = true, getRuntimeState = () => ({}), getSafeOwnedExitTarget, canRequestSafeOwnedExit, requestSafeOwnedExit,
+  libraryView, exportDiagnostics, observeDiagnosticPlayer, observeDiagnosticSources, getLyricsTrack, decorateLibrarySnapshot = value => value, decorateTrack, decorateLibraryTrack = decorateTrack, readSpectrum, spectrumSupported = false, hifiAnalysis, abxPreview}) {
+  const localPlayback = localEngine || {};
   const playback = coordinator || createPlaybackCoordinator({engines: {local: localPlayback}});
   const withNormalOutput = action => playback.withNormalOutput ? playback.withNormalOutput(action) : action();
   const chosenMedia = new Map();
@@ -401,14 +374,6 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
   const checkWritable = () => {
     const allowed = commandAvailability('settings:update', getRuntimeState());
     if (!allowed.ok) throw new Error(allowed.error);
-  };
-  const dac = (channel, method, payload, caller) => {
-    const input = validateDacPayload(channel, payload);
-    if (!dacAuthorization) {
-      if (channel === 'dac:list') return [];
-      throw new Error('当前运行模式不提供 USB DAC 授权。');
-    }
-    return method === 'list' ? dacAuthorization.list() : dacAuthorization[method](input, caller);
   };
   const snapshot = async () => decorateLibrarySnapshot(await (getLibrarySnapshot ? getLibrarySnapshot() : library.list()));
   const tracks = async () => getLibraryTracks ? getLibraryTracks() : (await snapshot()).tracks;
@@ -617,15 +582,6 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
     return finalizeLibraryImport('files', await library.importFiles(regularFiles, options));
   }
   const h = {
-    ...Object.fromEntries([['backend:setupStatus', 'status'], ['backend:setupBegin', 'begin'], ['backend:setupComplete', 'complete'], ['backend:setupCancel', 'cancel']].map(([channel, method]) =>
-      [channel, async p => {
-        if (Reflect.ownKeys(record(p ?? {})).length) throw new Error('首次设置不接受路径、下载地址或安装参数。');
-        if (!backendSetup) {
-          if (method === 'status') return {public: false, required: false, ready: false, state: 'not-applicable'};
-          throw new Error('此安装方式不提供公开安装向导。');
-        }
-        return backendSetup[method]();
-      }])),
     'app:safeOwnedExitStatus': async p => {
       validateSafeOwnedExitPayload(p);
       return typeof getSafeOwnedExitTarget === 'function' ? getSafeOwnedExitTarget() : {available: false, refused: true,
@@ -641,10 +597,10 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
       const lyricsState = await lyrics?.initialize?.();
       return {library: await snapshot(), player: await player(), settings: settings.get(), ...sources,
         ...(lyricsState?.warning ? {lyricsWarning: '歌词状态只读，已保留原文件。暂时无法保存绑定和偏移。'} : {}),
-        capabilities: {engine: localEngine ? 'GStreamer' : 'foobar2000', transport: localEngine ? 'owned-stdio' : 'Beefweb', nativeDialogs: true,
+        capabilities: {...(localEngine ? {engine: 'GStreamer', transport: 'owned-stdio'} : {}), nativeDialogs: true,
           ...(typeof localPlayback.capabilities === 'function' ? await localPlayback.capabilities() : {}),
           persistUIState, exportDiagnostics: persistUIState && typeof exportDiagnostics === 'function', externalLyrics: true,
-          spectrum: spectrumSupported === true, dacAuthorization: Boolean(dacAuthorization) && persistUIState && !getRuntimeState().readOnly},
+          spectrum: spectrumSupported === true},
         safeOwnedExit: {label: '安全退出遗留后台', ...await h['app:safeOwnedExitStatus']({})}, version};
     },
     'source:status': sourceStatus,
@@ -704,9 +660,8 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
     }),
     'player:state': player,
     'player:play': mutatePlayer(async p => {
-      const source = p.source ?? 'local';
+      const {source = 'local'} = p;
       if (source !== 'local') throw new Error('Invalid playback source');
-      if (backendSetup && backendSetup.status().ready !== true) throw new Error('使用本地音乐播放前，请先完成内核首次设置；连接后在音频设置选择带名称的具体共享设备。');
       if (Object.hasOwn(p, 'selectionToken')) {
         const value = key => Object.getOwnPropertyDescriptor(p, key)?.value;
         const selectionToken = value('selectionToken'), index = value('itemIndex'), generation = value('generation');
@@ -750,7 +705,7 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
         catch { skippedCount++; }
       }
       return {locations: playable, startIndex, ...(localEngine && playlistName ? {playlistName} : {})};
-      }, beforeStart: prepareLocalPlayback}).then(value => ({...value, skippedCount}));
+      }}).then(value => ({...value, skippedCount}));
     }),
     'player:context': async p => {
       const input = record(p), source = Object.getOwnPropertyDescriptor(input, 'source')?.value;
@@ -912,10 +867,6 @@ function createHandlers({library, localEngine, foobar, lyrics, settings, dialog,
     'hifi:abxFinish': p => needAbx().finish(hifiUuid(hifiInput(p, ['sessionId']).sessionId)),
     'hifi:abxCancel': p => needAbx().cancel(hifiUuid(hifiInput(p, ['sessionId']).sessionId)),
     'audio:details': () => localPlayback.audioDetails(),
-    'dac:list': p => dac('dac:list', 'list', p),
-    'dac:prepare': (p, caller) => dac('dac:prepare', 'prepare', p, caller),
-    'dac:confirm': (p, caller) => dac('dac:confirm', 'confirm', p, caller),
-    'dac:revoke': p => dac('dac:revoke', 'revoke', p),
     'settings:get': () => settings.get(),
     'settings:update': async p => { const value = await settings.update(record(p.patch)); onSettingsChanged?.(value); emit('settings', value); return value; },
     'lyrics:resolve': p => lyrics.resolve({trackId: string(p.trackId), force: p.force === true}),
