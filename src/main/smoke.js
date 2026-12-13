@@ -34,17 +34,17 @@ function withSmokeLyricsFixture(handlers, {enabled, smokeMode, track} = {}) {
     'lyrics:resolve': async p => {if (p.trackId !== track.id) throw new Error('测试歌词仅适用于当前测试曲目。'); return structuredClone(document);},
     'lyrics:search': async () => ({results: [], source: 'smoke-fixture', status: 'not-found', simulatedUIFixture: true, fixtureLabel})};
 }
-const SMOKE_READ_CHANNELS = new Set(['app:bootstrap', 'app:restoreInfo', 'source:status', 'source:select', 'apple:status', 'apple:library', 'apple:search', 'library:list', 'player:state', 'player:context', 'player:spectrum', 'queue:list', 'audio:outputs', 'audio:details', 'settings:get', 'desktop:status', 'dac:list', 'lyrics:resolve', 'lyrics:search', 'lyrics:preview']);
+const SMOKE_READ_CHANNELS = new Set(['app:bootstrap', 'app:restoreInfo', 'source:status', 'library:list', 'player:state', 'player:context', 'player:spectrum', 'queue:list', 'audio:outputs', 'audio:details', 'settings:get', 'desktop:status', 'lyrics:resolve', 'lyrics:search', 'lyrics:preview']);
 const DEFAULT_SMOKE_PLAN = [
   {action: 'click', selector: '[data-view="library"]'},
-  {action: 'assert', selector: '#pageTitle', text: '曲目库'}, {action: 'screenshot', name: '01-library'},
-  {action: 'click', selector: '[data-view="albums"]'}, {action: 'assert', selector: '#pageTitle', text: '专辑'}, {action: 'screenshot', name: '02-albums'},
+  {action: 'assert', selector: '[data-view="library"][aria-current="page"]', text: '曲目'}, {action: 'screenshot', name: '01-library'},
+  {action: 'click', selector: '[data-view="albums"]'}, {action: 'assert', selector: '[data-view="albums"][aria-current="page"]', text: '专辑'}, {action: 'screenshot', name: '02-albums'},
   {action: 'click', selector: '[data-view="artists"]'}, {action: 'screenshot', name: '03-artists'},
   {action: 'click', selector: '[data-view="playlists"]'}, {action: 'screenshot', name: '04-playlists'},
   {action: 'click', selector: '[data-view="library"]'}, {action: 'fill', selector: '#search', value: 'STILL smoke search'},
   {action: 'screenshot', name: '05-search'}, {action: 'fill', selector: '#search', value: ''},
-  {action: 'click', selector: '#queueButton'}, {action: 'wait', ms: 1000}, {action: 'assert', selector: '#dialog[open]'},
-  {action: 'screenshot', name: '06-queue'}, {action: 'click', selector: '#closeDialog'},
+  {action: 'click', selector: '#footerQueueButton'}, {action: 'wait', ms: 1000}, {action: 'assert', selector: '#stillDrawer:not([hidden]) #drawerTabQueue[aria-selected="true"]'},
+  {action: 'screenshot', name: '06-queue'}, {action: 'click', selector: '#drawerClose'},
   {action: 'click', selector: '#audioButton'}, {action: 'wait', ms: 1500}, {action: 'assert', selector: '#dialog[open]'},
   {action: 'screenshot', name: '07-settings'}, {action: 'click', selector: '#closeDialog'},
   {action: 'click', selector: '#nowTitle', optional: true}, {action: 'wait', ms: 200}, {action: 'screenshot', name: '08-now-playing-entry'},
@@ -69,9 +69,10 @@ function validateSmokePlan(plan) {
     return {...step};
   });
 }
-async function runDesktopSmoke({mainWindow, dataDir, version, getState, getActualState, simulatedUIFixture = false, diagnostics, plan = DEFAULT_SMOKE_PLAN}) {
+async function runDesktopSmoke({mainWindow, dataDir, version, getState, getActualState, simulatedUIFixture = false, diagnostics, getDiagnostics, plan = DEFAULT_SMOKE_PLAN}) {
+  const readDiagnostics = () => typeof getDiagnostics === 'function' ? getDiagnostics() : (Array.isArray(diagnostics) ? diagnostics : []);
   const productMinimumWindow = mainWindow.getMinimumSize();
-  const report = {started: true, version, simulatedUIFixture, productMinimumWindow, sandbox: true, contextIsolation: true, readOnlyIPC: true, steps: [], screenshots: [], diagnostics};
+  const report = {started: true, version, simulatedUIFixture, productMinimumWindow, sandbox: true, contextIsolation: true, readOnlyIPC: true, steps: [], screenshots: [], diagnostics: readDiagnostics()};
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const execute = source => mainWindow.webContents.executeJavaScript(source);
   const capture = async name => {
@@ -120,27 +121,6 @@ async function runDesktopSmoke({mainWindow, dataDir, version, getState, getActua
     })()`);
     if (report.bridge.nodeExposed || !report.bridge.bridgeReady) throw new Error('Renderer isolation or preload bridge failed');
     await capture('00-startup');
-    const beforeBrowsing = await getState();
-    const selectBrowseSource = async source => {
-      await execute(`document.getElementById(${JSON.stringify(source === 'apple' ? 'sourceApple' : 'sourceLocal')}).click()`);
-      const deadline = Date.now() + 5000;
-      while (await execute(`window.StillApp.state.browseSource !== ${JSON.stringify(source)}`)) {
-        if (Date.now() > deadline) throw new Error('Browsing source did not update');
-        await pause(50);
-      }
-      const selected = await execute(`window.still.invoke('source:status')`);
-      if (selected.selectedSource !== source) throw new Error('Browsing source IPC did not agree with the DOM');
-    };
-    await selectBrowseSource('apple'); await pause(100); await capture('00-apple-source');
-    const whileAppleBrowsing = await getState();
-    await selectBrowseSource('local'); await pause(100); await capture('00-local-source');
-    const afterBrowsing = await getState();
-    const playbackIdentity = state => JSON.stringify({generation: state.generation, source: state.source, state: state.state,
-      currentTrackId: state.currentTrackId || null, path: state.currentTrack?.path || null, subsong: state.currentTrack?.subsong ?? null});
-    report.sourceBrowsing = {before: beforeBrowsing, whileAppleBrowsing, after: afterBrowsing,
-      unchanged: playbackIdentity(beforeBrowsing) === playbackIdentity(whileAppleBrowsing) && playbackIdentity(beforeBrowsing) === playbackIdentity(afterBrowsing),
-      activePlaybackObserved: !simulatedUIFixture && beforeBrowsing.available === true && ['playing', 'paused'].includes(beforeBrowsing.state)};
-    if (!report.sourceBrowsing.unchanged) throw new Error('Browsing source changed actual playback state or generation');
     for (const step of validateSmokePlan(plan)) {
       if (step.action === 'wait') await pause(step.ms);
       else if (step.action === 'resize') {
@@ -179,8 +159,9 @@ async function runDesktopSmoke({mainWindow, dataDir, version, getState, getActua
     report.player = await getState();
     if (getActualState) report.actualPlayer = await getActualState();
     await capture('desktop-smoke');
-    report.passed = !diagnostics.some(item => item.level === 'error') && !report.dom.missingImages.length && !report.screenshots.some(item => item.horizontalOverflow);
-  } catch (error) {report.error = error.message; report.passed = false; await capture('desktop-smoke-failed').catch(() => {});}
+    report.diagnostics = readDiagnostics();
+    report.passed = !report.diagnostics.some(item => item.level === 'error') && !report.dom.missingImages.length && !report.screenshots.some(item => item.horizontalOverflow);
+  } catch (error) {report.diagnostics = readDiagnostics(); report.error = error.message; report.passed = false; await capture('desktop-smoke-failed').catch(() => {});}
   report.completedAt = new Date().toISOString();
   await fs.writeFile(path.join(dataDir, 'desktop-smoke.json'), JSON.stringify(report, null, 2));
   return report;

@@ -3,8 +3,9 @@
 STILL · 静室是一款面向 **Windows x64** 与 **Ubuntu x64** 的独立本地 Hi-Fi 桌面音乐播放器。基于原生 **GStreamer** 播放与离线分析引擎，配合 **Acoustic Gallery 2.0** 界面，在安静克制的唱片库、可视化信号路径与音频实验室之间专注本地无损聆听。
 
 > **当前发布概览**
-> - **最新预发布（推荐体验）**：[`installers-1.1.3-preview.2`](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.2) — **STILL 1.1.3（Acoustic Gallery 2.0 + GStreamer 原生 Hi-Fi 引擎 + 真 20Hz 实时频谱）**，提供 Windows x64 与 Ubuntu x64 安装包。
-> - **历史稳定版（旧架构）**：[`v1.1.2`](https://github.com/fask999/still-player/releases/tag/v1.1.2) — 对应当前 `main` 分支历史源码基线的旧版 Windows（foobar2000 + Apple Music）发布包。
+> - **当前源码：1.2.0**。本次更新拆分 GStreamer 协议与 ABX 预览模块，移除已退役的旧 foobar2000 播放后端及相关授权模块，并将播放协调与主进程收敛为纯本地 GStreamer 生命周期。此版本仅更新源码，不替换下列安装包。
+> - **最新预发布（推荐体验）**：[`installers-1.1.3-preview.3`](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.3) — **STILL 1.1.3（Acoustic Gallery 2.0 + GStreamer 原生 Hi-Fi 引擎 + 真 20Hz 实时频谱）**，提供 Windows x64 与 Ubuntu x64 安装包。
+> - **历史稳定版（旧架构）**：[`v1.1.2`](https://github.com/fask999/still-player/releases/tag/v1.1.2) — 旧版 Windows（foobar2000 + Apple Music）发布包。
 
 ![STILL 本地唱片库界面](docs/images/library.png)
 
@@ -14,7 +15,7 @@ STILL · 静室是一款面向 **Windows x64** 与 **Ubuntu x64** 的独立本�
 
 ## 下载与安装（STILL 1.1.3 预发布）
 
-前往 [STILL 1.1.3 — Acoustic Gallery 2.0 Releases 页面](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.2) 下载对应平台安装包及 `SHA256SUMS.txt` 校验文件：
+前往 [STILL 1.1.3 — Acoustic Gallery 2.0 Releases 页面](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.3) 下载对应平台安装包及 `SHA256SUMS.txt` 校验文件：
 
 ### Windows x64（Windows 10 / 11）
 
@@ -55,23 +56,27 @@ STILL · 静室是一款面向 **Windows x64** 与 **Ubuntu x64** 的独立本�
 ## 音频输出与测量边界说明
 
 - **信号路径读回**：信号路径页分别展示解码 PCM、应用级处理（SRC / 响度）、数字音量/TPDF 抖动及驱动打开时的端点格式（WASAPI2 独占或 ALSA 硬件参数）。系统共享混音后的实际格式以及 DAC 硬件锁相/模拟端表现需以独立测量为准。
-- **代码审查与下一版安装包进度**：`installers-1.1.3-preview.2` 已通过 202 项随包自动化测试、无头浏览器 8 种横/竖屏视口审计及全量安装介质校验。近期针对 Windows 安装版的专项代码审查发现 7 项缺陷（ABX 零作答展示、插播队列过期删除令牌、外部文件 ABX 采样率换算、逐帧对比默认 ABX 选段上限、窗口拖放导入、不兼容样本对比展示、降低数字音量后 Bit-Perfect 指示灯误亮），上述 7 项均已在本地源码完成修复并新增 13 项回归测试（全量递归测试 `215/233` 通过、`0` 失败、`18` 项外置语料/隔离夹具跳过），将于下一版安装包发布中合入。
 
-## 源码分支与开发说明
+## 源码与开发
 
-当前仓库 `main` 分支源码树仍停留在 `v1.1.2` 基线（含旧版 Windows foobar2000 集成文档与脚手架），`1.1.3` GStreamer 预览包对应的精确提交与上游源归档请参见 [`installers-1.1.3-preview.1`](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.1)。
+本分支保存 STILL 1.2.0 源码。本次源码更新精简了播放架构：拆分 GStreamer 协议、ABX 预览与曲目格式模块，移除已退役的旧 foobar2000 后端及相关授权模块，`playback-coordinator.js` 与 `main.js` 收敛为纯本地播放协调与生命周期，现有音质与界面行为保持不变，也不替换 1.1.3 预发布安装包。1.1.3 预发布安装包对应的源码见 [`244f7c06b1b38986c4ba5b5a534137d6837337e4`](https://github.com/fask999/still-player/commit/244f7c06b1b38986c4ba5b5a534137d6837337e4)。
 
-在 `main` 分支干净检出中进行源码检查需要 Node.js 24 或更新版本以及 npm：
+现有安装包的下载、校验值和源码出处以各自发布页为准。此分支的变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+
+从仓库根目录执行检查。需要 Node.js 24 或更新版本。
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund
-npm run lint
 npm test
+npm run lint
 npm run build
 ```
 
-- 桌面运行与集成文档：[开发文档](docs/build-and-integration.md) · [安装版说明](docs/public-installer.md) · [测试说明](docs/testing.md) · [用户指南（v1.1.2）](docs/public-user-guide.md)
-- 历史稳定版 `v1.1.2`（Windows + foobar2000 + Apple Music）说明与下载见 [`v1.1.2` Releases 页面](https://github.com/fask999/still-player/releases/tag/v1.1.2)。
+`npm run build` 校验版本、入口依赖、渲染资源、安装清单及清单关联的原生组件摘要，不生成安装包。干净检出时，须额外提供音频运行时、离线语料或原生夹具的测试会标记为跳过。1.1.3 预览安装包的验证见 [安装包验证记录](https://github.com/fask999/still-player/actions/runs/47598386139)。
+
+遇到不支持的版本或损坏的文件时，曲库或歌词状态会进入只读模式，不再自动清空重建。请先退出应用并备份原文件，再使用兼容版本或从可靠备份恢复。只有明确需要清空活动曲库时才使用 `--reset-library`，该选项会先备份并校验原库，不会重置歌词。
+
+原生编译与 Linux 打包步骤见 [GStreamer 本地播放指南](docs/gstreamer-playback.md)。
 
 ## 第三方组件与许可
 

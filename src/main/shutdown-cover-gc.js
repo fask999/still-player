@@ -60,8 +60,9 @@ function createShutdownCoverGc({library, record = () => {}, budgetMs = 250, maxD
 }
 
 function retainedPlayerCoverUrls(player) {
-  const url = player?.currentTrack?.coverUrl;
-  return typeof url === 'string' && url ? [url] : [];
+  const track = player?.currentTrack;
+  if (!track || typeof track !== 'object') return [];
+  return [...new Set([track.coverUrl, track.coverThumbnailUrl, track.coverLargeUrl].filter(url => typeof url === 'string' && url))];
 }
 
 module.exports = {createShutdownCoverGc, retainedPlayerCoverUrls};

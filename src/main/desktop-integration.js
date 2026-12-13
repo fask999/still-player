@@ -72,7 +72,7 @@ function createDesktopIntegration({window, screen, settings, powerSaveBlocker, g
       return {shown: Boolean(window && !window.isDestroyed())};
     }
     const current = await readCurrent(), currentPlayer = current.player;
-    if (!['local', 'apple'].includes(currentPlayer?.source) || !Number.isSafeInteger(currentPlayer.generation)) throw changed();
+    if (currentPlayer?.source !== 'local' || !Number.isSafeInteger(currentPlayer.generation)) throw changed();
     if (expected && (expected.source !== currentPlayer.source || expected.generation !== currentPlayer.generation || !media.isCurrentSession(expected.sessionId))) throw changed();
     const playbackOccurrence = expected?.playbackOccurrence;
     if (playbackOccurrence !== undefined && playbackOccurrence !== currentPlayer.playbackOccurrence) throw changed();
@@ -93,8 +93,8 @@ function createDesktopIntegration({window, screen, settings, powerSaveBlocker, g
     const currentPlayer = current.player;
     if (!Number.isSafeInteger(currentPlayer?.generation) || currentPlayer.available !== true || currentPlayer.stale === true || currentPlayer.controlUncertain === true ||
         Array.isArray(currentPlayer.conflictingSources)) throw changed();
-    const source = ['local', 'apple'].includes(currentPlayer.source) ? currentPlayer.source :
-      ['local', 'apple'].includes(currentPlayer.lastSource) ? currentPlayer.lastSource : null;
+    const source = currentPlayer.source === 'local' ? 'local' :
+      currentPlayer.lastSource === 'local' ? 'local' : null;
     // A stopped DTO with no source history cannot establish that an owned
     // backend has exited or released output. Never infer a release or engine.
     if (!source || typeof stopAndRelease !== 'function') throw new Error('Controlled stop-and-release unavailable');
@@ -124,8 +124,9 @@ function createDesktopIntegration({window, screen, settings, powerSaveBlocker, g
     // Invalidate every pending timer/media command synchronously, before any
     // backend drain or disk flush can await. The power request ends here too.
     shuttingDown = true; sleepTimer.dispose(); power.dispose(); shortcuts.dispose();
+    const placementFlush = (async () => placement?.flush())();
     const mediaClose = media.dispose().catch(() => report('STILL_DESKTOP_MEDIA_CLOSE'));
-    shutdownWork = Promise.resolve().then(async () => {await placement?.flush(); placement?.dispose(); await mediaClose;});
+    shutdownWork = Promise.resolve().then(async () => {await placementFlush; placement?.dispose(); await mediaClose;});
     return shutdownWork;
   }
   return {

@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "distribution": "public",
+  "userDataDirectory": "STILL",
+  "backendBootstrapManifest": "manifests/public-backend.json"
+}

@@ -26,6 +26,13 @@ The current lock pins Electron **45.1.0** and `music-metadata` **12.3.2**. A pac
 
 The current production dependency closure declares MIT for thirteen packages and BSD-3-Clause for `ieee754`. Preserve each dependency's actual copyright and complete license text when packaging it. `music-metadata` carries `LICENSE.txt`. `@tokenizer/token` **0.3.0** embeds its complete MIT notice, Copyright (c) 2020 Borewit, in `README.md`; retain that notice even though the package has no separate LICENSE file. Refer to `package-lock.json` for exact package versions. The final installer must carry the notices matching its actual dependency payload.
 
+## GStreamer 1.28.9 and corresponding source
+
+The Windows x64 distribution uses separate GStreamer, GLib, FFmpeg and plugin DLLs. Keep the full notices under `resources/gstreamer/win32-x64/share/licenses` and the corresponding source index under `share/sources`. Setup and the matching corresponding-source tarball are available together from the public release. The tarball includes the exact vendor source inputs, build recipes and patches, modified WASAPI2 sources with their build scripts, and the matching source inputs for Electron's shared FFmpeg library. Users retain their applicable rights to copy, modify, replace and debug the LGPL components. [GStreamer redistribution and rebuild instructions](docs/gstreamer-redistribution.md)
+
+
+The runtime also carries the three unmodified Microsoft Visual C++ 2022 x64 CRT DLLs listed in [the runtime lock](installer/gstreamer-runtime.json). The Microsoft redistributable terms apply. [Microsoft Visual Studio redistribution](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution)
+
 ## Generated background artwork
 
 `src/renderer/assets/moonlit-lake-v1.png` is recorded as a scenic image generated with the built-in image generation tool from a text prompt, without account material or an application screenshot. Its recorded SHA-256 and provenance are in [asset-provenance.json](docs/asset-provenance.json). This is generated project artwork, rather than a bundled stock photograph or font. Preserve truthful provenance; no project-wide code license or guarantee of exclusive copyright is inferred from generation.

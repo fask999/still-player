@@ -26,7 +26,6 @@ function isApprovedPublicRequest(input) {
   if (url.hostname === 'musicbrainz.org') return url.pathname === '/ws/2/release/' &&
     queryKeys(['query', 'fmt', 'limit']) && url.searchParams.get('fmt') === 'json';
   if (url.search) return false;
-  if (/^is[1-5]-ssl\.mzstatic\.com$/.test(url.hostname)) return /^\/image\/thumb\/(?:[A-Za-z0-9._~-]+\/)+512x512(?:bb)?\.(?:jpe?g|png)$/.test(url.pathname);
   const uuid = '[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}';
   if (url.hostname === 'coverartarchive.org') return new RegExp(`^/release/${uuid}/front-500$`).test(url.pathname);
   const prefix = url.hostname === 'archive.org' ? '/download' : /^ia[0-9]{6,12}\.(?:us|eu)\.archive\.org$/.test(url.hostname) ? '/[0-9]{1,2}/items' : null;
@@ -34,7 +33,7 @@ function isApprovedPublicRequest(input) {
 }
 function createPublicFetchService({session}) {
   // A fresh, non-persistent partition uses Chromium's system-proxy network
-  // stack without sharing the renderer or official Apple account session.
+  // stack without sharing the renderer session.
   const publicSession = session.fromPartition(`still-public-${randomUUID()}`, {cache: false});
   let closed = false, closing;
   const failure = code => Object.assign(new Error({PUBLIC_FETCH_CLOSED: '公共网络服务已关闭。',

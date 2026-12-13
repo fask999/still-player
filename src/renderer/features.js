@@ -1,46 +1,47 @@
 'use strict';
 
 (() => {
-  (window.StillModules ||= []).push({name: 'features', create({app, timeline, glass}) {
+  (window.StillModules ||= []).push({name: 'features', create({app, timeline, glass, extensions = {}}) {
   const {state, $, node, icon, button, clean, time, invoke, notify, openDialog, closeDialog} = app;
   let lyricDocument = null, lyricTrackId = null, lyricDialogTrack = null, lyricRevision = 0, searchRevision = 0, dialogRevision = 0;
-  let follow = true, activeLine = -1, renderedLines = [], frame = null, anchorTime = 0, anchorPosition = 0;
-  let lastArt = null, lastArtTrack = null, savedContentScroll = 0, savedAppleScroll = 0, coverMotion = null;
+  let follow = true, activeLine = -1, renderedLines = [], visibleRenderedLines = [], markedProximity = [], frame = null, lyricTimer = null, anchorTime = 0, anchorPosition = 0;
+  let lastArt = null, lastArtTrack = null, lastImmersiveTextIdentity = null, savedBrowseScroll = 0, coverMotion = null, textMotions = [];
   let layoutFollowPending = false;
   let contactSequence = 0, pendingContact = null, contactRunning = false;
   const offsetWrites = new Map(), settingsSections = new Map();
+  let cachedLocalOutputLabel = '';
+  let lastSourceOutputName = '';
+  const lifecycleController = typeof AbortController === 'function' ? new AbortController() : null;
+  const listenerOptions = lifecycleController ? {signal: lifecycleController.signal} : undefined;
+  const passiveListenerOptions = lifecycleController ? {passive: true, signal: lifecycleController.signal} : {passive: true};
   const reducedMotionMedia = window.matchMedia?.('(prefers-reduced-motion: reduce)');
   const cancelCoverMotion = () => { coverMotion?.cancel(); coverMotion = null; };
-  const motionPreferenceChanged = () => { if (motionReduced()) cancelCoverMotion(); };
+  const cancelTextMotion = () => { for (const motion of textMotions) motion?.cancel?.(); textMotions = []; };
+  const motionPreferenceChanged = () => { if (motionReduced()) { cancelCoverMotion(); cancelTextMotion(); } };
+  const onVisibilityChange = () => syncLyricFrame();
   reducedMotionMedia?.addEventListener?.('change', motionPreferenceChanged);
-  window.addEventListener?.('beforeunload', () => reducedMotionMedia?.removeEventListener?.('change', motionPreferenceChanged), {once: true});
+  document.addEventListener?.('visibilitychange', onVisibilityChange, listenerOptions);
 
   function currentTrack() {
-    if ((state.player.source || state.player.lastSource) === 'apple') return state.player.currentTrack || null;
     const stored = app.getTrack(state.player.currentTrackId);
     if (stored && state.player.currentTrack) return {...state.player.currentTrack, ...stored};
     return stored || state.player.currentTrack || null;
   }
   function currentTrackId() {
-    if ((state.player.source || state.player.lastSource) === 'apple') {
-      const track = state.player.currentTrack;
-      if (state.capabilities.externalLyrics !== true || state.player.source !== 'apple' || typeof track?.id !== 'string' || !track.id.trim() || typeof track.title !== 'string' || !track.title.trim() || typeof track.artist !== 'string' || !track.artist.trim()) return null;
-      return `apple:${track.type === 'library-songs' ? 'library-songs' : 'songs'}:${track.id}`;
-    }
     return state.player.currentTrackId || currentTrack()?.id || null;
   }
   function sameTrack(id) { return !!id && currentTrackId() === id; }
   function motionReduced() { return !!state.settings.appearance?.reducedMotion || !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches; }
   function now() { return window.performance?.now ? window.performance.now() : Date.now(); }
-  function position() {
-    const elapsed = state.player.available && state.player.state === 'playing' ? Math.min(2, Math.max(0, (now() - anchorTime) / 1000)) : 0;
-    const value = Math.max(0, anchorPosition + elapsed), duration = Number(state.player.duration);
+  function position(player = state.player) {
+    const elapsed = player?.available && player.state === 'playing' ? Math.min(2, Math.max(0, (now() - anchorTime) / 1000)) : 0;
+    const value = Math.max(0, anchorPosition + elapsed), duration = Number(player?.duration);
     return Number.isFinite(duration) && duration > 0 ? Math.min(value, duration) : value;
   }
   function setDialog(title, body, options = {}) { lyricDialogTrack = null; dialogRevision++; openDialog(title, body, options); return dialogRevision; }
   const settingsBackOptions = () => $('dialog').open && $('dialogTitle').textContent === '音频与设置' ? {onBack: () => showAudioSettings(activeSettingsTab)} : {};
   function paragraph(text, className = 'dialog-note') { return node('p', className, text); }
-  function section(title) { const wrap = node('section', 'dialog-section'); wrap.append(node('h3', '', title)); return wrap; }
+  function section(title, ...children) { const wrap = node('section', 'dialog-section'); wrap.append(node('h3', '', title), ...children); return wrap; }
   function action(text, callback, iconName, disabled = false) {
     const result = button(text, 'menu-action', callback, iconName);
     result.disabled = disabled;
@@ -49,89 +50,185 @@
   function writeAction(text, callback, iconName, disabled = false) { return app.markLibraryWrite(action(text, callback, iconName, disabled), disabled); }
   function writeButton(...args) { return app.markLibraryWrite(button(...args)); }
   function updateLibrary(result) { if (result) app.applyLibrary(result); }
-  function resetDialog() { lyricDialogTrack = null; dialogRevision++; searchRevision++; closeDialog(); }
+  function resetDialog() { lyricDialogTrack = null; syncDialogTiming = null; dialogRevision++; searchRevision++; closeDialog(); }
   $('dialog').addEventListener('close', () => {
     if ($('dialog').open) return;
-    lyricDialogTrack = null; dialogRevision++; searchRevision++;
+    lyricDialogTrack = null; syncDialogTiming = null; dialogRevision++; searchRevision++;
     stashSettingsControls();
-  });
+  }, listenerOptions);
 
   function trackActions(parent, track, originalIndex, entries, detail) {
-    const menu = button('', 'row-action', () => openTrackMenu(track, originalIndex, detail), 'more');
+    const menu = button('', 'row-action', event => openTrackMenu(track, originalIndex, detail, event.currentTarget), 'more');
     menu.setAttribute('aria-label', `曲目操作：${clean(track.title, '未知标题')}`);
     menu.title = '曲目操作';
     parent.append(menu);
   }
   function playlistActions(parent, list) {
-    const menu = button('', 'row-action', () => openPlaylistMenu(list.id), 'more');
+    const menu = button('', 'row-action', event => openPlaylistMenu(list.id, event.currentTarget), 'more');
     menu.setAttribute('aria-label', `列表操作：${clean(list.name, '未命名播放列表')}`);
     menu.title = '列表操作'; parent.append(menu);
   }
-  function openTrackMenu(track, originalIndex, detail) {
-    const body = node('div'), menu = node('div', 'menu-list');
+  function openTrackMenu(track, originalIndex, detail, anchor = null) {
     const originalOrder = detail?.type === 'playlist' ? [...(app.playlists().find(item => item.id === detail.id)?.trackIds || [])] : null;
-    let owner;
+    const writable = app.libraryWritable();
     function orderStillCurrent() {
       const current = app.playlists().find(item => item.id === detail?.id)?.trackIds || [];
       if (originalOrder && current.length === originalOrder.length && current.every((id, index) => id === originalOrder[index])) return true;
-      if (owner === dialogRevision) resetDialog();
       notify('播放列表已改变，请重新选择曲目。');
       return false;
     }
-    body.append(paragraph(`${clean(track.title, '未知标题')} · ${clean(track.artist, '未知艺术家')}`), menu);
-    menu.append(action('加入本地临时队列', async () => {
-      const result = await invoke('queue:add', {trackIds: [track.id]});
-      if (result) { if (owner === dialogRevision) resetDialog(); notify('已加入临时队列。'); }
-    }, 'queue', !app.localAvailable() || track.valid === false || track.supported === false));
-    menu.append(writeAction('添加到播放列表', () => choosePlaylist(track), 'playlist', track.valid === false));
+    const items = [
+      {
+        label: '加入本地临时队列', icon: 'queue',
+        disabled: !app.localAvailable() || track.valid === false || track.supported === false,
+        run: async () => {
+          const result = await invoke('queue:add', {trackIds: [track.id]});
+          if (result) {
+            void extensions.drawer?.refreshQueue?.();
+            notify('已加入临时队列。');
+          }
+        }
+      },
+      {
+        label: '添加到播放列表', icon: 'playlist',
+        disabled: !writable || track.valid === false,
+        run: () => choosePlaylist(track)
+      }
+    ];
     if (detail?.type === 'playlist') {
       const list = app.playlists().find(item => item.id === detail.id), length = list?.trackIds?.length || 0;
-      menu.append(writeAction('在原列表中上移', async () => {
-        if (!orderStillCurrent()) return;
-        const result = await invoke('playlist:moveItem', {id: detail.id, fromIndex: originalIndex, toIndex: originalIndex - 1});
-        if (result) { updateLibrary(result); if (owner === dialogRevision) resetDialog(); if (state.sort !== 'order') notify('已调整原列表顺序；选择“原始顺序”查看。'); }
-      }, 'up', originalIndex <= 0));
-      menu.append(writeAction('在原列表中下移', async () => {
-        if (!orderStillCurrent()) return;
-        const result = await invoke('playlist:moveItem', {id: detail.id, fromIndex: originalIndex, toIndex: originalIndex + 1});
-        if (result) { updateLibrary(result); if (owner === dialogRevision) resetDialog(); if (state.sort !== 'order') notify('已调整原列表顺序；选择“原始顺序”查看。'); }
-      }, 'down', originalIndex >= length - 1));
-      menu.append(writeAction('从此列表移除这一项', async () => {
-        if (!orderStillCurrent()) return;
-        const result = await invoke('playlist:removeItem', {id: detail.id, index: originalIndex});
-        if (result) { updateLibrary(result); if (owner === dialogRevision) resetDialog(); }
-      }, 'trash'));
+      items.push(
+        {
+          label: '在原列表中上移', icon: 'up',
+          disabled: !writable || originalIndex <= 0,
+          run: async () => {
+            if (!orderStillCurrent()) return;
+            const result = await invoke('playlist:moveItem', {id: detail.id, fromIndex: originalIndex, toIndex: originalIndex - 1});
+            if (result) { updateLibrary(result); if (state.sort !== 'order') notify('已调整原列表顺序；选择“原始顺序”查看。'); }
+          }
+        },
+        {
+          label: '在原列表中下移', icon: 'down',
+          disabled: !writable || originalIndex >= length - 1,
+          run: async () => {
+            if (!orderStillCurrent()) return;
+            const result = await invoke('playlist:moveItem', {id: detail.id, fromIndex: originalIndex, toIndex: originalIndex + 1});
+            if (result) { updateLibrary(result); if (state.sort !== 'order') notify('已调整原列表顺序；选择“原始顺序”查看。'); }
+          }
+        },
+        {
+          label: '从此列表移除这一项', icon: 'trash', danger: true,
+          disabled: !writable,
+          run: async () => {
+            if (!orderStillCurrent()) return;
+            const result = await invoke('playlist:removeItem', {id: detail.id, index: originalIndex});
+            if (result) updateLibrary(result);
+          }
+        }
+      );
     }
-    menu.append(action('在文件夹中显示', async () => {
-      const result = await invoke('library:reveal', {id: track.id});
-      if (result !== null && owner === dialogRevision) resetDialog();
-    }, 'folder', track.valid === false));
-    menu.append(writeAction('从曲目库移除', () => confirmRemoveTrack(track), 'trash'));
-    owner = setDialog('曲目操作', body);
+    items.push(
+      {
+        label: '查看技术规格', icon: 'status',
+        dividerBefore: detail?.type === 'playlist',
+        run: () => extensions.drawer?.inspectTrack?.(track, anchor)
+      },
+      {
+        label: '在音频实验室分析', icon: 'lab',
+        disabled: track.valid === false || track.supported === false,
+        run: () => {
+          app.setView?.('lab');
+          extensions.hifiLab?.analyzeTrack?.(track);
+        }
+      },
+      {
+        label: '设为对比样本 A', icon: 'signal',
+        disabled: track.valid === false || track.supported === false,
+        run: () => {
+          app.setView?.('lab');
+          extensions.hifiLab?.assignTrackSample?.('a', track);
+        }
+      },
+      {
+        label: '设为对比样本 B', icon: 'signal',
+        disabled: track.valid === false || track.supported === false,
+        run: () => {
+          app.setView?.('lab');
+          extensions.hifiLab?.assignTrackSample?.('b', track);
+        }
+      },
+      {
+        label: '在文件夹中显示', icon: 'folder',
+        disabled: track.valid === false, dividerBefore: true,
+        run: async () => { await invoke('library:reveal', {id: track.id}); }
+      },
+      {
+        label: '从曲目库移除', icon: 'trash', danger: true,
+        disabled: !writable,
+        run: () => confirmRemoveTrack(track)
+      }
+    );
+    app.openContextMenu({title: clean(track.title, '未知标题'), actions: items, anchor});
   }
-  function choosePlaylist(track) {
+  function validTrackIds(trackIds) {
+    return [...new Set((Array.isArray(trackIds) ? trackIds : []).filter(id => typeof id === 'string' && id))];
+  }
+  function choosePlaylistForTracks(trackIds, label) {
+    const ids = validTrackIds(trackIds);
+    if (!ids.length) { notify('没有可添加到播放列表的曲目。'); return; }
     const body = node('div');
     let owner;
-    body.append(paragraph(`将“${clean(track.title, '未知标题')}”添加到：`));
+    body.append(paragraph(`将“${clean(label, `${ids.length} 首曲目`)}”添加到：`));
     const lists = app.playlists(), menu = node('div', 'menu-list'), roving = []; body.append(menu);
     if (!lists.length) body.append(paragraph('还没有播放列表。请先新建一个列表。'));
-    for (const list of lists) { const entry = writeAction(clean(list.name, '未命名播放列表'), async () => {
-      const result = await invoke('playlist:addTracks', {id: list.id, trackIds: [track.id]});
-      if (result) { updateLibrary(result); if (owner === dialogRevision) resetDialog(); notify('已添加到播放列表。'); }
-    }, 'playlist'); menu.append(entry); roving.push({key: list.id, controls: [entry]}); }
+    for (const list of lists) {
+      const entry = writeAction(clean(list.name, '未命名播放列表'), async () => {
+        const result = await invoke('playlist:addTracks', {id: list.id, trackIds: ids});
+        if (result) {
+          updateLibrary(result);
+          if (owner === dialogRevision) resetDialog();
+          notify(ids.length === 1 ? '已添加到播放列表。' : `已将 ${ids.length} 首曲目添加到播放列表。`);
+        }
+      }, 'playlist');
+      menu.append(entry); roving.push({key: list.id, controls: [entry]});
+    }
     owner = setDialog('添加到播放列表', body);
     app.configureRoving(menu, roving, null, 'dialog', '选择播放列表');
   }
-  function confirmRemoveTrack(track) {
+  function choosePlaylist(track) {
+    if (!track) return;
+    choosePlaylistForTracks([track.id], clean(track.title, '未知标题'));
+  }
+  function confirmRemoveTracks(trackList, {onRemoved} = {}) {
+    const list = (Array.isArray(trackList) ? trackList : []).filter(Boolean);
+    const ids = [...new Set(list.map(t => typeof t === 'string' ? t : t.id).filter(Boolean))];
+    if (!ids.length) return;
     const body = node('div');
     let owner;
-    body.append(paragraph(`从 STILL 曲目库移除“${clean(track.title, '未知标题')}”？这不会删除音频文件。`));
+    const message = ids.length === 1
+      ? `从 STILL 曲目库移除“${clean(list[0]?.title, '未知标题')}”？这不会删除音频文件。`
+      : `从 STILL 曲目库移除所选的 ${ids.length} 首曲目？这不会删除音频文件。`;
+    body.append(paragraph(message));
     const actions = node('div', 'dialog-actions');
     actions.append(button('取消', 'button', resetDialog), writeButton('移除', 'button danger', async () => {
-      const result = await invoke('library:remove', {ids: [track.id]});
-      if (result) { updateLibrary(result); if (owner === dialogRevision) resetDialog(); }
+      const result = await invoke('library:remove', {ids});
+      if (result) { updateLibrary(result); onRemoved?.(); if (owner === dialogRevision) resetDialog(); }
     }));
     body.append(actions); owner = setDialog('移除曲目', body);
+  }
+  function confirmRemoveTrack(track) {
+    if (!track) return;
+    confirmRemoveTracks([track]);
+  }
+  async function addTracksToQueue(trackIds) {
+    const ids = validTrackIds(trackIds);
+    if (!ids.length) return null;
+    const result = await invoke('queue:add', {trackIds: ids});
+    if (result) {
+      void extensions.drawer?.refreshQueue?.();
+      notify(ids.length === 1 ? '已加入临时队列。' : `已将 ${ids.length} 首曲目加入临时队列。`);
+    }
+    return result;
   }
   function playlistNameDialog(list) {
     const body = node('div'), row = node('div', 'dialog-row'), label = node('label', '', '列表名称'), input = node('input');
@@ -145,30 +242,75 @@
       const result = list ? await invoke('playlist:rename', {id: list.id, name}) : await invoke('playlist:create', {name});
       if (result) { updateLibrary(result); if (owner === dialogRevision) resetDialog(); }
     };
-    input.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); save(); } });
-    actions.append(button('取消', 'button', resetDialog), writeButton(list ? '保存' : '新建', 'button primary', save));
+    const saveBtn = writeButton(list ? '保存' : '新建', 'button primary', save);
+    input.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); saveBtn.click(); } });
+    actions.append(button('取消', 'button', resetDialog), saveBtn);
     body.append(row, actions); owner = setDialog(list ? '重命名列表' : '新建播放列表', body); input.focus();
   }
-  function openPlaylistMenu(id) {
+  function confirmDeletePlaylist(list) {
+    if (!list) return;
+    const confirmation = node('div');
+    let owner;
+    confirmation.append(paragraph(`删除 STILL 中的“${clean(list.name, '未命名播放列表')}”？${list.source === 'foobar2000' ? '原始列表不会被删除。' : '曲目文件不会被删除。'}`));
+    const actions = node('div', 'dialog-actions');
+    actions.append(button('取消', 'button', resetDialog), writeButton('删除列表', 'button danger', async () => {
+      const result = await invoke('playlist:delete', {id: list.id});
+      if (result) { updateLibrary(result); if (owner === dialogRevision) resetDialog(); }
+    }));
+    confirmation.append(actions); owner = setDialog('删除列表', confirmation);
+  }
+  function openPlaylistMenu(id, anchor = null) {
     const list = app.playlists().find(item => item.id === id);
     if (!list) return;
-    const body = node('div'), menu = node('div', 'menu-list');
-    body.append(paragraph(clean(list.name, '未命名播放列表')), menu);
-    menu.append(writeAction('重命名', () => playlistNameDialog(list), 'edit'));
-    menu.append(writeAction('删除列表', () => {
-      const confirmation = node('div');
-      let owner;
-      confirmation.append(paragraph(`删除 STILL 中的“${clean(list.name, '未命名播放列表')}”？${list.source === 'foobar2000' ? '原始列表不会被删除。' : '曲目文件不会被删除。'}`));
-      const actions = node('div', 'dialog-actions');
-      actions.append(button('取消', 'button', resetDialog), writeButton('删除列表', 'button danger', async () => {
-        const result = await invoke('playlist:delete', {id: list.id});
-        if (result) { updateLibrary(result); if (owner === dialogRevision) resetDialog(); }
-      }));
-      confirmation.append(actions); owner = setDialog('删除列表', confirmation);
-    }, 'trash'));
-    setDialog('列表操作', body);
+    const writable = app.libraryWritable();
+    app.openContextMenu({
+      title: clean(list.name, '未命名播放列表'),
+      actions: [
+        {label: '重命名', icon: 'edit', disabled: !writable, run: () => playlistNameDialog(list)},
+        {label: '删除列表', icon: 'trash', danger: true, disabled: !writable, run: () => confirmDeletePlaylist(list)}
+      ],
+      anchor
+    });
   }
-  $('createPlaylist').addEventListener('click', () => playlistNameDialog(null));
+  function openCollectionMenu({title, tracks = [], detail = null, onPlay = null, canPlay = null, anchor = null} = {}) {
+    const ordered = Array.isArray(tracks) ? tracks.filter(Boolean) : [];
+    const playableIds = ordered.filter(t => t.valid !== false && t.supported !== false && t.id).map(t => t.id);
+    const validIds = ordered.filter(t => t.valid !== false && t.id).map(t => t.id);
+    const menuTitle = clean(title, '合集');
+    const writable = app.libraryWritable();
+    const actions = [
+      {label: '播放', icon: 'play', disabled: (typeof canPlay === 'boolean' ? !canPlay : !app.localAvailable()) || !playableIds.length || typeof onPlay !== 'function', run: () => onPlay()},
+      {label: '全部加入临时队列', icon: 'queue', disabled: !app.localAvailable() || !playableIds.length, run: () => addTracksToQueue(playableIds)},
+      {label: '全部添加到播放列表…', icon: 'playlist', disabled: !writable || !validIds.length, run: () => choosePlaylistForTracks(validIds, menuTitle)}
+    ];
+    if (detail?.type === 'playlist') {
+      const list = app.playlists().find(item => item.id === detail.id);
+      if (list) {
+        actions.push(
+          {label: '重命名', icon: 'edit', dividerBefore: true, disabled: !writable, run: () => playlistNameDialog(list)},
+          {label: '删除列表', icon: 'trash', danger: true, disabled: !writable, run: () => confirmDeletePlaylist(list)}
+        );
+      }
+    }
+    app.openContextMenu({title: menuTitle, actions, anchor});
+  }
+  function openMultiTrackMenu(selectedTracks = [], {anchor = null, onDone = null} = {}) {
+    const list = (Array.isArray(selectedTracks) ? selectedTracks : []).filter(Boolean);
+    if (!list.length) return;
+    const playableIds = list.filter(t => t.valid !== false && t.supported !== false && t.id).map(t => t.id);
+    const validIds = list.filter(t => t.valid !== false && t.id).map(t => t.id);
+    const writable = app.libraryWritable();
+    app.openContextMenu({
+      title: `已选 ${list.length} 首曲目`,
+      anchor,
+      actions: [
+        {label: '全部加入临时队列', icon: 'queue', disabled: !app.localAvailable() || !playableIds.length, run: async () => { const r = await addTracksToQueue(playableIds); if (r) onDone?.(); }},
+        {label: '全部添加到播放列表…', icon: 'playlist', disabled: !writable || !validIds.length, run: () => choosePlaylistForTracks(validIds, `已选 ${validIds.length} 首曲目`)},
+        {label: '从曲目库移除', icon: 'trash', danger: true, dividerBefore: true, disabled: !writable, run: () => confirmRemoveTracks(list, {onRemoved: onDone})}
+      ]
+    });
+  }
+  $('createPlaylist').addEventListener('click', () => playlistNameDialog(null), listenerOptions);
 
   async function showQueue() {
     const body = node('div'); body.append(paragraph('正在读取队列…'));
@@ -198,7 +340,10 @@
           renderQueue(body, latest, token, isCurrent); notify('队列已改变，请重新选择要移除的曲目。'); return;
         }
         const result = await invoke('queue:remove', {index: item.index ?? index, selectionToken: latest.selectionToken});
-        if (result) renderQueue(body, result, token, isCurrent);
+        if (result) {
+          void extensions.drawer?.refreshQueue?.();
+          renderQueue(body, result, token, isCurrent);
+        }
       }, 'close');
       remove.title = '从队列移除'; remove.setAttribute('aria-label', `从队列移除 ${clean(item.title, '未知标题')}`);
       row.append(copy, remove); body.append(row);
@@ -207,19 +352,38 @@
       const actions = node('div', 'dialog-actions');
       actions.append(button('清空队列', 'button', async () => {
         const result = await invoke('queue:clear');
-        if (result) renderQueue(body, result, token, isCurrent);
+        if (result) {
+          void extensions.drawer?.refreshQueue?.();
+          renderQueue(body, result, token, isCurrent);
+        }
       }));
       body.append(actions);
     }
   }
-  $('queueButton').addEventListener('click', showQueue);
+  $('queueButton').addEventListener('click', showQueue, listenerOptions);
 
-  let contextRevision = 0, currentPlaybackContext = null, contextKey = '', contextReadAt = 0, contextLoading = false, renderedContextSignature = '', contextFocus = null;
-  function playbackContextKey() { const p = state.player; return ['local', 'apple'].includes(p.source) ? `${p.source}:${p.currentTrackId || p.currentTrack?.id || ''}:${p.generation ?? ''}` : ''; }
+  const CONTEXT_REVALIDATE_MS = 10000, CONTEXT_LEGACY_MS = 2000;
+  const CONTEXT_RETRY_DELAYS = [100, 250, 500, 1000, 1000];
+  const CONTEXT_RETRY_REASONS = new Set(['context-busy', 'context-changed', 'context-timeout']);
+  let contextRevision = 0, currentPlaybackContext = null, contextKey = '', lastContextOccurrence = null;
+  let contextLoading = false, contextTimer = null;
+  const contextReads = new Set();
+  let renderedContextSignature = '', renderedContext = null, contextFocus = null, lastLockedContextAnchor = '';
+  const renderedContextRows = new Map();
+  let markedContextRow = null, markedContextStatus = null, markedContextState = '';
+  function playbackContextKey(player = state.player) {
+    const list = player.source === 'local' ? player.playbackList : null;
+    return player.source === 'local' ? JSON.stringify([app.browseTrackKey(player), player.generation, list?.id, list?.index,
+      player.available === true, player.stale === true, player.playbackOrder?.id]) : '';
+  }
   function canSelectLocalContext(result) {
-    return result?.source === 'local' && state.player.source === 'local' && state.player.available === true && result.capabilities?.select === true &&
+    return result?.source === 'local' && state.player.source === 'local' && state.player.available === true && state.player.stale !== true &&
+      result.capabilities?.select === true &&
       typeof result.selectionToken === 'string' && result.selectionToken.length > 0 && Number.isSafeInteger(result.generation) &&
       result.generation >= 0 && result.generation === state.player.generation;
+  }
+  function canSelectContext(result) {
+    return canSelectLocalContext(result);
   }
   function rememberContextFocus(body) {
     const active = document.activeElement;
@@ -235,37 +399,84 @@
   async function selectContextItem(body, row, result, item) {
     const latest = currentPlaybackContext, key = playbackContextKey();
     if (!state.immersive || body.hidden || row.parentElement !== body || !key || key !== contextKey || app.isPlaybackPending() ||
-        !canSelectLocalContext(latest) || result.generation !== latest.generation || result.contextId !== latest.contextId ||
+        !canSelectContext(latest) || result.generation !== latest.generation || result.contextId !== latest.contextId ||
         result.selectionToken !== latest.selectionToken) return;
     await app.playRequest(row, {source: 'local', selectionToken: result.selectionToken, itemIndex: item.index, generation: result.generation});
     if (state.immersive && !body.hidden && key === playbackContextKey() && !contextLoading && !app.isPlaybackPending()) void loadPlaybackContext(false);
   }
-  function renderPlaybackContext(body, result) {
+  function paintContextOccurrence(body, index, occurrence, {forceLock = false, instant = false} = {}) {
+    const entry = renderedContextRows.get(index), row = entry?.element || null;
+    const status = row && ['playing', 'paused'].includes(state.player.state) ? state.player.state : '';
+    if (row !== markedContextRow || status !== markedContextState) {
+      markedContextRow?.classList.remove('current');
+      markedContextRow?.removeAttribute('aria-current');
+      markedContextStatus?.remove();
+      markedContextRow = row; markedContextState = status; markedContextStatus = null;
+      if (row) {
+        row.classList.add('current'); row.setAttribute('aria-current', 'true');
+        if (status) {
+          const playing = status === 'playing';
+          markedContextStatus = node('span', 'context-status');
+          markedContextStatus.append(icon(playing ? 'still' : 'pause'), node('span', 'sr-only', playing ? '正在播放' : '已暂停'));
+          row.append(markedContextStatus);
+        }
+      }
+    }
+    const anchor = entry ? JSON.stringify([renderedContext?.source, renderedContext?.playlist?.id, index, entry.trackId, occurrence]) : '';
+    if (anchor && (forceLock || anchor !== lastLockedContextAnchor) &&
+        app.scrollTrackIntoView(body, row, !instant && Boolean(lastLockedContextAnchor))) lastLockedContextAnchor = anchor;
+  }
+  function localOccurrenceProof(player) {
+    const occurrence = player.playbackOccurrence, list = player.playbackList;
+    return player.source === 'local' && player.available === true && player.stale !== true && typeof occurrence === 'string' &&
+      /^[0-9a-f]{64}$/.test(occurrence) && typeof list?.id === 'string' && list.id && Number.isSafeInteger(list.index) && list.index >= 0 &&
+      Number.isSafeInteger(player.generation) && player.generation >= 0 ? occurrence : null;
+  }
+  function paintLocalPlayerOccurrence(body, player) {
+    const list = player.playbackList, id = player.currentTrackId || player.currentTrack?.id;
+    const occurrence = localOccurrenceProof(player);
+    if (body.hidden || !occurrence || renderedContext?.source !== 'local' ||
+        renderedContext.generation !== player.generation || renderedContext.playlist?.id !== list.id) return;
+    // Player status can identify an occurrence in the cached rows. Selection and neighbors still use the verified context.
+    const current = renderedContext.currentIndex === list.index && renderedContext.playbackOccurrence === occurrence;
+    const index = current || (id && renderedContextRows.get(list.index)?.trackId === id) ? list.index : null;
+    paintContextOccurrence(body, index, occurrence);
+  }
+  function renderPlaybackContext(body, result, {forceLock = false, instant = false} = {}) {
     const items = Array.isArray(result?.items) ? result.items.filter(item => item && typeof item === 'object') : [];
-    const selectable = canSelectLocalContext(result);
-    const resultStatus = $('contextResultStatus'), count = result?.status === 'ready' ? `当前播放列表，${items.length} 首` : '当前播放列表暂不可用';
+    const selectable = canSelectContext(result);
+    const ready = result?.status === 'ready';
+    const resultStatus = $('contextResultStatus'), count = ready && Number.isSafeInteger(result.total) && Number.isSafeInteger(result.offset) ?
+      `当前播放列表，${result.total} 首，显示第 ${result.offset + 1} 至 ${result.offset + items.length} 首` :
+      ready ? `当前播放列表，${items.length} 首` : '当前播放列表暂不可用';
     if (resultStatus.textContent !== count) resultStatus.textContent = count;
-    const signature = JSON.stringify([result?.source, result?.status, result?.contextId, result?.generation, result?.currentIndex, result?.playlist?.name,
-      result?.selectionToken, selectable, state.player.state, items.map(item => [item.key, item.index, item.title, item.artist, item.coverUrl, item.playable])]);
-    if (signature === renderedContextSignature && body.children.length) return;
+    const signature = JSON.stringify([result?.source, result?.status, result?.contextId, result?.generation, result?.playlist?.name,
+      result?.selectionToken, selectable, items.map(item => [item.key, item.index, item.trackId, item.title, item.artist, item.coverUrl, item.playable])]);
+    renderedContext = ready ? result : null;
+    if (signature === renderedContextSignature && body.children.length) {
+      paintContextOccurrence(body, result?.currentIndex, result?.playbackOccurrence, {forceLock, instant});
+      return;
+    }
     renderedContextSignature = signature; const scroll = body.scrollTop;
+    renderedContextRows.clear(); paintContextOccurrence(body, null);
     rememberContextFocus(body);
     app.clearContent(body);
     body.dataset.contextId = result?.contextId || '';
-    if (!result || result.status !== 'ready') {
+    if (!ready) {
+      lastLockedContextAnchor = '';
       body.append(node('p', 'context-empty', result?.status === 'unknown' ? '暂无播放列表' : '暂时无法读取'));
       body.append(button('重试', 'text-button context-retry', () => loadPlaybackContext(true), 'refresh'));
       restoreContextFocus(); return;
     }
-    if (!items.length) { body.append(node('p', 'context-empty', '列表为空')); restoreContextFocus(); return; }
+    if (!items.length) { lastLockedContextAnchor = ''; body.append(node('p', 'context-empty', '列表为空')); restoreContextFocus(); return; }
     let focusedRow;
+    const rows = [];
     for (const item of items) {
-      const current = Number.isInteger(result.currentIndex) && item.index === result.currentIndex;
       const canPlay = selectable && item.playable === true && Number.isSafeInteger(item.index) && item.index >= 0;
-      const row = node(canPlay ? 'button' : 'div', `context-row${current ? ' current' : ''}`);
+      const row = node(canPlay ? 'button' : 'div', 'context-row');
       row.dataset.key = String(item.key || '');
       row.dataset.index = String(item.index ?? '');
-      if (current) row.setAttribute('aria-current', 'true');
+      if (Number.isSafeInteger(item.index)) renderedContextRows.set(item.index, {element: row, trackId: item.trackId});
       if (canPlay) {
         row.type = 'button';
         row.addEventListener('click', () => selectContextItem(body, row, result, item));
@@ -274,50 +485,132 @@
       const art = node('span', 'track-cover context-cover'), title = node('span', 'context-title', clean(item.title, '未知标题'));
       app.cover(art, item.coverUrl); title.title = [clean(item.title, '未知标题'), item.artist].filter(Boolean).join(' · ');
       row.append(art, title);
-      if (current && ['playing', 'paused'].includes(state.player.state)) {
-        const playing = state.player.state === 'playing';
-        const status = node('span', 'context-status');
-        status.append(icon(playing ? 'still' : 'pause'), node('span', 'sr-only', playing ? '正在播放' : '已暂停'));
-        row.append(status);
-      }
-      body.append(row);
+      rows.push(row);
     }
+    if (typeof document.createDocumentFragment === 'function') {
+      const fragment = document.createDocumentFragment();
+      fragment.append(...rows);
+      body.append(fragment);
+    } else body.append(...rows);
     body.scrollTop = scroll;
+    paintContextOccurrence(body, result.currentIndex, result.playbackOccurrence, {forceLock, instant});
     restoreContextFocus(focusedRow);
   }
-  async function loadPlaybackContext(clearFirst = true) {
+  function showContextLoading(body, source) {
+    if (body.hidden || renderedContext?.source === source) return;
+    renderedContextSignature = ''; renderedContext = null; lastLockedContextAnchor = '';
+    renderedContextRows.clear(); paintContextOccurrence(body, null);
+    rememberContextFocus(body);
+    app.clearContent(body, node('p', 'context-empty', '读取中…'));
+  }
+  function clearContextTimer() {
+    if (contextTimer !== null) { clearTimeout(contextTimer); contextTimer = null; }
+  }
+  function scheduleContextRead(delay, attempt = 0) {
+    const token = contextRevision;
+    contextTimer = setTimeout(() => {
+      contextTimer = null;
+      if (token !== contextRevision || !state.immersive || contextKey !== playbackContextKey()) return;
+      if (app.isPlaybackPending()) scheduleContextRead(CONTEXT_LEGACY_MS, attempt);
+      else void loadPlaybackContext(false, attempt);
+    }, delay);
+  }
+  function followConfirmedContext(result) {
+    if (!Number.isSafeInteger(result.currentIndex)) return;
+    const item = Array.isArray(result.items) ? result.items.find(entry => entry?.index === result.currentIndex) : null;
+    const occurrence = {index: result.currentIndex, playlist: result.playlist?.id, proof: result.playbackOccurrence, trackId: item?.trackId};
+    // Keep the last confirmed occurrence through transient failures for legacy backends.
+    const previous = lastContextOccurrence;
+    lastContextOccurrence = occurrence;
+    if (!previous) return;
+    const compareTrack = previous.proof && occurrence.proof ? 'proof' : 'trackId';
+    if (previous.index !== occurrence.index || ['playlist', compareTrack].some(field =>
+      previous[field] && occurrence[field] && previous[field] !== occurrence[field])) {
+      app.cancelSeekPreview(); follow = true; renderLyrics();
+    }
+  }
+  async function loadPlaybackContext(clearFirst = true, attempt = 0) {
+    if (!state.immersive) return;
+    clearContextTimer();
     const source = state.player.source, body = $('cabinQueueBody');
     const key = playbackContextKey(), token = ++contextRevision;
-    contextKey = key; contextReadAt = now(); contextLoading = true;
+    contextKey = key; contextLoading = Boolean(key);
     if (clearFirst) { currentPlaybackContext = null; glass?.contextChanged(null); }
-    if (!key) { contextLoading = false; if (!body.hidden) renderPlaybackContext(body, {status: 'unknown'}); return; }
-    if (clearFirst && !body.hidden) { renderedContextSignature = ''; rememberContextFocus(body); app.clearContent(body, node('p', 'context-empty', '读取中…')); }
-    const isCurrent = () => token === contextRevision && state.immersive && key === playbackContextKey();
-    const result = await invoke('player:context', {source}, {quiet: true, isCurrent});
-    if (!isCurrent()) return;
-    contextLoading = false;
-    const generationMatches = !Number.isInteger(result?.generation) || !Number.isInteger(state.player.generation) || result.generation === state.player.generation;
-    const valid = result?.source === source && generationMatches ? result : null;
-    const previousContext = currentPlaybackContext;
-    if (previousContext && valid?.status === 'ready' && previousContext.source === valid.source && Number.isInteger(previousContext.currentIndex) && Number.isInteger(valid.currentIndex) && (previousContext.currentIndex !== valid.currentIndex || (previousContext.playlist?.id != null && valid.playlist?.id != null && previousContext.playlist.id !== valid.playlist.id))) {
-      app.cancelSeekPreview(); follow = true; if (state.immersive) renderLyrics();
+    if (!key) {
+      lastContextOccurrence = null; lastLockedContextAnchor = '';
+      if (!body.hidden) renderPlaybackContext(body, {status: 'unknown'});
+      return;
     }
+    if (clearFirst) showContextLoading(body, source);
+    if (contextReads.has(source)) return;
+    contextReads.add(source);
+    const isCurrent = () => token === contextRevision && state.immersive && key === playbackContextKey();
+    const result = await invoke('player:context', {source}, {quiet: true, isCurrent}).finally(() => contextReads.delete(source));
+    if (!isCurrent()) {
+      if (state.immersive && contextLoading && state.player.source === source) void loadPlaybackContext(false);
+      return;
+    }
+    const player = state.player;
+    const generationMatches = !Number.isInteger(result?.generation) || !Number.isInteger(player.generation) || result.generation === player.generation;
+    const list = player.playbackList;
+    const listMatches = source !== 'local' || !list?.id || !result?.playlist?.id || (result.playlist.id === list.id &&
+      (!Number.isSafeInteger(list.index) || !Number.isSafeInteger(result.currentIndex) || result.currentIndex === list.index));
+    const occurrenceMatches = source === 'local' ? !result?.playbackOccurrence || !player.playbackOccurrence || result.playbackOccurrence === player.playbackOccurrence :
+      !Number.isSafeInteger(result?.currentIndex) || !Number.isSafeInteger(player.queuePosition) || result.currentIndex === player.queuePosition;
+    const matches = generationMatches && listMatches && occurrenceMatches;
+    const retryable = result?.source === source && (!matches || CONTEXT_RETRY_REASONS.has(result.reason));
+    if (retryable) {
+      if (currentPlaybackContext) { currentPlaybackContext = null; glass?.contextChanged(null); }
+      if (attempt < CONTEXT_RETRY_DELAYS.length) {
+        scheduleContextRead(CONTEXT_RETRY_DELAYS[attempt], attempt + 1);
+        return;
+      }
+      if (renderedContext?.source === source) {
+        contextLoading = false;
+        $('contextResultStatus').textContent = '正在确认当前播放列表';
+        scheduleContextRead(CONTEXT_REVALIDATE_MS, attempt);
+        return;
+      }
+    }
+    contextLoading = false;
+    const valid = result?.source === source && matches ? result : null;
     currentPlaybackContext = valid?.status === 'ready' ? valid : null;
+    if (currentPlaybackContext) followConfirmedContext(currentPlaybackContext);
     glass?.contextChanged(currentPlaybackContext);
     if (!body.hidden) renderPlaybackContext(body, valid);
+    const proof = localOccurrenceProof(player);
+    const legacy = source === 'local' && player.available === true && (!proof || (currentPlaybackContext &&
+      (proof !== valid.playbackOccurrence || valid.playlist?.id !== list.id || valid.currentIndex !== list.index || valid.generation !== player.generation)));
+    const delay = !retryable && legacy ? CONTEXT_LEGACY_MS : CONTEXT_REVALIDATE_MS;
+    scheduleContextRead(delay, currentPlaybackContext ? 0 : CONTEXT_RETRY_DELAYS.length);
   }
-  function selectCabin(playlist) {
-    $('cabinLyrics').classList.toggle('active', !playlist); $('cabinLyrics').setAttribute('aria-pressed', String(!playlist));
-    $('cabinQueue').classList.toggle('active', playlist); $('cabinQueue').setAttribute('aria-pressed', String(playlist));
-    $('lyricsColumn').hidden = playlist; $('cabinQueueBody').hidden = !playlist;
+  function selectCabin(target) {
+    const mode = target === true ? 'queue' : target === false ? 'lyrics' : (['lyrics', 'queue', 'acoustic'].includes(target) ? target : 'lyrics');
+    const isLyrics = mode === 'lyrics', isQueue = mode === 'queue', isAcoustic = mode === 'acoustic';
+    $('cabinLyrics')?.classList.toggle('active', isLyrics); $('cabinLyrics')?.setAttribute('aria-pressed', String(isLyrics));
+    $('cabinQueue')?.classList.toggle('active', isQueue); $('cabinQueue')?.setAttribute('aria-pressed', String(isQueue));
+    $('cabinAcoustic')?.classList.toggle('active', isAcoustic); $('cabinAcoustic')?.setAttribute('aria-pressed', String(isAcoustic));
+    $('lyricsColumn').hidden = !isLyrics;
+    $('cabinQueueBody').hidden = !isQueue;
+    if ($('cabinAcousticBody')) $('cabinAcousticBody').hidden = !isAcoustic;
+    if (isAcoustic) extensions.acousticStage?.mount?.();
+    else extensions.acousticStage?.unmount?.();
     syncLyricFrame();
-    if (!playlist) { contextFocus = null; paintLyrics(); return; }
-    if (currentPlaybackContext) renderPlaybackContext($('cabinQueueBody'), currentPlaybackContext);
-    else { renderedContextSignature = ''; app.clearContent($('cabinQueueBody'), node('p', 'context-empty', '读取中…')); }
-    if (!contextLoading) void loadPlaybackContext(!currentPlaybackContext);
+    if (isLyrics) { contextFocus = null; paintLyrics(); return; }
+    if (isAcoustic) return;
+    lastLockedContextAnchor = '';
+    const body = $('cabinQueueBody');
+    if (currentPlaybackContext) renderPlaybackContext(body, currentPlaybackContext, {forceLock: true, instant: true});
+    else { showContextLoading(body, state.player.source); paintLocalPlayerOccurrence(body, state.player); }
+    if (!contextLoading && !currentPlaybackContext) void loadPlaybackContext(true);
   }
-  $('cabinLyrics').addEventListener('click', () => selectCabin(false));
-  $('cabinQueue').addEventListener('click', () => selectCabin(true));
+  $('cabinLyrics').addEventListener('click', () => selectCabin('lyrics'), listenerOptions);
+  $('cabinQueue').addEventListener('click', () => selectCabin('queue'), listenerOptions);
+  $('cabinAcoustic')?.addEventListener('click', () => selectCabin('acoustic'), listenerOptions);
+  $('immersiveFullscreen')?.addEventListener('click', () => {
+    if (document.fullscreenElement) void document.exitFullscreen?.()?.catch?.(() => {});
+    else void document.documentElement?.requestFullscreen?.()?.catch?.(() => {});
+  }, listenerOptions);
 
   async function settingPatch(sectionName, key, value) {
     const result = await invoke('settings:update', {patch: {[sectionName]: {[key]: value}}});
@@ -328,11 +621,13 @@
     const label = node('label', 'switch-row'), input = node('input'), text = node('span', '', labelText);
     input.type = 'checkbox'; input.checked = state.settings[sectionName]?.[key] ?? fallback;
     input.addEventListener('change', async () => {
-      if (sectionName === 'lyrics' && !input.checked && ((key === 'showOriginal' && !state.settings.lyrics?.showTranslation) || (key === 'showTranslation' && !state.settings.lyrics?.showOriginal))) {
+      const origVisible = state.settings.lyrics?.showOriginal ?? true;
+      const transVisible = state.settings.lyrics?.showTranslation ?? true;
+      if (sectionName === 'lyrics' && !input.checked && ((key === 'showOriginal' && !transVisible) || (key === 'showTranslation' && !origVisible))) {
         input.checked = true; notify('请至少保留原文或译文中的一种。'); return;
       }
       const result = await settingPatch(sectionName, key, input.checked);
-      if (!result) input.checked = !!state.settings[sectionName]?.[key];
+      if (!result) input.checked = state.settings[sectionName]?.[key] ?? fallback;
     });
     label.append(input, text); return label;
   }
@@ -429,11 +724,189 @@
       });
     }
   }
-  $('lyricsTools').addEventListener('click', showLyricSettings);
+  $('lyricsTools').addEventListener('click', showLyricSettings, listenerOptions);
 
   function detailRow(list, label, value) {
-    list.append(node('dt', '', label), node('dd', '', value || '未知'));
+    const field = node('dd', '', value || '未知');
+    list.append(node('dt', '', label), field);
+    return field;
   }
+  function setDetailText(field, value) {
+    if (field.textContent !== value) field.textContent = value;
+  }
+  function hasLocalAudio(player) {
+    return player.source === 'local' && player.available === true && ['playing', 'paused'].includes(player.state) &&
+      player.stale !== true && player.controlUncertain !== true && !player.conflictingSources?.length;
+  }
+  const signalPathModes = Object.freeze({default: '系统共享输出', 'wasapi-exclusive': 'WASAPI 独占', 'alsa-hw': 'ALSA 硬件直通'});
+  const signalRate = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 3});
+  const signalVolume = new Intl.NumberFormat('zh-CN', {style: 'percent', maximumFractionDigits: 2});
+  function describePcm(pcm) {
+    if (!pcm) return '未知';
+    const layout = pcm.containerBits === null ? '' : pcm.layout === 'interleaved' ? '交错' : pcm.layout === 'non-interleaved' ? '非交错' : '';
+    const container = pcm.containerBits === null ? '压缩源' : `${pcm.containerBits} 位容器`;
+    return [pcm.format, `${signalRate.format(pcm.sampleRate / 1000)} kHz`, `${pcm.bitsPerSample} 有效位（${container}）`,
+      `${pcm.channels} 声道`, layout].filter(Boolean).join(' · ');
+  }
+  function describeGain(submission) {
+    if (!submission) return '未知';
+    if (submission.silent && submission.gainFirst === 0 && submission.gainLast === 0) return '静音（0%）';
+    const percent = gain => gain < 1 && signalVolume.format(gain) === '100%' ? '低于 100%' : signalVolume.format(gain);
+    return submission.gainRamp ? `${percent(submission.gainFirst)} → ${percent(submission.gainLast)}` : percent(submission.gainLast);
+  }
+  function createSignalPath() {
+    const list = node('dl', 'detail-grid signal-path-grid'), status = paragraph(''), limit = paragraph('');
+    const mode = detailRow(list, '输出模式'), source = detailRow(list, '源音频'), output = detailRow(list, '应用输出 PCM');
+    const hardware = detailRow(list, '驱动端点 PCM'), precision = detailRow(list, '输出精度');
+    const volume = detailRow(list, '数字音量'), dither = detailRow(list, 'TPDF 抖动');
+    const decode = detailRow(list, '解码 PCM'), conversion = detailRow(list, '应用采样率转换');
+    const loudness = detailRow(list, '响度与真峰保护'), clipping = detailRow(list, '应用 PCM 超满幅样本');
+    const dsd = detailRow(list, 'DSD 传输');
+    const live = node('div');
+    live.setAttribute('role', 'status');
+    live.append(list, status, limit);
+    return {element: section('本地音频信号路径', live), update(player, localAudio) {
+      const path = localAudio ? player.submittedSignalPath : null;
+      const submission = path?.submission;
+      const transport = localAudio ? player.dsdTransport : null, processing = localAudio ? player.pcmProcessing : null;
+      const planned = localAudio ? player.pcmPolicy : null;
+      const decoded = localAudio ? player.signalPath?.source : null;
+      setDetailText(decode, describePcm(decoded));
+      setDetailText(conversion, processing?.srcApplied ? processing.sourceRate + ' → ' + processing.outputRate + ' Hz · GStreamer quality 10' :
+        planned?.rate?.status === 'pending-open' ? '计划待应用' :
+        decoded && decoded.sampleRate === player.signalPath?.output?.sampleRate ? '沿用解码采样率' : '未知');
+      const normalized = planned?.loudness;
+      const gain = normalized?.status === 'planned' && processing && processing.processedFrames !== '0';
+      setDetailText(loudness, gain ? [
+        normalized.mode === 'album' ? '专辑' : '曲目', normalized.gainDb.toFixed(2) + ' dB',
+        normalized.integratedLufs.toFixed(2) + ' LUFS', normalized.inputTruePeakDbtp.toFixed(2) + ' dBTP 输入',
+        normalized.truePeakDbtp.toFixed(2) + ' dBTP 上限'
+      ].join(' · ') : normalized?.status === 'pending-measurement' ? '待测量 · 单位增益' : '关闭或未知');
+      setDetailText(clipping, processing ? processing.outputOverFullScaleSamples : '未知');
+      setDetailText(dsd, transport ? [transport.source, transport.bitRate + ' bit/s',
+        transport.route === 'dop' ? 'DoP · ' + transport.endpointRate + ' Hz · ' + transport.validBits + '/' + transport.containerBits + ' bit' :
+          '原生 ASIO · ' + transport.callbackBufferFrames + ' 采样/回调',
+        transport.submissions === '0' ? '等待首次提交' : '已提交 ' + transport.submissions + ' 包'].join(' · ') : '未启用');
+      list.hidden = !localAudio;
+      status.hidden = Boolean(path || transport);
+      limit.hidden = !(path || transport);
+      setDetailText(status, !localAudio ? '播放本地曲目后显示实时 PCM 信息。' :
+        player.output?.mode === 'default' ? '共享输出的驱动内部处理未知。' : '当前流暂无可核对的端点提交。');
+      setDetailText(limit, '数据来自最近一次有效的驱动提交。DAC 实际接收的格式未独立测量。');
+      setDetailText(mode, transport ? transport.route === 'dop' ? '独占 DoP' : '原生 ASIO' : signalPathModes[path?.mode] || '未知');
+      setDetailText(source, describePcm(path?.source));
+      setDetailText(output, describePcm(path?.output));
+      setDetailText(hardware, describePcm(path?.hardware));
+      const loss = {none: '端点保留精度', 'integer-narrowing': '端点有效位减少',
+        'float-narrowing': '端点浮点精度降低', 'float-to-integer': '端点从浮点转换为整数'}[path?.precisionLoss];
+      const quantized = {gain: '衰减后量化', silence: '提交静音'}[submission?.quantization];
+      setDetailText(precision, [loss, quantized].filter(Boolean).join(' · ') || '未知');
+      setDetailText(volume, describeGain(submission));
+      setDetailText(dither, submission ? submission.tpdfSamples === '0' ? '未应用' : `已应用（${submission.tpdfSamples} 个声道样本）` : '未知');
+    }};
+  }
+  function createPrecisionPolicySetting(outputs, current) {
+    const row = node('div', 'dialog-row'), label = node('label', '', 'WASAPI 有效位策略'), select = node('select');
+    label.htmlFor = 'wasapiPrecisionPolicy'; select.id = label.htmlFor;
+    const labels = {preserve: '保留有效位', compatible: '必要时允许降位'};
+    for (const [value, title] of Object.entries(labels)) {
+      const option = node('option', '', title);
+      option.value = value; select.append(option);
+    }
+    let confirmed = outputs.precisionPolicy || 'preserve';
+    select.value = confirmed;
+    select.disabled = outputs.precisionPolicySupported !== true;
+    select.addEventListener('change', async () => {
+      if (outputs.precisionPolicySupported !== true || !Object.hasOwn(labels, select.value)) return;
+      select.disabled = true;
+      try {
+        const result = await invoke('audio:precisionPolicy', {precisionPolicy: select.value}, {isCurrent: current});
+        if (current() && Object.hasOwn(labels, result?.precisionPolicy)) confirmed = result.precisionPolicy;
+      } finally {
+        if (current()) { select.value = confirmed; select.disabled = false; }
+      }
+    });
+    row.append(label, select);
+    return [row, paragraph(select.disabled ? '当前本地内核未提供有效位策略设置。' :
+      '更改策略会释放当前 WASAPI 独占流，下次播放时应用。')];
+  }
+
+  function hifiSelect(title, choices, value) {
+    const row = node('label', 'dialog-row'), select = node('select');
+    row.append(node('span', '', title), select);
+    for (const [key, label] of choices) {
+      const option = node('option', '', label);
+      option.value = key;
+      select.append(option);
+    }
+    select.value = value;
+    return {row, select};
+  }
+
+  function hifiNumber(title, value, min, max, step = 1) {
+    const row = node('label', 'dialog-row'), input = node('input');
+    input.type = 'number'; input.value = value; input.min = min; input.max = max; input.step = step; input.required = true;
+    row.append(node('span', '', title), input);
+    return {row, input};
+  }
+
+  function createHifiPreferences(outputs, current) {
+    const controls = [];
+    const selected = outputs.selected, pcm = outputs.pcmPreferences;
+    async function save(payload, target) {
+      target.disabled = true;
+      try {
+        if (await invoke('audio:preferences', payload, {isCurrent: current}) && current()) {
+          notify('已保存音频设置。');
+          void showAudioSettings('audio');
+        }
+      } finally {if (current()) target.disabled = false;}
+    }
+    if (selected?.mode === 'wasapi-exclusive' && pcm && outputs.pcmProcessingSupported) {
+      const rules = pcm.rateRules.filter(rule => rule.deviceId === selected.id);
+      const first = rules[0];
+      const source = hifiNumber('解码源采样率 (Hz)', first?.sourceRate ?? 44100, 8000, 768000);
+      const target = hifiNumber('目标采样率 (Hz)', first?.targetRate ?? 48000, 8000, 768000);
+      const conversion = hifiSelect('转换策略', [['follow', '跟随源（清除规则）'], ['off', '禁用规则'], ['fixed', '固定目标采样率']], first?.mode ?? 'follow');
+      const sync = () => {target.row.hidden = conversion.select.value !== 'fixed';};
+      sync();
+      conversion.select.addEventListener('change', sync);
+      source.input.addEventListener('change', () => {
+        const rule = rules.find(item => item.sourceRate === source.input.valueAsNumber);
+        conversion.select.value = rule?.mode ?? 'follow';
+        if (rule?.targetRate) target.input.value = rule.targetRate;
+        sync();
+      });
+      const ruleList = node('ul');
+      for (const rule of rules) ruleList.append(node('li', '', rule.mode === 'fixed' ?
+        rule.sourceRate + ' → ' + rule.targetRate + ' Hz' : rule.sourceRate + ' Hz · 已禁用'));
+      controls.push(section('当前设备的采样率规则', source.row, conversion.row, target.row,
+        button('保存采样率规则', 'button', event => {
+          const mode = conversion.select.value;
+          if (!source.input.reportValidity() || (mode === 'fixed' && !target.input.reportValidity())) return;
+          void save({rateRule: {deviceId: selected.id, sourceRate: source.input.valueAsNumber, mode,
+            ...(mode === 'fixed' && {targetRate: target.input.valueAsNumber})}}, event.currentTarget);
+        }), ...(rules.length ? [ruleList] : [])));
+      const loudness = hifiSelect('响度整平', [['off', '关闭'], ['track', '按曲目'], ['album', '按专辑']], pcm.loudness.mode);
+      const lufs = hifiNumber('目标响度 (LUFS)', pcm.loudness.targetLufs, -80, -5, 0.1);
+      const peak = hifiNumber('真峰上限 (dBTP)', pcm.loudness.truePeakDbtp, -20, 0, 0.1);
+      controls.push(section('响度与真峰', loudness.row, lufs.row, peak.row, button('保存响度设置', 'button', event => {
+        if (lufs.input.reportValidity() && peak.input.reportValidity())
+          void save({loudness: {mode: loudness.select.value, targetLufs: lufs.input.valueAsNumber,
+            truePeakDbtp: peak.input.valueAsNumber}}, event.currentTarget);
+      })));
+    }
+    if (outputs.dsdTransportSupported && selected?.mode === 'wasapi-exclusive') {
+      const choices = [['off', '关闭'], ...(outputs.verifiedDsdModes || []).map(mode =>
+        [mode, mode === 'dop' ? 'WASAPI 独占 DoP' : '匹配驱动原生 ASIO'])];
+      const dsd = hifiSelect('DSD 输出', choices, choices.some(([mode]) => mode === outputs.dsdMode) ? outputs.dsdMode : 'off');
+      controls.push(choices.length === 1
+        ? section('DSD 输出', paragraph('当前设备没有已核验的 DoP 载波或匹配的原生 ASIO 驱动。'))
+        : section('DSD 输出', dsd.row, button('保存 DSD 路线', 'button', event => void save({dsdMode: dsd.select.value}, event.currentTarget))));
+    }
+    return controls;
+  }
+
   function validContact(value) {
     if (!value) return true;
     if (value.length > 200 || /[\u0000-\u0020\u007f-\u009f()<>"\\]/u.test(value) || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)) return false;
@@ -466,35 +939,20 @@
     input.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); save.click(); } });
     row.append(label, input, save); body.append(row, status); return body;
   }
-  function safeExitSettings(current) {
-    const body = section('遗留后台'), status = paragraph('先检查可核验的后台'), details = node('details', 'diagnostics'), detail = node('dl', 'detail-grid');
-    details.append(node('summary', '', '目标详情'), detail); details.hidden = true;
-    let selected = null, checkRevision = 0;
-    const unavailable = value => ({STILL_BACKEND_ALREADY_EXITED: '后台已退出', STILL_BACKEND_STARTUP_UNCERTAIN: '启动状态尚未确认', STILL_BACKEND_OWNERSHIP_UNVERIFIED: '无法核验后台归属'}[value?.code] || '当前无法安全退出');
-    const exit = button('安全退出遗留后台', 'button danger', async () => {
-      if (!current() || !selected) return;
-      const selectionToken = selected; selected = null; const revision = ++checkRevision;
-      const result = await invoke('app:safeOwnedExit', {selectionToken}, {quiet: true});
-      if (!current() || revision !== checkRevision) return;
-      status.textContent = result?.exited === true && result?.refused === false ? '后台已确认退出' : unavailable(result);
-      exit.dataset.unavailable = 'true'; exit.disabled = true; details.hidden = true;
-    }); exit.disabled = true; exit.dataset.unavailable = 'true';
-    const check = button('检查后台', 'button', async () => {
-      if (!current()) return;
-      const revision = ++checkRevision; selected = null; exit.disabled = true; exit.dataset.unavailable = 'true'; status.textContent = '检查中…'; details.hidden = true;
-      const result = await invoke('app:safeOwnedExitStatus', {}, {quiet: true});
-      if (!current() || revision !== checkRevision) return;
-      const target = result?.target;
-      const ready = result?.available === true && result.refused === false && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(result.selectionToken || '') &&
-        Number.isSafeInteger(target?.pid) && target.pid > 0 && ['startTime', 'executable', 'profilePath'].every(field => typeof target[field] === 'string' && !!target[field].trim());
-      selected = ready ? result.selectionToken : null; exit.disabled = !ready; exit.dataset.unavailable = String(!ready);
-      status.textContent = ready ? '可退出已核验后台；退出会结束其播放' : unavailable(result); status.title = result?.reason || '';
-      detail.replaceChildren(); details.hidden = !ready;
-      if (ready) { detailRow(detail, '进程', String(result.target.pid)); detailRow(detail, '程序', result.target.executable); detailRow(detail, '配置目录', result.target.profilePath); }
-    });
-    const actions = node('div', 'dialog-actions'); actions.append(check, exit); body.append(status, actions, details); return body;
+  function cacheLocalOutputLabel(label) {
+    if (!label) return;
+    cachedLocalOutputLabel = label;
+    lastSourceOutputName = state.sources.local?.outputConnection?.output?.name || lastSourceOutputName;
   }
-  let activeSettingsTab = 'general';
+  function getAudioOutputLabel() {
+    const sourceName = state.sources.local?.outputConnection?.output?.name || '';
+    if (sourceName && sourceName !== lastSourceOutputName) {
+      lastSourceOutputName = sourceName;
+      cachedLocalOutputLabel = '';
+    }
+    return cachedLocalOutputLabel || sourceName || '';
+  }
+  let activeSettingsTab = 'general', refreshAudioSettings = null;
   async function showAudioSettings(initialTab = 'general') {
     if (typeof initialTab === 'string' && ['general', 'audio', 'lyrics', 'desktop'].includes(initialTab)) activeSettingsTab = initialTab;
     const body = node('div', 'settings-shell'), loading = paragraph('正在读取播放器与输出信息…');
@@ -503,11 +961,15 @@
     const topStrip = node('div', 'settings-top-strip');
     claimSettingsControl('connectionStrip', topStrip);
     body.append(topStrip);
-    claimSettingsControl('backendSetupControls', body);
     body.append(loading);
+    const initialPlayer = state.player;
     const [outputs, details, restore] = await Promise.all([invoke('audio:outputs', {}, {quiet: true}), invoke('audio:details', {}, {quiet: true}), invoke('app:restoreInfo', {}, {quiet: true})]);
     if (!current()) return;
     loading.remove();
+    const selectedOutput = outputs?.outputs?.find(output => output.id === outputs?.selected?.id);
+    const resolvedOutputLabel = details?.selection?.name || details?.outputConnection?.output?.name || outputs?.selected?.name || selectedOutput?.name || '';
+    cacheLocalOutputLabel(resolvedOutputLabel);
+    app.syncFooterAudioTooltip?.(getAudioOutputLabel());
 
     const tabs = node('div', 'settings-tabs');
     tabs.setAttribute('role', 'tablist');
@@ -519,46 +981,99 @@
       desktop: node('div', 'settings-pane')
     };
     const tabButtons = {};
-    const selectTab = key => {
+    const tabKeys = ['general', 'audio', 'lyrics', 'desktop'];
+    const selectTab = (key, focus = false) => {
       activeSettingsTab = key;
       for (const [id, pane] of Object.entries(panes)) {
         const active = id === key;
         pane.hidden = !active;
         tabButtons[id].classList.toggle('active', active);
         tabButtons[id].setAttribute('aria-selected', String(active));
+        tabButtons[id].tabIndex = active ? 0 : -1;
       }
+      if (focus) tabButtons[key]?.focus?.({preventScroll: true});
+      if (key === 'audio') refreshAudioSettings?.();
     };
     for (const [id, label] of [['general', '常规'], ['audio', '音频'], ['lyrics', '歌词'], ['desktop', '桌面']]) {
       const tab = button(label, 'settings-tab', () => selectTab(id));
+      tab.id = `settings-tab-${id}`;
       tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-controls', `settings-pane-${id}`);
+      panes[id].id = `settings-pane-${id}`;
+      panes[id].setAttribute('role', 'tabpanel');
+      panes[id].setAttribute('aria-labelledby', tab.id);
       tabButtons[id] = tab;
       tabs.append(tab);
     }
+    tabs.addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      const idx = tabKeys.indexOf(activeSettingsTab);
+      if (idx < 0) return;
+      event.preventDefault();
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabKeys.length - 1 :
+        event.key === 'ArrowRight' ? (idx + 1) % tabKeys.length : (idx - 1 + tabKeys.length) % tabKeys.length;
+      selectTab(tabKeys[next], true);
+    });
 
-    const appearanceSection = section('界面与外观'), appearanceRow = node('div', 'settings-inline-row'), appearanceSpecs = node('div', 'switch-pair');
-    appearanceRow.append(button('光线与外观', 'button', () => glass?.openAppearance({onBack: () => showAudioSettings('general')})), switchRow('减少界面动效', 'appearance', 'reducedMotion'));
-    appearanceSpecs.append(switchRow('听音页显示音质规格', 'appearance', 'showAudioSpecs'));
-    appearanceSection.append(appearanceRow, appearanceSpecs);
+    const appearanceSection = section('界面与外观');
+    const canSaveAppearance = state.capabilities.persistUIState === true;
+    const currentTheme = state.settings.appearance?.theme || 'obsidian';
+    const currentAccentMode = state.settings.appearance?.accentMode ?? 'none';
+    const themeCards = node('div', 'theme-cards');
+    const themeButtons = [];
+    for (const [id, title] of [
+      ['obsidian', '黑曜石'],
+      ['warm-studio', '暖石墨'],
+      ['paper-light', '宣纸']
+    ]) {
+      const card = node('button', 'theme-card');
+      card.type = 'button';
+      card.dataset.themeChoice = id;
+      card.disabled = !canSaveAppearance;
+      card.setAttribute('aria-pressed', String(currentTheme === id));
+      card.append(node('div', `theme-preview ${id}`), node('strong', '', title));
+      card.addEventListener('click', async () => {
+        const res = await settingPatch('appearance', 'theme', id);
+        if (res && current()) {
+          for (const b of themeButtons) b.setAttribute('aria-pressed', String(b.dataset.themeChoice === (res.appearance?.theme || id)));
+        }
+      });
+      themeButtons.push(card);
+      themeCards.append(card);
+    }
+    const modeRow = node('div', 'appearance-modes');
+    const modeButtons = [];
+    for (const [modeId, modeLabel] of [['none', '原色封面'], ['color', '单色影调']]) {
+      const btn = node('button', 'button appearance-mode', modeLabel);
+      btn.type = 'button';
+      btn.dataset.modeChoice = modeId;
+      btn.disabled = !canSaveAppearance;
+      btn.setAttribute('aria-pressed', String(currentAccentMode === modeId));
+      btn.addEventListener('click', async () => {
+        const res = await settingPatch('appearance', 'accentMode', modeId);
+        if (res && current()) {
+          for (const b of modeButtons) b.setAttribute('aria-pressed', String(b.dataset.modeChoice === (res.appearance?.accentMode || modeId)));
+        }
+      });
+      modeButtons.push(btn);
+      modeRow.append(btn);
+    }
+    const appearanceRow = node('div', 'settings-inline-row'), appearanceSwitches = node('div', 'switch-stack');
+    appearanceRow.append(modeRow, button('调色板', 'button', () => glass?.openAppearance({onBack: () => showAudioSettings('general')}), 'palette'));
+    appearanceSwitches.append(switchRow('减少界面动效', 'appearance', 'reducedMotion'), switchRow('听音页显示音质规格', 'appearance', 'showAudioSpecs', true));
+    appearanceSection.append(themeCards, appearanceRow, appearanceSwitches);
     const playback = section('播放与歌词');
-    playback.append(paragraph('调整字体、行距、时间偏移，或搜索、导入当前曲目歌词与管理临时队列。'));
     claimSettingsControl('settingsPlaybackControls', playback);
     const librarySection = section('音乐库'), libraryActions = node('div', 'settings-shortcuts');
     libraryActions.append(
       app.markLibraryWrite(button('导入文件夹', 'button', () => app.importMusic('folder'), 'plus')),
       app.markLibraryWrite(button('导入文件', 'button', () => app.importMusic('files'))),
-      app.markLibraryWrite(button('刷新音乐库', 'button', () => app.refreshLibrary(), 'refresh'))
+      app.markLibraryWrite(button('刷新', 'button', () => app.refreshLibrary(), 'refresh'))
     );
     librarySection.append(libraryActions);
-    const appleOutput = section('Apple Music 输出');
-    const appleAudio = state.sources.apple?.audioOutput;
-    if (appleAudio?.path === 'webview2-system' && appleAudio.mode === 'shared') {
-      appleOutput.append(paragraph('系统共享输出 · 跟随 Windows 为网页播放器分配的输出；使用 USB 设备需在 Windows 中设置。下方本地输出选择不会改变 Apple Music。'));
-    } else appleOutput.append(paragraph('输出路径尚未确认。'));
-    appleOutput.append(paragraph('官方网页适配器不支持 WASAPI 独占，不能据此确认无损或 bit-perfect。'));
-    const outputSection = section('本地音乐输出设备');
-    outputSection.append(paragraph('以下设置仅用于本地播放内核。'));
+    const outputSection = section('输出设备');
     if (outputs?.outputs?.length) {
-      const row = node('div', 'dialog-row'), label = node('label', '', '本地当前输出'), select = node('select');
+      const row = node('div', 'dialog-row'), label = node('label', '', '本地播放输出'), select = node('select');
       const savedId = outputs.selected?.id || '';
       let confirmedId = outputs.outputs.some(output => output.id === savedId) ? savedId : '';
       label.htmlFor = 'outputSelect'; select.id = label.htmlFor;
@@ -571,33 +1086,70 @@
         const option = node('option', '', savedId ? '已保存设备不可用，请重新选择' : '当前输出未确认，请重新选择');
         option.value = ''; option.disabled = true; option.selected = true; select.append(option); select.value = '';
       }
+      let outputGlass = null;
       select.addEventListener('change', async () => {
         if (!select.value) return;
-        select.disabled = true;
-        const selected = await invoke('audio:select', {id: select.value});
-        if (selected?.selected?.id && outputs.outputs.some(output => output.id === selected.selected.id)) { confirmedId = selected.selected.id; select.value = confirmedId; notify('输出设备已读回确认。'); }
-        else select.value = confirmedId;
-        select.disabled = false;
+        select.disabled = true; outputGlass?.sync();
+        try {
+          const selected = await invoke('audio:select', {id: select.value}, {isCurrent: current});
+          if (!current()) return;
+          if (selected?.selected?.id && outputs.outputs.some(output => output.id === selected.selected.id)) {
+            confirmedId = selected.selected.id; select.value = confirmedId;
+            const chosen = outputs.outputs.find(output => output.id === confirmedId);
+            const nextLabel = selected.selected.name || chosen?.name || '';
+            cacheLocalOutputLabel(nextLabel);
+            app.syncFooterAudioTooltip?.(getAudioOutputLabel());
+            notify('已选择设备，下次播放时打开。');
+            void showAudioSettings('audio');
+            return;
+          }
+          select.value = confirmedId;
+        } finally {
+          if (current()) { select.disabled = false; outputGlass?.sync(); }
+        }
       });
-      row.append(label, select); outputSection.append(row, paragraph('显示的是播放器报告的输出配置；硬件实际接收格式和独占占用状态不由此接口测量。'));
-    } else outputSection.append(paragraph('当前无法读回本地输出设备。请查看本地内核状态与诊断信息。'));
+      row.append(label, select);
+      outputGlass = app.createGlassSelect?.(select, {align: 'right'});
+      outputSection.append(row);
+    } else outputSection.append(paragraph('无法读取输出设备'));
+    if (outputs?.selected?.mode === 'wasapi-exclusive')
+      outputSection.append(...createPrecisionPolicySetting(outputs, current));
+    const hifiPreferences = outputs ? createHifiPreferences(outputs, current) : [];
+    if (outputs?.hifiAnalysisSupported && extensions.hifiLab) {
+      outputSection.append(button('音频实验室', 'button primary', () => {
+        closeDialog();
+        app.setView?.('lab');
+      }, 'lab'));
+    }
     const evidence = section('本地音频信息'), dl = node('dl', 'detail-grid');
     const outputConnection = details?.outputConnection || state.sources.local?.outputConnection;
     const backendReachable = details?.backendReachable ?? state.sources.local?.backendReachable ?? state.sources.local?.available;
     detailRow(dl, '本地内核连接', backendReachable === true ? '已连接' : '未连接');
-    detailRow(dl, '原音频设备连接', outputConnection?.status === 'connected' ?
-      (outputConnection.retryRequired ? '已重连，等待明确重试' : '已连接') : outputConnection?.status === 'disconnected' ? '已断开或不可用' : '未知');
-    detailRow(dl, '本地播放器状态', state.player.source === 'apple' ? '当前播放来源为 Apple Music' : state.player.available ? ({playing: '播放中', paused: '已暂停', stopped: '已停止'}[state.player.state] || state.player.state) : '未连接');
+    detailRow(dl, '所选设备', outputConnection?.status === 'connected' ? '已检测到' : outputConnection?.status === 'disconnected' ? '已断开或不可用' : '未知');
+    const playerStatus = detailRow(dl, '本地播放器状态');
     detailRow(dl, '本地已选输出', details?.selection?.name || outputConnection?.output?.name || outputs?.selected?.name || '未确认');
-    const source = state.player.source === 'apple' ? null : (details?.source || currentTrack());
-    detailRow(dl, '音源格式', source ? [source.codec, source.sampleRate ? `${source.sampleRate} Hz` : '', source.bitsPerSample ? `${source.bitsPerSample} bit` : '', source.channels ? `${source.channels} 声道` : ''].filter(Boolean).join(' · ') || '未知' : '未知');
-    detailRow(dl, '实际输出格式', '未测量');
+    const activeOutput = details?.active;
+    const audioStream = detailRow(dl, '当前音频流'), fileFormat = detailRow(dl, '曲目文件规格');
+    const signalPath = createSignalPath();
+    refreshAudioSettings = () => {
+      if (!current() || activeSettingsTab !== 'audio') return;
+      const player = state.player, localAudio = hasLocalAudio(player);
+      const sameStream = localAudio && hasLocalAudio(initialPlayer) &&
+        (player === initialPlayer || Boolean(player.playbackOccurrence && player.playbackOccurrence === initialPlayer.playbackOccurrence));
+      const stateLabel = {playing: '播放中', paused: '已暂停', stopped: '已停止'}[player.state];
+      setDetailText(playerStatus, player.available ? stateLabel || '未确认' : '未连接');
+      setDetailText(audioStream, sameStream && activeOutput ? [activeOutput.typeName, activeOutput.name].filter(Boolean).join(' · ') || '未确认' :
+        player.state === 'stopped' && details?.released === true ? '已释放' : '未确认');
+      const track = localAudio ? currentTrack() : null;
+      setDetailText(fileFormat, track ? [track.codec, track.sampleRate ? `${track.sampleRate} Hz` : '', track.bitsPerSample ? `${track.bitsPerSample} bit` : '',
+        track.channels ? `${track.channels} 声道` : ''].filter(Boolean).join(' · ') || '未知' : '未知');
+      signalPath.update(player, localAudio);
+    };
     evidence.append(dl);
     if (outputConnection?.message) evidence.append(paragraph(outputConnection.message));
     if (outputConnection?.retryRequired) evidence.append(paragraph('设备重连后不会自动切换输出或恢复播放；请明确重试连接或选择播放。'));
     if (Array.isArray(details?.unknowns)) evidence.append(paragraph(details.unknowns.join('；')));
     const preferences = section('数据与诊断');
-    preferences.append(paragraph('本地内核与输出状态以实际读回为准。连接失败时，请查看下方诊断信息。'));
     if (state.sources.local?.message) preferences.append(paragraph(`本地内核：${state.sources.local.message}`));
     const diagnostic = state.sources.local?.backendDiagnostic || restore?.backendError || details?.error || state.player.error;
     if (diagnostic) {
@@ -608,14 +1160,14 @@
     const diagActions = node('div', 'settings-shortcuts');
     if (state.capabilities.exportDiagnostics === true) diagActions.append(button('保存诊断状态', 'button', async () => {
       const layout = glass?.diagnosticsLayout();
-      const result = await invoke('app:exportDiagnostics', {...(layout ? {layout} : {}), ...(state.browseSource === 'apple' ? {scope: 'apple'} : {})});
+      const result = await invoke('app:exportDiagnostics', layout ? {layout} : {});
       if (result?.saved === true) notify('诊断状态已保存到 STILL 数据目录。');
     }));
     diagActions.append(button('打开 STILL 数据目录', 'button', () => invoke('app:openDataFolder')));
     preferences.append(diagActions);
 
-    panes.general.append(appearanceSection, librarySection, contactSettings(current), preferences, safeExitSettings(current));
-    panes.audio.append(outputSection, evidence, appleOutput);
+    panes.general.append(appearanceSection, librarySection, contactSettings(current), preferences);
+    panes.audio.append(outputSection, ...hifiPreferences, signalPath.element, evidence);
     panes.lyrics.append(playback);
     for (const [id, renderSection] of settingsSections) {
       const targetPane = id === 'desktop' ? panes.desktop : panes.audio;
@@ -623,7 +1175,11 @@
       catch (_error) { targetPane.append(paragraph(`设置区块 ${id} 暂不可用。`)); }
     }
     if (!panes.desktop.children.length) panes.desktop.append(section('桌面控制', paragraph('当前环境未启用桌面控制。')));
-    body.append(tabs, panes.general, panes.audio, panes.lyrics, panes.desktop);
+    const settingsLayout = node('div', 'settings-layout');
+    const panesHost = node('div', 'settings-panes');
+    panesHost.append(panes.general, panes.audio, panes.lyrics, panes.desktop);
+    settingsLayout.append(tabs, panesHost);
+    body.append(settingsLayout);
     selectTab(activeSettingsTab);
     updateLyricActionAvailability();
   }
@@ -631,7 +1187,7 @@
     if (typeof id !== 'string' || !id.trim() || typeof renderSection !== 'function' || settingsSections.has(id)) throw new TypeError('Invalid or duplicate settings section');
     settingsSections.set(id, renderSection);
   }
-  const SETTINGS_CONTROL_IDS = Object.freeze(['settingsPlaybackControls', 'connectionStrip', 'backendSetupControls']);
+  const SETTINGS_CONTROL_IDS = Object.freeze(['settingsPlaybackControls', 'connectionStrip']);
   function claimSettingsControl(id, host) {
     if (!SETTINGS_CONTROL_IDS.includes(id) || !host) return null;
     const control = $(id);
@@ -639,44 +1195,35 @@
     return control;
   }
   function stashSettingsControls() {
+    refreshAudioSettings = null;
     const home = $('settingsControlsHome');
     if (!home) return;
     for (const id of SETTINGS_CONTROL_IDS) {
       const control = $(id); if (control && control.parentElement !== home) home.append(control);
     }
   }
-  $('audioButton').addEventListener('click', () => { void showAudioSettings('general'); });
+  $('audioButton').addEventListener('click', () => { void showAudioSettings('general'); }, listenerOptions);
 
+  function clampNumber(value, min, max, fallback) {
+    const numeric = Number(value);
+    return Number.isFinite(numeric) ? Math.max(min, Math.min(max, numeric)) : fallback;
+  }
   function settingsChanged(settings) {
     if (motionReduced()) cancelCoverMotion();
     const lyric = settings?.lyrics || {};
-    $('lyricsBody').style.setProperty('--lyric-font-size', `${lyric.fontSize ?? 30}px`);
-    $('lyricsBody').style.setProperty('--translation-size', `${lyric.translationSize ?? 18}px`);
-    $('lyricsBody').style.setProperty('--lyric-line-height', String(lyric.lineHeight ?? 1.75));
+    $('lyricsBody').style.setProperty('--lyric-font-size', `${clampNumber(lyric.fontSize, 14, 72, 30)}px`);
+    $('lyricsBody').style.setProperty('--translation-size', `${clampNumber(lyric.translationSize, 10, 48, 18)}px`);
+    $('lyricsBody').style.setProperty('--lyric-line-height', String(clampNumber(lyric.lineHeight, 1, 3, 1.75)));
     if (state.immersive) { updateImmersiveTrack(); renderLyrics(); }
   }
-  function libraryChanged(change = {}) {
-    if (change.full || change.structural || change.playlistsChanged) glass?.renderRail();
+  function libraryChanged() {
     if (state.immersive) updateImmersiveTrack();
   }
-  const timingControls = node('div', 'lyric-timing-controls');
-  const earlier = button('-100 ms', 'lyric-timing-button', () => adjustOffset(-100));
-  const timingValue = node('span', 'lyric-timing-value');
-  const later = button('+100 ms', 'lyric-timing-button', () => adjustOffset(100));
-  const resetTiming = button('重置', 'lyric-timing-button', () => adjustOffset(0, true));
-  timingControls.setAttribute('aria-label', '当前曲目歌词时间微调');
-  timingControls.setAttribute('aria-hidden', 'true');
-  earlier.setAttribute('aria-label', '歌词提前 100 毫秒'); later.setAttribute('aria-label', '歌词延后 100 毫秒');
-  for (const control of [earlier, later, resetTiming]) control.tabIndex = -1;
-  timingControls.append(earlier, timingValue, later, resetTiming);
-  $('lyricsColumn').prepend(timingControls);
   function updateTimingControls() {
     const ready = !!currentTrackId() && !!lyricDocument && lyricDocument.trackId === currentTrackId() && ['ready', 'plain', 'instrumental'].includes(lyricDocument.status);
     const value = Number(lyricDocument?.offsetMs) || 0;
     const dialogInput = $('lyricOffset'); if (dialogInput && lyricDialogTrack === currentTrackId() && ready) dialogInput.value = String(value);
     if (syncDialogTiming) syncDialogTiming(ready ? lyricDocument : null);
-    timingValue.textContent = ready ? `偏移 ${value > 0 ? '+' : ''}${value} ms` : '歌词时间不可调整';
-    earlier.disabled = !ready || value <= -600000; later.disabled = !ready || value >= 600000; resetTiming.disabled = !ready || value === 0;
   }
   function displayOffset(id, value) {
     if (!sameTrack(id) || lyricDocument?.trackId !== id) return;
@@ -692,21 +1239,25 @@
   }
   async function persistOffset(id, record) {
     record.running = true;
-    while (record.desired !== record.confirmed) {
-      const value = record.desired;
-      const result = await invoke('lyrics:offset', {trackId: id, offsetMs: value}, {quiet: true});
-      // A superseded document can follow a successful offset commit: the
-      // service commits before resolving or refreshing the lyric document.
-      if (result && (!result.trackId || result.trackId === id) && (result.offsetCommitted === true || !result.canceled)) {
-        record.confirmed = value;
-        if (result.offsetWarning && sameTrack(id)) notify('歌词时间已保存，但歌词内容暂未刷新。');
-      } else if (record.desired === value) {
-        record.desired = record.confirmed;
-        if (sameTrack(id)) notify('歌词时间保存失败，已恢复上次保存的偏移。');
+    try {
+      while (record.desired !== record.confirmed) {
+        const value = record.desired;
+        const result = await invoke('lyrics:offset', {trackId: id, offsetMs: value}, {quiet: true});
+        // A superseded document can follow a successful offset commit: the
+        // service commits before resolving or refreshing the lyric document.
+        if (result && (!result.trackId || result.trackId === id) && (result.offsetCommitted === true || !result.canceled)) {
+          record.confirmed = value;
+          if (result.offsetWarning && sameTrack(id)) notify('歌词时间已保存，但歌词内容暂未刷新。');
+        } else if (record.desired === value) {
+          record.desired = record.confirmed;
+          if (sameTrack(id)) notify('歌词时间保存失败，已恢复上次保存的偏移。');
+        }
+        displayOffset(id, record.desired);
       }
-      displayOffset(id, record.desired);
+    } finally {
+      record.running = false;
+      if (record.desired === record.confirmed && offsetWrites.get(id) === record) offsetWrites.delete(id);
     }
-    record.running = false;
   }
   function setOffset(id, value) {
     if (!sameTrack(id) || lyricDocument?.trackId !== id || !['ready', 'plain', 'instrumental'].includes(lyricDocument.status)) return;
@@ -716,36 +1267,58 @@
     else { if (!record.running) record.confirmed = Number(lyricDocument.offsetMs) || 0; record.desired = target; }
     record.epoch++;
     displayOffset(id, target);
-    if (!record.running) void persistOffset(id, record);
+    if (!record.running) {
+      if (record.desired !== record.confirmed) void persistOffset(id, record);
+      else if (offsetWrites.get(id) === record) offsetWrites.delete(id);
+    }
   }
   function adjustOffset(delta, reset = false) {
     const id = currentTrackId(); if (!id || !lyricDocument) return;
     setOffset(id, reset ? 0 : (Number(lyricDocument.offsetMs) || 0) + delta);
   }
   function playerChanged(player, previous = {}) {
+    refreshAudioSettings?.();
     updateLyricActionAvailability();
     anchorPosition = Math.max(0, Number(player.position) || 0); anchorTime = now();
     const id = currentTrackId();
+    const identityChanged = app.browseTrackKey(previous) !== app.browseTrackKey(player) || previous.generation !== player.generation;
+    const list = player.source === 'local' && previous.source === 'local' && player.available === true && player.stale !== true ? player.playbackList : null;
+    const previousList = Number.isSafeInteger(previous.playbackList?.index) ? previous.playbackList :
+      {id: lastContextOccurrence?.playlist, index: lastContextOccurrence?.index};
+    const listPositionChanged = list?.id && Number.isSafeInteger(list.index) && Number.isSafeInteger(previousList.index) &&
+      (list.index !== previousList.index || (previousList.id && list.id !== previousList.id));
+    if (identityChanged || listPositionChanged) lastContextOccurrence = null;
     let changed = false;
     if (id !== lyricTrackId) {
       lyricRevision++; searchRevision++;
       if (lyricDialogTrack && lyricDialogTrack !== id) { resetDialog(); notify('曲目已切换，已关闭上一首的歌词操作。'); }
       lyricTrackId = id; lyricDocument = null; activeLine = -1; follow = true;
+      extensions.drawer?.setLiveLyric?.('');
       changed = true;
-      if (state.immersive && id) loadLyrics(id);
-    } else if (id && (previous.source !== player.source || previous.generation !== player.generation)) { follow = true; changed = true; }
+      if (id && (state.immersive || ['playing', 'paused'].includes(player.state))) loadLyrics(id);
+    } else if (id && (identityChanged || listPositionChanged)) {
+      if (state.immersive && !identityChanged) app.cancelSeekPreview();
+      follow = true; changed = true;
+    }
     if (state.immersive) {
       updateImmersiveTrack();
       if (changed || previous.available !== player.available) renderLyrics();
-      paintLyrics();
-      if (!$('cabinQueueBody').hidden && currentPlaybackContext && playbackContextKey() === contextKey) renderPlaybackContext($('cabinQueueBody'), currentPlaybackContext);
-      if (playbackContextKey() !== contextKey || previous.available !== player.available) void loadPlaybackContext(true);
-      else if (!contextLoading && !app.isPlaybackPending() && now() - contextReadAt >= 2000) void loadPlaybackContext(false);
+      paintLyrics(player);
+      const body = $('cabinQueueBody');
+      if (playbackContextKey(player) !== contextKey) {
+        paintLocalPlayerOccurrence(body, player);
+        void loadPlaybackContext(true);
+      } else if (!body.hidden && previous.state !== player.state) {
+        if (currentPlaybackContext) paintContextOccurrence(body, currentPlaybackContext.currentIndex, currentPlaybackContext.playbackOccurrence);
+        else paintLocalPlayerOccurrence(body, player);
+      }
+    } else {
+      syncFooterLyric(player);
     }
-    syncLyricFrame();
+    syncLyricFrame(player);
   }
   function formatAudioSpecs(track) {
-    if (!track || state.settings.appearance?.showAudioSpecs !== true) return '';
+    if (!track || state.settings.appearance?.showAudioSpecs === false) return '';
     const codec = typeof track.codec === 'string' ? track.codec.trim().toUpperCase() : '';
     const bits = Number.isFinite(track.bitsPerSample) && track.bitsPerSample > 0 ? `${Math.round(track.bitsPerSample)}-bit` : '';
     const rate = Number.isFinite(track.sampleRate) && track.sampleRate > 0
@@ -767,7 +1340,23 @@
     }
     $('lyricsFixture').hidden = state.player.simulatedUIFixture !== true;
     $('lyricsFixture').textContent = state.player.simulatedUIFixture === true ? clean(state.player.fixtureLabel, '测试歌词 / 非真实匹配') : '';
-    const art = app.coverUrl(track, 'large'), identity = `${state.player.source || state.player.lastSource || ''}:${state.player.currentTrackId || track?.id || ''}`;
+    const identity = `${state.player.source || state.player.lastSource || ''}:${state.player.currentTrackId || track?.id || ''}`;
+    if (lastImmersiveTextIdentity !== null && identity !== lastImmersiveTextIdentity && state.immersive && !motionReduced()) {
+      cancelTextMotion();
+      for (const el of [$('immersiveTitle'), $('immersiveArtist')]) {
+        if (typeof el?.animate === 'function') {
+          const motion = el.animate([
+            {opacity: 0.42, transform: 'translateY(6px)'},
+            {opacity: 1, transform: 'none'}
+          ], {duration: 220, easing: 'cubic-bezier(.16, 1, .3, 1)'});
+          textMotions.push(motion);
+          const clear = () => { const idx = textMotions.indexOf(motion); if (idx >= 0) textMotions.splice(idx, 1); };
+          motion.finished?.then?.(clear, clear);
+        }
+      }
+    }
+    lastImmersiveTextIdentity = identity;
+    const art = app.coverUrl(track, 'large');
     if (art !== lastArt || identity !== lastArtTrack) {
       const turn = lastArtTrack !== null && identity !== lastArtTrack;
       const direction = turn ? (app.consumeTrackDirection?.() || 1) : 1;
@@ -786,7 +1375,11 @@
     glass?.renderListening(track);
     updateLyricActionAvailability();
   }
-  function updateLyricActionAvailability() { const enabled = !!currentTrackId(); $('findLyrics').disabled = !enabled; $('importLyrics').disabled = !enabled; }
+  function updateLyricActionAvailability() {
+    const enabled = !!currentTrackId();
+    $('findLyrics').disabled = !enabled;
+    $('importLyrics').disabled = !enabled;
+  }
   function carryCover(target, from) {
     cancelCoverMotion();
     if (!app.coverUrl(currentTrack(), 'large') || motionReduced() || typeof target.animate !== 'function') return;
@@ -806,54 +1399,129 @@
     coverMotion = motion;
     motion.finished.then(() => { if (coverMotion === motion) coverMotion = null; }, () => { if (coverMotion === motion) coverMotion = null; });
   }
+  function focusImmersiveRoot() {
+    $('immersive')?.focus?.({preventScroll: true});
+    const active = document.activeElement;
+    if (active && (active === $('nowTitle') || active === $('miniCover'))) active.blur?.();
+  }
+  function mountAudioButton(immersive) {
+    const button = $('audioButton');
+    const host = $(immersive ? 'immersiveTopActions' : 'localTopActions');
+    if (button && host && button.parentElement !== host) host.append(button);
+  }
   function enterImmersive() {
-    if (state.immersive) return;
+    if (state.immersive) {
+      const active = document.activeElement;
+      if (active && (active === $('nowTitle') || active === $('miniCover') || active === $('footerLyric'))) focusImmersiveRoot();
+      return;
+    }
     app.closeOrderMenu?.();
     const from = $('miniCover').getBoundingClientRect();
-    savedContentScroll = $('content').scrollTop;
-    savedAppleScroll = $('appleContent').scrollTop;
-    app.actions.setListening(true); document.body.classList.add('listening'); $('topbar').hidden = true; $('content').hidden = true; $('appleContent').hidden = true; $('immersive').hidden = false;
-    glass?.renderRail();
-    selectCabin(false);
+    savedBrowseScroll = app.getBrowseScroll();
+    mountAudioButton(true);
+    app.actions.setListening(true); document.body.classList.add('listening'); glass?.refreshTheme?.(); $('topbar').hidden = true; $('content').hidden = true; if (extensions.hifiLab?.isMounted?.()) extensions.hifiLab.unmount(); else if ($('hifiLabView')) $('hifiLabView').hidden = true; $('immersive').hidden = false;
+    selectCabin('lyrics');
     updateImmersiveTrack();
     void loadPlaybackContext(true);
     carryCover($('largeCover'), from);
     const id = currentTrackId();
     if (id && (!lyricDocument || lyricDocument.trackId !== id)) loadLyrics(id);
     else renderLyrics();
-    $('leaveImmersive').focus();
+    focusImmersiveRoot();
     syncLyricFrame();
   }
   function leaveImmersive() {
     if (!state.immersive) return;
     app.closeOrderMenu?.();
     cancelCoverMotion();
+    cancelTextMotion();
+    lastImmersiveTextIdentity = null;
     const from = $('largeCover').getBoundingClientRect();
-    app.actions.setListening(false); document.body.classList.remove('listening'); $('immersive').hidden = true; $('topbar').hidden = false;
-    contextRevision++; contextLoading = false; currentPlaybackContext = null; contextFocus = null; glass?.contextChanged(null);
-    $('content').hidden = state.browseSource !== 'local'; $('appleContent').hidden = state.browseSource !== 'apple';
-    if (state.browseSource === 'local') {
-      if (state.viewDirty) { app.actions.clearViewDirty(); app.render(); }
-      $('content').scrollTop = savedContentScroll;
-    } else $('appleContent').scrollTop = savedAppleScroll;
-    if (frame != null) { window.cancelAnimationFrame(frame); frame = null; }
+    app.actions.setListening(false);
+    glass?.updateBackdrop?.();
+    mountAudioButton(false);
+    document.body.classList.remove('listening'); glass?.refreshTheme?.(); $('immersive').hidden = true; $('topbar').hidden = false;
+    contextRevision++; clearContextTimer(); contextLoading = false; currentPlaybackContext = null; lastContextOccurrence = null; contextFocus = null;
+    renderedContextSignature = ''; renderedContext = null; lastLockedContextAnchor = '';
+    renderedContextRows.clear(); paintContextOccurrence($('cabinQueueBody'), null);
+    app.clearContent($('cabinQueueBody'));
+    app.clearContent($('sleeveNeighbors'));
+    extensions.acousticStage?.unmount?.();
+    glass?.contextChanged(null);
+    if (state.view === 'lab' && $('hifiLabView')) {
+      extensions.hifiLab?.mount?.();
+      $('hifiLabView').hidden = false;
+    } else {
+      $('content').hidden = false;
+      app.restoreBrowseScroll(savedBrowseScroll);
+    }
+    stopLyricSchedule();
+    syncLyricFrame();
     carryCover($('miniCover'), from);
-    if (!$('nowTitle').disabled) $('nowTitle').focus();
+    (state.view === 'lab' ? $('hifiLabView') : $('content'))?.focus?.({preventScroll: true});
+    if (document.activeElement === $('leaveImmersive')) $('leaveImmersive')?.blur?.();
+  }
+  function stopLyricSchedule() {
+    if (frame != null) { window.cancelAnimationFrame(frame); frame = null; }
+    if (lyricTimer != null) { clearTimeout(lyricTimer); lyricTimer = null; }
+  }
+  function nextLineDelayMs(player = state.player) {
+    const doc = lyricDocument;
+    const lines = Array.isArray(doc?.lines) ? doc.lines : [];
+    if (!lines.length) return 250;
+    const nowMs = timeline.effectiveTime(position(player), doc.offsetMs);
+    let nextBoundary = Infinity;
+    const startIdx = activeLine >= 0 ? activeLine : 0;
+    const activeEnd = activeLine >= 0 ? Number(lines[activeLine]?.endMs) : NaN;
+    if (Number.isFinite(activeEnd) && activeEnd > nowMs) nextBoundary = Math.min(nextBoundary, activeEnd);
+    for (let i = startIdx; i < lines.length; i++) {
+      const start = Number(lines[i]?.startMs);
+      if (Number.isFinite(start) && start > nowMs) { nextBoundary = Math.min(nextBoundary, start); break; }
+    }
+    return Number.isFinite(nextBoundary) ? Math.max(32, Math.min(500, Math.ceil(nextBoundary - nowMs))) : 500;
+  }
+  function syncFooterLyric(player, knownIndex = null) {
+    const doc = lyricDocument;
+    if (doc?.status !== 'ready' || !Array.isArray(doc.lines) || !doc.lines.length) {
+      extensions.drawer?.setLiveLyric?.('');
+      return;
+    }
+    const idx = knownIndex !== null ? knownIndex : timeline.lineIndex(doc.lines, position(player), doc.offsetMs);
+    const line = idx >= 0 ? doc.lines[idx] : null;
+    extensions.drawer?.setLiveLyric?.(line?.text || '');
   }
   function tick() {
-    frame = null;
-    if (!state.immersive || $('lyricsColumn').hidden || state.player.state !== 'playing' || lyricDocument?.status !== 'ready') return;
-    paintLyrics();
-    frame = window.requestAnimationFrame(tick);
+    frame = null; lyricTimer = null;
+    const player = state.player;
+    if (document.hidden || player.state !== 'playing' || lyricDocument?.status !== 'ready') return;
+    if (state.immersive && !$('lyricsColumn').hidden) paintLyrics(player);
+    else syncFooterLyric(player);
+    syncLyricFrame(player);
   }
-  function syncLyricFrame() {
-    const needed = state.immersive && !$('lyricsColumn').hidden && state.player.state === 'playing' && lyricDocument?.status === 'ready';
-    if (needed && frame == null) frame = window.requestAnimationFrame(tick);
-    else if (!needed && frame != null) { window.cancelAnimationFrame(frame); frame = null; }
+  function syncLyricFrame(player = state.player) {
+    const doc = lyricDocument;
+    const immersiveVisible = state.immersive && !$('lyricsColumn').hidden;
+    const needed = !document.hidden && player.state === 'playing' && doc?.status === 'ready';
+    if (!needed) { stopLyricSchedule(); return; }
+    if (immersiveVisible && doc.kind === 'word') {
+      if (lyricTimer != null) { clearTimeout(lyricTimer); lyricTimer = null; }
+      if (frame == null) frame = window.requestAnimationFrame(tick);
+    } else {
+      if (frame != null) { window.cancelAnimationFrame(frame); frame = null; }
+      if (lyricTimer == null) lyricTimer = setTimeout(tick, nextLineDelayMs(player));
+    }
   }
-  $('leaveImmersive').addEventListener('click', leaveImmersive);
-  $('nowTitle').addEventListener('click', enterImmersive);
-  $('miniCover').addEventListener('click', enterImmersive);
+  function openLyrics() {
+    if (!state.immersive) enterImmersive();
+    else {
+      selectCabin('lyrics');
+      focusImmersiveRoot();
+    }
+  }
+  $('leaveImmersive').addEventListener('click', leaveImmersive, listenerOptions);
+  $('nowTitle').addEventListener('click', enterImmersive, listenerOptions);
+  $('miniCover').addEventListener('click', enterImmersive, listenerOptions);
+  $('footerLyric')?.addEventListener('click', openLyrics, listenerOptions);
 
   async function loadLyrics(id, force = false) {
     const token = ++lyricRevision, offsetAtStart = offsetSnapshot(id);
@@ -901,13 +1569,32 @@
     if (document.translationWarning) parts.push(document.translationWarning);
     return parts.join(' · ');
   }
+  function releaseLyricLineFocus(row, event) {
+    if (!row) return;
+    const pointerTriggered = Boolean(event?.detail > 0 || row._stillPointerDown);
+    row._stillPointerDown = false;
+    if (!pointerTriggered || document.activeElement !== row) return;
+    const immersive = $('immersive');
+    if (immersive && !immersive.hidden && typeof immersive.focus === 'function') {
+      immersive.focus({preventScroll: true});
+    }
+    if (document.activeElement === row) row.blur?.();
+  }
+  function wireLyricLineFocus(row, options) {
+    if (!row) return;
+    row.addEventListener('pointerdown', () => { row._stillPointerDown = true; }, options);
+    row.addEventListener('pointercancel', () => { row._stillPointerDown = false; }, options);
+    row.addEventListener('blur', () => { row._stillPointerDown = false; }, options);
+    row.addEventListener('keydown', () => { row._stillPointerDown = false; }, options);
+  }
   function renderLyrics() {
+    const doc = lyricDocument, player = state.player, body = $('lyricsBody'), prefs = state.settings.lyrics || {};
+    syncFooterLyric(player);
     if (!state.immersive) return;
-    syncLyricFrame();
-    const doc = lyricDocument, body = $('lyricsBody'), prefs = state.settings.lyrics || {};
+    syncLyricFrame(player);
     updateTimingControls();
-    $('lyricsStatus').textContent = statusText(doc); $('lyricsSource').textContent = sourceText(doc);
-    body.replaceChildren(); renderedLines = []; activeLine = -1;
+    $('lyricsStatus').textContent = statusText(doc);
+    body.replaceChildren(); renderedLines = []; visibleRenderedLines = []; markedProximity = []; activeLine = -1;
     const statusOnly = !doc || !['ready', 'plain'].includes(doc.status);
     body.classList.toggle('lyrics-status-body', statusOnly);
     $('lyricsColumn').classList.toggle('has-status', statusOnly);
@@ -949,7 +1636,7 @@
       const row = node('button', 'lyric-line'), words = [];
       row.type = 'button';
       const seek = timeline.seekPosition(line, doc.offsetMs);
-      row.disabled = seek == null || !state.player.available;
+      row.disabled = seek == null || !player.available;
       if (prefs.showOriginal !== false) {
         const original = node('span', 'original');
         const timed = doc.kind === 'word' && Array.isArray(line.words) ? line.words.filter(word => typeof word.text === 'string') : [];
@@ -959,30 +1646,54 @@
           if (prefix) original.append(node('span', '', prefix));
           for (const word of timed) {
             const span = node('span', 'lyric-word', word.text);
-            span.style.setProperty('--word-progress', '0%'); original.append(span); words.push({span, word});
+            span.style.setProperty('--word-progress', '0%'); original.append(span); words.push({span, word, lastProgress: '0%'});
           }
         } else original.textContent = text;
         row.append(original);
       }
       if (prefs.showTranslation !== false && line.translation) row.append(node('span', 'translation', line.translation));
       if (prefs.showOriginal === false && !line.translation) row.hidden = true;
-      if (!row.disabled) row.addEventListener('click', async () => {
-        if (!sameTrack(doc.trackId)) return;
-        const limit = Number(state.player.duration), target = Number.isFinite(limit) && limit > 0 ? Math.min(seek, limit) : seek;
-        const result = await invoke('player:seek', {position: target});
-        if (result) app.updatePlayer(result);
-      });
-      body.append(row); renderedLines[index] = {row, words};
+      if (!row.disabled) {
+        wireLyricLineFocus(row);
+        row.addEventListener('click', async event => {
+          releaseLyricLineFocus(row, event);
+          if (!sameTrack(doc.trackId) || app.browseTrackKey(player) !== app.browseTrackKey(state.player)) return;
+          const limit = Number(state.player.duration), target = Number.isFinite(limit) && limit > 0 ? Math.min(seek, limit) : seek;
+          const result = await app.seekPlayer(target, player);
+          if (result) {
+            const prevActive = activeLine;
+            if (sameTrack(doc.trackId)) {
+              follow = true;
+              $('resumeFollow').hidden = true;
+            }
+            app.updatePlayer(result);
+            if (sameTrack(doc.trackId) && follow && activeLine >= 0 && activeLine === prevActive) scrollToActive();
+          }
+        });
+      }
+      const visibleIndex = row.hidden ? -1 : visibleRenderedLines.length;
+      const entry = {row, words, visibleIndex, prevVisibleIndex: visibleRenderedLines.length - 1};
+      if (!row.hidden) visibleRenderedLines.push(entry);
+      body.append(row); renderedLines[index] = entry;
     });
     if (prefs.showTranslation !== false && doc.plainTranslation) {
       body.append(node('div', 'untimed-translation-label', '完整译文 · 无时间轴'), node('div', 'plain-lyrics translation untimed-translation', doc.plainTranslation));
     }
     $('resumeFollow').hidden = follow;
-    paintLyrics();
+    syncLyricProximity();
+    paintLyrics(player);
+  }
+  function visibleAnchorIndex(lineIndex) {
+    const entry = renderedLines[lineIndex];
+    if (lineIndex < 0 || !entry) return -1;
+    if (entry.visibleIndex >= 0) return entry.visibleIndex;
+    if (entry.prevVisibleIndex >= 0) return entry.prevVisibleIndex;
+    return visibleRenderedLines.length ? 0 : -1;
   }
   function scrollToActive() {
-    const entry = renderedLines[activeLine], scroll = $('lyricsScroll');
-    if (!entry || entry.row.hidden) return;
+    const entry = visibleRenderedLines[visibleAnchorIndex(activeLine)];
+    if (!entry) return;
+    const scroll = $('lyricsScroll');
     const rowRect = entry.row.getBoundingClientRect(), scrollRect = scroll.getBoundingClientRect();
     const top = Math.max(0, scroll.scrollTop + rowRect.top - scrollRect.top - scroll.clientHeight * .34);
     scroll.scrollTo({top, behavior: motionReduced() ? 'auto' : 'smooth'});
@@ -995,49 +1706,67 @@
     // This is one bounded microtask, not an additional animation-frame loop.
     Promise.resolve().then(() => {
       layoutFollowPending = false;
-      if (!state.immersive || $('lyricsColumn').hidden || !follow || lyricDocument?.status !== 'ready' || $('lyricsScroll').clientHeight <= 0) return;
-      const current = timeline.lineIndex(lyricDocument.lines, position(), lyricDocument.offsetMs);
-      if (current < 0 || !renderedLines[current] || renderedLines[current].row.hidden) return;
-      if (current !== activeLine) paintLyrics();
+      const doc = lyricDocument, player = state.player;
+      if (!state.immersive || $('lyricsColumn').hidden || !follow || doc?.status !== 'ready' || $('lyricsScroll').clientHeight <= 0) return;
+      const current = timeline.lineIndex(doc.lines, position(player), doc.offsetMs);
+      if (visibleAnchorIndex(current) < 0) return;
+      if (current !== activeLine) paintLyrics(player);
       else scrollToActive();
     });
   }
   function syncLyricProximity() {
-    const visible = renderedLines.filter(entry => entry && !entry.row.hidden);
-    const activePos = activeLine >= 0 ? visible.findIndex(entry => entry === renderedLines[activeLine]) : -1;
-    for (let i = 0; i < visible.length; i++) {
-      const classes = visible[i].row.classList;
-      classes.toggle('lyric-prev', activePos >= 0 && i === activePos - 1);
-      classes.toggle('lyric-next', activePos >= 0 ? i === activePos + 1 : i === 0);
-      classes.toggle('lyric-next-far', activePos >= 0 ? i === activePos + 2 : i === 1);
-    }
+    for (const entry of markedProximity) entry.row.classList.remove(entry.cls);
+    markedProximity.length = 0;
+    const activePos = visibleAnchorIndex(activeLine);
+    const mark = (idx, cls) => {
+      const target = visibleRenderedLines[idx];
+      if (!target) return;
+      target.row.classList.add(cls);
+      markedProximity.push({row: target.row, cls});
+    };
+    if (activePos > 0) mark(activePos - 1, 'lyric-prev');
+    mark(activePos >= 0 ? activePos + 1 : 0, 'lyric-next');
+    mark(activePos >= 0 ? activePos + 2 : 1, 'lyric-next-far');
   }
-  function paintLyrics() {
-    if (!state.immersive || lyricDocument?.status !== 'ready') return;
-    const next = timeline.lineIndex(lyricDocument.lines, position(), lyricDocument.offsetMs);
+  function paintLyrics(player = state.player) {
+    const doc = lyricDocument;
+    if (!state.immersive || doc?.status !== 'ready') return;
+    const offsetMs = doc.offsetMs;
+    const currentPos = position(player);
+    const next = timeline.lineIndex(doc.lines, currentPos, offsetMs);
     if (next !== activeLine) {
       const old = renderedLines[activeLine];
-      if (old) { old.row.classList.remove('active'); for (const word of old.words) word.span.style.setProperty('--word-progress', '0%'); }
+      if (old) {
+        old.row.classList.remove('active');
+        for (const entryWord of old.words) {
+          if (entryWord.lastProgress !== '0%') { entryWord.span.style.setProperty('--word-progress', '0%'); entryWord.lastProgress = '0%'; }
+        }
+      }
       activeLine = next;
       if (renderedLines[next]) renderedLines[next].row.classList.add('active');
       syncLyricProximity();
+      syncFooterLyric(player, next);
       if (follow && next >= 0) scrollToActive();
-    } else if (activeLine < 0) syncLyricProximity();
+    }
     const entry = renderedLines[activeLine];
-    if (entry) for (const {span, word} of entry.words) {
-      const progress = timeline.wordProgress(word, position(), lyricDocument.offsetMs);
-      span.style.setProperty('--word-progress', `${progress == null ? 0 : Math.round(progress * 1000) / 10}%`);
+    if (entry?.words.length) for (const entryWord of entry.words) {
+      const progress = timeline.wordProgress(entryWord.word, currentPos, offsetMs);
+      const formatted = `${progress == null ? 0 : Math.round(progress * 1000) / 10}%`;
+      if (entryWord.lastProgress !== formatted) {
+        entryWord.span.style.setProperty('--word-progress', formatted);
+        entryWord.lastProgress = formatted;
+      }
     }
   }
   function pauseFollow() {
     if (!state.immersive || lyricDocument?.status !== 'ready') return;
     follow = false; $('resumeFollow').hidden = false;
   }
-  $('lyricsScroll').addEventListener('wheel', pauseFollow, {passive: true});
-  $('lyricsScroll').addEventListener('touchmove', pauseFollow, {passive: true});
-  $('lyricsScroll').addEventListener('pointerdown', event => { if (event.target === $('lyricsScroll')) pauseFollow(); });
-  $('lyricsScroll').addEventListener('keydown', event => { if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) pauseFollow(); });
-  $('resumeFollow').addEventListener('click', () => { follow = true; $('resumeFollow').hidden = true; scrollToActive(); });
+  $('lyricsScroll').addEventListener('wheel', pauseFollow, passiveListenerOptions);
+  $('lyricsScroll').addEventListener('touchmove', pauseFollow, passiveListenerOptions);
+  $('lyricsScroll').addEventListener('pointerdown', event => { if (event.target === $('lyricsScroll')) pauseFollow(); }, listenerOptions);
+  $('lyricsScroll').addEventListener('keydown', event => { if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) pauseFollow(); }, listenerOptions);
+  $('resumeFollow').addEventListener('click', () => { follow = true; $('resumeFollow').hidden = true; scrollToActive(); }, listenerOptions);
 
   function resultStatus(result) {
     if (!result) return '无法读取搜索结果，请重试。';
@@ -1101,6 +1830,7 @@
     input.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); search(); } });
     source.addEventListener('change', search);
     row.append(source, input, button('搜索', 'button primary', search, 'search'));
+    app.createGlassSelect?.(source);
     body.append(description, row, status, results); setDialog('搜索歌词', body, backOptions); lyricDialogTrack = id; search();
   }
   async function importCurrentLyrics() {
@@ -1109,9 +1839,23 @@
     const result = await lyricCommand('lyrics:import', {trackId: id});
     if (result && ['ready', 'plain', 'instrumental'].includes(result.status)) notify('本地歌词已绑定。');
   }
-  $('findLyrics').addEventListener('click', showSearch);
-  $('importLyrics').addEventListener('click', () => { void importCurrentLyrics(); });
+  $('findLyrics').addEventListener('click', showSearch, listenerOptions);
+  $('importLyrics').addEventListener('click', () => { void importCurrentLyrics(); }, listenerOptions);
 
-  return Object.freeze({trackActions, playlistActions, playerChanged, settingsChanged, libraryChanged, enterImmersive, leaveImmersive, layoutChanged, stashSettingsControls, registerSettingsSection});
+  function dispose() {
+    mountAudioButton(false);
+    refreshAudioSettings = null;
+    cachedLocalOutputLabel = '';
+    lastSourceOutputName = '';
+    lifecycleController?.abort();
+    stopLyricSchedule();
+    clearContextTimer();
+    cancelCoverMotion();
+    cancelTextMotion();
+    offsetWrites.clear();
+    reducedMotionMedia?.removeEventListener?.('change', motionPreferenceChanged);
+    document.removeEventListener?.('visibilitychange', onVisibilityChange);
+  }
+  return Object.freeze({trackActions, playlistActions, openTrackMenu, openPlaylistMenu, openCollectionMenu, openMultiTrackMenu, choosePlaylistForTracks, confirmRemoveTracks, addTracksToQueue, showQueue, showAudioSettings, getAudioOutputLabel, playerChanged, settingsChanged, libraryChanged, enterImmersive, leaveImmersive, openLyrics, layoutChanged, stashSettingsControls, registerSettingsSection, dispose});
   }});
 })();

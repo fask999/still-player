@@ -16,12 +16,18 @@
     return linear[0] * .2126 + linear[1] * .7152 + linear[2] * .0722;
   }
   function contrast(first, second) { const a = luminance(first), b = luminance(second); return (Math.max(a, b) + .05) / (Math.min(a, b) + .05); }
-  function deriveAccent(value) {
+  function deriveAccent(value, surface = 'dark') {
     const raw = normalize(value) || DEFAULT_ACCENT, components = rgb(raw);
-    // Conservative upper bound for the composited dark glass surfaces.
     let readable = raw;
-    for (let step = 1; contrast(readable, '#465161') < 4.5 && step <= 100; step++) readable = hex(components.map(c => c + (255 - c) * step / 100));
-    const ink = contrast(raw, '#11151D') >= 4.5 ? '#11151D' : contrast(raw, '#FFFFFF') >= 4.5 ? '#FFFFFF' : '#000000';
+    if (surface === 'light') {
+      for (let step = 1; contrast(readable, '#F4F2ED') < 4.5 && step <= 100; step++) readable = hex(components.map(c => c * (1 - step / 100)));
+    } else {
+      // Conservative upper bound for the composited dark glass surfaces.
+      for (let step = 1; contrast(readable, '#465161') < 4.5 && step <= 100; step++) readable = hex(components.map(c => c + (255 - c) * step / 100));
+    }
+    const ink = surface === 'light'
+      ? (contrast(readable, '#FFFFFF') >= 4.5 ? '#FFFFFF' : '#141822')
+      : (contrast(raw, '#11151D') >= 4.5 ? '#11151D' : contrast(raw, '#FFFFFF') >= 4.5 ? '#FFFFFF' : '#000000');
     return {raw, readable, ink, rgb: components.join(', '), readableRgb: rgb(readable).join(', ')};
   }
   function createAccentController({initial = DEFAULT_ACCENT, initialMode = 'color', save, paint, onCommit = () => {}, onError = () => {}}) {
@@ -155,7 +161,8 @@
       if (time >= flatAt) { resetDisplay(); return; }
       let levels;
       if (time >= fadeAt) {
-        const scale = (flatAt - time) / (flatAt - Math.max(lastDrawAt, fadeAt));
+        const denom = flatAt - Math.max(lastDrawAt, fadeAt);
+        const scale = denom > 0 ? Math.max(0, Math.min(1, (flatAt - time) / denom)) : 0;
         levels = shown.map(level => level * scale);
       } else {
         const elapsed = Math.max(0, time - lastDrawAt);
@@ -241,7 +248,7 @@
   }
 
   function contextNeighbors(player, context) {
-    if (!context || context.status !== 'ready' || context.source !== player.source || !['local', 'apple'].includes(player.source) || !context.contextId || !Number.isInteger(context.currentIndex) || !Array.isArray(context.items)) return null;
+    if (!context || context.status !== 'ready' || context.source !== player.source || player.source !== 'local' || !context.contextId || !Number.isInteger(context.currentIndex) || !Array.isArray(context.items)) return null;
     if (Number.isInteger(context.generation) && Number.isInteger(player.generation) && context.generation !== player.generation) return null;
     if (context.currentIndex < 0 || !context.items.every(item => item && Number.isInteger(item.index) && item.index >= 0 && typeof item.key === 'string' && item.key) || new Set(context.items.map(item => item.index)).size !== context.items.length || new Set(context.items.map(item => item.key)).size !== context.items.length) return null;
     const byIndex = new Map(context.items.map(item => [item.index, item]));
@@ -261,8 +268,14 @@
   const api = {...helpers};
   let accentController, appearanceControls = null, listeningSignature = '', playbackContext = null, playbackContextOwner = null, backdropController, backdropFront = 0, backdropOrder = 0, sleeveGesture, gestureBusy = false, spectrumController, spectrumTimer = null, spectrumInFlight = false, spectrumDisposed = false;
   let spectrumLevels = ZERO_LEVELS;
+  let cachedAccentReadable = DEFAULT_ACCENT, cachedAccentReadableRgb = '168, 185, 255';
+  let spectrumCanvas = null, spectrumCtx = null, spectrumResizeObserver = null;
+  let spectrumCssWidth = 0, spectrumCssHeight = 0, spectrumDpr = 1;
+  let spectrumGradients = null, spectrumProgress = 0, hasSpectrumProgress = false;
   let motionTrack, motionPlaying, motionAvailable = false;
   const playbackMotions = new Map();
+  const BACKDROP_CLEANUP_MS = 800;
+  const layerCleanups = [null, null, null];
   const reducedMotionMedia = window.matchMedia?.('(prefers-reduced-motion: reduce)');
   const app = () => suppliedApp;
   const motionReduced = () => !!app().state.settings.appearance?.reducedMotion || !!reducedMotionMedia?.matches;
@@ -274,8 +287,17 @@
     playbackMotions.set(slot, motion);
     motion.finished.then(() => { if (playbackMotions.get(slot) === motion) playbackMotions.delete(slot); }, () => { if (playbackMotions.get(slot) === motion) playbackMotions.delete(slot); });
   }
+  function isLightSurface() {
+    return document.body?.dataset?.theme === 'paper-light' && !document.body.classList.contains('listening');
+  }
   function paintAccent(value, mode = 'color') {
-    const selected = normalize(value) || DEFAULT_ACCENT, color = deriveAccent(mode === 'none' ? '#C7CDD6' : selected), style = document.body.style;
+    const light = isLightSurface();
+    const selected = normalize(value) || DEFAULT_ACCENT;
+    const baseHex = mode === 'none' ? (light ? '#3B56C2' : '#C7CDD6') : selected;
+    const color = deriveAccent(baseHex, light ? 'light' : 'dark'), style = document.body.style;
+    const accentChanged = cachedAccentReadable !== color.readable || cachedAccentReadableRgb !== color.readableRgb;
+    cachedAccentReadable = color.readable;
+    cachedAccentReadableRgb = color.readableRgb;
     document.body.dataset.accentMode = mode;
     for (const [key, entry] of Object.entries({'--accent': color.raw, '--accent-rgb': color.rgb, '--accent-readable': color.readable, '--accent-readable-rgb': color.readableRgb, '--accent-ink': color.ink, '--amber': color.readable, '--amber-soft': color.readable})) style.setProperty(key, entry);
     if (appearanceControls) {
@@ -285,11 +307,15 @@
       for (const swatch of appearanceControls.swatches) swatch.setAttribute('aria-pressed', String(mode === 'color' && swatch.dataset.color === selected));
       for (const control of appearanceControls.modes) control.setAttribute('aria-pressed', String(control.dataset.mode === mode));
     }
+    if (accentChanged) {
+      spectrumGradients = null;
+      if (spectrumLevels !== ZERO_LEVELS) renderSpectrumCanvas();
+    }
   }
   function controller() {
     if (!accentController) accentController = createAccentController({
       initial: app().state.settings.appearance?.accentColor,
-      initialMode: app().state.settings.appearance?.accentMode,
+      initialMode: app().state.settings.appearance?.accentMode ?? 'none',
       paint: paintAccent,
       save: (color, mode) => app().invoke('settings:update', {patch: {appearance: {accentColor: color, accentMode: mode}}}, {quiet: true}),
       onCommit: (color, _result, mode) => { app().actions.acceptAppearance({accentColor: color, accentMode: mode}); },
@@ -297,14 +323,66 @@
     });
     return accentController;
   }
+  function cancelLayerCleanup(index) {
+    const pending = layerCleanups[index];
+    if (!pending) return;
+    layerCleanups[index] = null;
+    pending.layer?.removeEventListener('transitionend', pending.onEnd);
+    clearTimeout(pending.timer);
+  }
+  function cancelBackdropCleanups() {
+    for (let index = 0; index < layerCleanups.length; index++) cancelLayerCleanup(index);
+  }
   function backdrop() {
     if (backdropController) return backdropController;
     const layers = [app().$('coverBackdropA'), app().$('coverBackdropB'), app().$('coverBackdropC')];
     const opacity = (layer, value, immediate) => { layer.style.transition = immediate ? 'none' : ''; layer.style.opacity = String(value); layer.classList.toggle('is-active', value > 0); };
+    const scheduleLayerCleanup = (index, shouldClear) => {
+      cancelLayerCleanup(index);
+      const layer = layers[index];
+      if (!layer?.childNodes?.length) return;
+      const finish = () => {
+        cancelLayerCleanup(index);
+        if (shouldClear()) layer.replaceChildren();
+      };
+      const onEnd = event => {
+        if (event.target !== layer || event.propertyName !== 'opacity') return;
+        finish();
+      };
+      const timer = setTimeout(finish, BACKDROP_CLEANUP_MS);
+      layerCleanups[index] = {layer, onEnd, timer};
+      layer.addEventListener('transitionend', onEnd);
+    };
+    function preblurBackdrop(image) {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = 160;
+        canvas.height = 160;
+        const ctx = canvas.getContext?.('2d');
+        if (!ctx || typeof ctx.drawImage !== 'function') return image;
+        const natW = Number(image.naturalWidth) || 0, natH = Number(image.naturalHeight) || 0;
+        ctx.fillStyle = '#0e1015';
+        ctx.fillRect?.(0, 0, 160, 160);
+        ctx.filter = 'blur(12px)';
+        if (natW > 0 && natH > 0) {
+          const crop = Math.min(natW, natH);
+          ctx.drawImage(image, (natW - crop) * 0.5, (natH - crop) * 0.44, crop, crop, -16, -16, 192, 192);
+        } else {
+          ctx.drawImage(image, -16, -16, 192, 192);
+        }
+        ctx.filter = 'none';
+        canvas.className = 'backdrop-image backdrop-preblurred';
+        canvas.setAttribute?.('aria-hidden', 'true');
+        image.removeAttribute?.('src');
+        return canvas;
+      } catch {
+        return image;
+      }
+    }
     backdropController = createBackdropController({
       load: url => new Promise((resolve, reject) => {
         const image = document.createElement('img'); image.className = 'backdrop-image'; image.alt = ''; image.decoding = 'async';
-        image.addEventListener('load', () => { Promise.resolve().then(() => typeof image.decode === 'function' ? image.decode() : undefined).then(() => resolve(image), reject); }, {once: true});
+        image.addEventListener('load', () => { Promise.resolve().then(() => typeof image.decode === 'function' ? image.decode() : undefined).then(() => resolve(preblurBackdrop(image)), reject); }, {once: true});
         image.addEventListener('error', () => reject(new Error('Artwork unavailable')), {once: true}); image.src = url;
       }),
       commit: (image, {immediate}) => {
@@ -313,25 +391,54 @@
         // preceding layers finish fading; reuse the least visible older layer.
         const next = layers.map((layer, index) => ({index, visible: Number.parseFloat(window.getComputedStyle?.(layer)?.opacity ?? layer.style.opacity) || 0}))
           .filter(item => item.index !== backdropFront).sort((a, b) => a.visible - b.visible)[0].index;
-        const layer = layers[next]; layer.style.zIndex = String(++backdropOrder);
+        const layer = layers[next];
+        cancelLayerCleanup(next);
+        backdropOrder = (backdropOrder % 900) + 1;
+        layers.forEach((other, index) => {
+          if (index === next) other.style.zIndex = '3';
+          else if (index === backdropFront) other.style.zIndex = '2';
+          else other.style.zIndex = '1';
+        });
         opacity(layer, 0, true); layer.replaceChildren(image);
         // Commit the decoded image while invisible, then crossfade only opacity.
         void layer.offsetWidth;
-        opacity(layer, 1, immediate); layers.forEach((older, index) => { if (index !== next) opacity(older, 0, immediate); }); backdropFront = next;
+        opacity(layer, 1, immediate);
+        layers.forEach((older, index) => {
+          if (index === next) return;
+          opacity(older, 0, immediate);
+          if (immediate) { cancelLayerCleanup(index); older.replaceChildren(); }
+          else scheduleLayerCleanup(index, () => backdropFront !== index && !older.classList.contains('is-active'));
+        });
+        backdropFront = next;
         document.body.classList.add('has-cover-backdrop');
       },
       clear: ({immediate}) => {
-        layers.forEach(layer => opacity(layer, 0, immediate)); document.body.classList.remove('has-cover-backdrop');
+        layers.forEach((layer, index) => {
+          opacity(layer, 0, immediate);
+          if (immediate) { cancelLayerCleanup(index); layer.replaceChildren(); }
+          else scheduleLayerCleanup(index, () => !document.body.classList.contains('has-cover-backdrop') && !layer.classList.contains('is-active'));
+        });
+        document.body.classList.remove('has-cover-backdrop');
       },
       settle: () => {
-        layers.forEach((layer, index) => opacity(layer, index === backdropFront && document.body.classList.contains('has-cover-backdrop') ? 1 : 0, true));
+        layers.forEach((layer, index) => {
+          cancelLayerCleanup(index);
+          const keep = index === backdropFront && document.body.classList.contains('has-cover-backdrop');
+          opacity(layer, keep ? 1 : 0, true);
+          if (!keep) layer.replaceChildren();
+        });
       }
     });
     return backdropController;
   }
   api.updateBackdrop = (track, retry = false) => {
+    if (!app().state.immersive) {
+      if (backdropController) backdropController.update({key: '', url: '', reducedMotion: true});
+      else document.body.classList.remove('has-cover-backdrop');
+      return;
+    }
     const player = app().state.player;
-    const current = track || player.currentTrack || ((player.source || player.lastSource) === 'apple' ? null : app().tracks().find(item => item.id === player.currentTrackId));
+    const current = track || player.currentTrack || app().getTrack(player.currentTrackId);
     const source = player.source || player.lastSource || '';
     const key = current ? `${source}:${current.id || player.currentTrackId || ''}:${player.generation ?? ''}` : '';
     const selectedCover = app().coverUrl(current, 'large');
@@ -339,11 +446,25 @@
     backdrop().update({key, url, retry, reducedMotion: motionReduced()});
   };
   api.retryArtwork = () => { api.updateBackdrop(undefined, true); app().retryVisibleArtwork(); };
-  api.settingsChanged = settings => { controller().receive(settings.appearance?.accentColor, settings.appearance?.accentMode); if (motionReduced()) cancelPlaybackMotions(); syncSpectrum(); api.updateBackdrop(); };
+  api.refreshTheme = () => {
+    const draft = controller().snapshotTheme().draft;
+    paintAccent(draft.accentColor, draft.accentMode);
+  };
+  api.settingsChanged = settings => {
+    const theme = ['obsidian', 'warm-studio', 'paper-light'].includes(settings.appearance?.theme) ? settings.appearance.theme : 'obsidian';
+    document.body.dataset.theme = theme;
+    controller().receive(settings.appearance?.accentColor, settings.appearance?.accentMode ?? 'none');
+    api.refreshTheme();
+    if (motionReduced()) cancelPlaybackMotions();
+    syncSpectrum();
+    api.updateBackdrop();
+  };
   api.playerChanged = player => {
     sleeveGesture?.cancelIfChanged(gestureKey());
     syncSpectrum();
     api.updateBackdrop();
+    extensions.acousticStage?.playerChanged?.(player);
+    extensions.drawer?.playerChanged?.(player);
     document.body.classList.toggle('is-playing', player.state === 'playing' && player.available === true);
     document.body.classList.toggle('has-listening-track', !!(player.currentTrackId || player.currentTrack) && ['playing', 'paused'].includes(player.state));
     const id = player.currentTrackId || player.currentTrack?.id || '', source = player.source || player.lastSource || '';
@@ -357,8 +478,6 @@
       animatePlayback('toggle', app().$('toggleIcon').parentElement, [{opacity: .62, transform: 'scale(.84)'}, {opacity: 1, transform: 'none'}], 200);
     }
     motionTrack = trackKey; motionPlaying = playing; motionAvailable = player.available === true;
-    const duration = Number(player.duration), position = Number(player.position);
-    document.body.style.setProperty('--playback-fraction', String(duration > 0 && Number.isFinite(position) ? Math.max(0, Math.min(1, position / duration)) : 0));
     app().$('listeningState').textContent = player.state === 'playing' ? '正在聆听 · NOW PLAYING' : player.state === 'paused' ? '已暂停 · PAUSED' : player.state === 'stopped' ? '已停止 · STOPPED' : '尚未播放';
   };
   api.renderListening = track => {
@@ -394,43 +513,251 @@
   };
   api.contextChanged = context => { playbackContext = context; playbackContextOwner = context ? gestureKey() : null; if (app().state.immersive) api.renderListening(app().state.player.currentTrack); };
   api.controlsChanged = () => { syncSpectrum(); if (app().state.immersive) api.renderListening(app().state.player.currentTrack); };
-  api.renderRail = () => {
-    const {node, button, cover, coverReference, clean, $, playlists} = app(), root = $('railCollections');
-    app().clearContent(root);
-    const open = async (view, detail) => {
-      await app().selectSource('local');
-      if (app().state.browseSource !== 'local') return;
-      app().setView(view); if (detail) app().openDetail(detail);
-    };
-    const navigation = node('nav', 'listening-navigation'), roving = []; navigation.setAttribute('aria-label', '本地音乐库');
-    for (const [view, label, icon] of [['albums', '专辑', 'album'], ['library', '曲目', 'music'], ['playlists', '播放列表', 'playlist']]) { const entry = button(label, 'listening-nav-item', () => open(view), icon); navigation.append(entry); roving.push({key: `nav:${view}`, controls: [entry]}); }
-    root.append(navigation);
-    const lists = playlists();
-    if (!lists.length) { app().configureRoving(root, roving, null, 'rail', '本地音乐导航'); return; }
-    const shelf = node('div', 'rail-playlists');
-    for (const list of lists) {
-      const title = clean(list.name, '未命名列表'), ids = Array.isArray(list.trackIds) ? list.trackIds : [];
-      const entry = button('', 'rail-playlist', () => open('playlists', {type: 'playlist', id: list.id, title}));
-      const art = node('span', 'rail-list-cover'), copy = node('span', 'rail-list-copy');
-      const reference = coverReference(ids); cover(art, reference.resolve(), 'playlist', reference);
-      copy.append(node('strong', '', title), node('small', '', `${ids.length} 首`)); entry.append(art, copy); shelf.append(entry); roving.push({key: `playlist:${list.id}`, controls: [entry]});
+  function syncSpectrumCanvasSize(fallbackRect = null) {
+    if (spectrumDisposed || !spectrumCanvas) return false;
+    const waveSeek = app().$('waveSeek');
+    if (!waveSeek) return false;
+    const rect = waveSeek.getBoundingClientRect?.();
+    let cssWidth = Number(rect?.width);
+    let cssHeight = Number(rect?.height);
+    if (!(cssWidth > 0) || !(cssHeight > 0)) {
+      cssWidth = Number(fallbackRect?.width) || Number(waveSeek.clientWidth) || Number(waveSeek.offsetWidth) || 0;
+      cssHeight = Number(fallbackRect?.height) || Number(waveSeek.clientHeight) || Number(waveSeek.offsetHeight) || 0;
     }
-    root.append(shelf);
-    app().configureRoving(root, roving, null, 'rail', '本地音乐导航');
-  };
-  function paintSpectrum(levels) {
-    const {$, node} = app(), next = levels || ZERO_LEVELS;
-    const changedVisibility = (spectrumLevels === ZERO_LEVELS) !== (next === ZERO_LEVELS);
-    for (const target of [$('footerWave'), $('footerWavePlayed')]) {
-      const createBars = !!levels && target.children.length === 0;
-      if (createBars) target.append(...levels.map(() => node('span', 'spectrum-bar')));
-      if (changedVisibility) target.classList.toggle('spectrum-empty', !levels);
-      next.forEach((level, index) => {
-        if (createBars || level !== spectrumLevels[index]) target.children[index].style.setProperty('--band-level', String(level));
+    if (!(cssWidth > 0) || !(cssHeight > 0)) {
+      spectrumCssWidth = 0;
+      spectrumCssHeight = 0;
+      return false;
+    }
+    const rawDpr = Number(window.devicePixelRatio);
+    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.max(1, Math.min(4, rawDpr)) : 1;
+    const pixelWidth = Math.max(1, Math.round(cssWidth * dpr));
+    const pixelHeight = Math.max(1, Math.round(cssHeight * dpr));
+    if (spectrumCanvas.width !== pixelWidth || spectrumCanvas.height !== pixelHeight || spectrumDpr !== dpr || spectrumCssWidth !== cssWidth || spectrumCssHeight !== cssHeight) {
+      spectrumCanvas.width = pixelWidth;
+      spectrumCanvas.height = pixelHeight;
+      spectrumDpr = dpr;
+      spectrumCssWidth = cssWidth;
+      spectrumCssHeight = cssHeight;
+      spectrumGradients = null;
+    }
+    return true;
+  }
+  function ensureSpectrumCanvas() {
+    if (spectrumDisposed) return null;
+    const waveSeek = app().$('waveSeek');
+    if (!waveSeek) return null;
+    if (!spectrumCanvas || spectrumCanvas.parentElement !== waveSeek) {
+      const existing = waveSeek.querySelector?.('.spectrum-canvas') || null;
+      spectrumCanvas = existing || document.createElement('canvas');
+      spectrumCanvas.className = 'spectrum-canvas';
+      spectrumCanvas.setAttribute?.('aria-hidden', 'true');
+      spectrumCanvas.classList?.toggle('spectrum-empty', spectrumLevels === ZERO_LEVELS);
+      if (!existing) waveSeek.append(spectrumCanvas);
+      spectrumCtx = null;
+      spectrumGradients = null;
+    }
+    if (!spectrumResizeObserver && typeof window.ResizeObserver === 'function') {
+      spectrumResizeObserver = new window.ResizeObserver(entries => {
+        if (spectrumDisposed) return;
+        if (syncSpectrumCanvasSize(entries?.[0]?.contentRect) && spectrumLevels !== ZERO_LEVELS) renderSpectrumCanvas();
       });
+      spectrumResizeObserver.observe(waveSeek);
+    }
+    syncSpectrumCanvasSize();
+    return spectrumCanvas;
+  }
+  function currentSpectrumProgress() {
+    if (hasSpectrumProgress) return spectrumProgress;
+    const seek = app().$('seek');
+    const min = Number(seek?.min) || 0, max = Number(seek?.max), val = Number(seek?.value);
+    if (!Number.isFinite(max) || !Number.isFinite(val) || max <= min) return 0;
+    return Math.max(0, Math.min(1, (val - min) / (max - min)));
+  }
+  const spectrumSmoothBuf = new Float32Array(SPECTRUM_BANDS);
+  function getSpectrumGradients(ctx, height, spectrumMaxHeight) {
+    const light = isLightSurface();
+    if (spectrumGradients && spectrumGradients.height === height && spectrumGradients.spectrumMaxHeight === spectrumMaxHeight &&
+        spectrumGradients.accent === cachedAccentReadable && spectrumGradients.accentRgb === cachedAccentReadableRgb &&
+        spectrumGradients.light === light) {
+      return spectrumGradients;
+    }
+    const top = (height - spectrumMaxHeight) / 2, bottom = top + spectrumMaxHeight;
+    let played = cachedAccentReadable, unplayed = light ? 'rgba(20, 24, 34, 0.24)' : 'rgba(255, 254, 250, 0.44)';
+    if (typeof ctx.createLinearGradient === 'function') {
+      const playedGrad = ctx.createLinearGradient(0, top, 0, bottom);
+      if (light) {
+        playedGrad.addColorStop(0, `rgba(${cachedAccentReadableRgb}, 0.42)`);
+        playedGrad.addColorStop(0.5, cachedAccentReadable);
+        playedGrad.addColorStop(1, `rgba(${cachedAccentReadableRgb}, 0.42)`);
+      } else {
+        playedGrad.addColorStop(0, `rgba(${cachedAccentReadableRgb}, 0.28)`);
+        playedGrad.addColorStop(0.32, cachedAccentReadable);
+        playedGrad.addColorStop(0.5, '#FFFFFF');
+        playedGrad.addColorStop(0.68, cachedAccentReadable);
+        playedGrad.addColorStop(1, `rgba(${cachedAccentReadableRgb}, 0.28)`);
+      }
+      played = playedGrad;
+      const unplayedGrad = ctx.createLinearGradient(0, top, 0, bottom);
+      if (light) {
+        unplayedGrad.addColorStop(0, 'rgba(20, 24, 34, 0.12)');
+        unplayedGrad.addColorStop(0.5, 'rgba(20, 24, 34, 0.34)');
+        unplayedGrad.addColorStop(1, 'rgba(20, 24, 34, 0.12)');
+      } else {
+        unplayedGrad.addColorStop(0, 'rgba(210, 222, 242, 0.10)');
+        unplayedGrad.addColorStop(0.5, 'rgba(246, 249, 255, 0.42)');
+        unplayedGrad.addColorStop(1, 'rgba(210, 222, 242, 0.10)');
+      }
+      unplayed = unplayedGrad;
+    }
+    spectrumGradients = {played, unplayed, height, spectrumMaxHeight, accent: cachedAccentReadable, accentRgb: cachedAccentReadableRgb, light};
+    return spectrumGradients;
+  }
+  function addRoundedBar(ctx, x, y, w, h, r) {
+    const radius = Math.max(0, Math.min(r, w / 2, h / 2));
+    if (typeof ctx.roundRect === 'function') { ctx.roundRect(x, y, w, h, radius); return; }
+    if (radius <= 0 && typeof ctx.rect === 'function') { ctx.rect(x, y, w, h); return; }
+    if (typeof ctx.moveTo === 'function' && typeof ctx.lineTo === 'function' && typeof ctx.arcTo === 'function') {
+      ctx.moveTo(x + radius, y);
+      ctx.lineTo(x + w - radius, y);
+      ctx.arcTo(x + w, y, x + w, y + radius, radius);
+      ctx.lineTo(x + w, y + h - radius);
+      ctx.arcTo(x + w, y + h, x + w - radius, y + h, radius);
+      ctx.lineTo(x + radius, y + h);
+      ctx.arcTo(x, y + h, x, y + h - radius, radius);
+      ctx.lineTo(x, y + radius);
+      ctx.arcTo(x, y, x + radius, y, radius);
+      ctx.closePath?.();
+      return;
+    }
+    ctx.rect?.(x, y, w, h);
+  }
+  function sampleSpectrumSmooth(levels, frac) {
+    const pos = Math.max(0, Math.min(SPECTRUM_BANDS - 1, frac * (SPECTRUM_BANDS - 1)));
+    const i1 = Math.floor(pos), t = pos - i1;
+    const p0 = Math.max(0, Math.min(1, Number(levels[Math.max(0, i1 - 1)]) || 0));
+    const p1 = Math.max(0, Math.min(1, Number(levels[i1]) || 0));
+    const p2 = Math.max(0, Math.min(1, Number(levels[Math.min(SPECTRUM_BANDS - 1, i1 + 1)]) || 0));
+    const p3 = Math.max(0, Math.min(1, Number(levels[Math.min(SPECTRUM_BANDS - 1, i1 + 2)]) || 0));
+    const t2 = t * t, t3 = t2 * t;
+    return Math.max(0, Math.min(1, 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3)));
+  }
+  function traceSpectrumBars(ctx, levels, width, height, spectrumMaxHeight) {
+    const dense = width > 360;
+    const count = dense ? Math.min(320, Math.max(SPECTRUM_BANDS, Math.round(width / 2.4))) : SPECTRUM_BANDS;
+    const pitch = count > 1 ? width / count : width;
+    const barWidth = dense ? Math.max(1.2, Math.min(2.0, pitch * 0.56)) : Math.max(1, Math.min(5, (width - count * 2) / count));
+    const step = count > 1 ? Math.max(barWidth, (width - barWidth) / (count - 1)) : 0;
+    const startX = Math.max(0, (width - (barWidth + step * (count - 1))) / 2);
+    const centerY = height / 2;
+    let source = levels;
+    if (dense) {
+      const smoothed = spectrumSmoothBuf;
+      for (let i = 0; i < SPECTRUM_BANDS; i++) {
+        const l = Math.max(0, Math.min(1, Number(levels[Math.max(0, i - 1)]) || 0));
+        const c = Math.max(0, Math.min(1, Number(levels[i]) || 0));
+        const r = Math.max(0, Math.min(1, Number(levels[Math.min(SPECTRUM_BANDS - 1, i + 1)]) || 0));
+        smoothed[i] = l * 0.2 + c * 0.6 + r * 0.2;
+      }
+      source = smoothed;
+    }
+    let drawn = false;
+    for (let i = 0; i < count; i++) {
+      const level = dense
+        ? sampleSpectrumSmooth(source, count > 1 ? i / (count - 1) : 0)
+        : Math.max(0, Math.min(1, Number(levels[i]) || 0));
+      if (!(level > 0)) continue;
+      const barHeight = level * spectrumMaxHeight;
+      if (!(barHeight > 0)) continue;
+      const x = startX + i * step;
+      const y = centerY - barHeight / 2;
+      addRoundedBar(ctx, x, y, barWidth, barHeight, Math.min(barWidth / 2, barHeight / 2, 3));
+      drawn = true;
+    }
+    return drawn;
+  }
+  function clearSpectrumCanvas() {
+    if (!spectrumCanvas) return;
+    const ctx = spectrumCtx || spectrumCanvas.getContext?.('2d') || null;
+    if (!ctx) return;
+    spectrumCtx = ctx;
+    ctx.clearRect?.(0, 0, spectrumCanvas.width || 0, spectrumCanvas.height || 0);
+  }
+  function renderSpectrumCanvas() {
+    if (spectrumDisposed || !spectrumCanvas) return;
+    if (!(spectrumCssWidth > 0) || !(spectrumCssHeight > 0)) {
+      if (!syncSpectrumCanvasSize()) return;
+    }
+    const ctx = spectrumCtx || spectrumCanvas.getContext?.('2d') || null;
+    if (!ctx) return;
+    spectrumCtx = ctx;
+    ctx.clearRect(0, 0, spectrumCanvas.width, spectrumCanvas.height);
+    if (spectrumLevels === ZERO_LEVELS) return;
+    const width = spectrumCssWidth, height = spectrumCssHeight, dpr = spectrumDpr;
+    const spectrumMaxHeight = Math.min(height, height <= 44 ? 30 : 34);
+    const gradients = getSpectrumGradients(ctx, height, spectrumMaxHeight);
+    const splitX = width * currentSpectrumProgress();
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    if (splitX <= 0) {
+      ctx.beginPath();
+      if (traceSpectrumBars(ctx, spectrumLevels, width, height, spectrumMaxHeight)) {
+        ctx.fillStyle = gradients.unplayed;
+        ctx.fill();
+      }
+    } else if (splitX >= width) {
+      ctx.beginPath();
+      if (traceSpectrumBars(ctx, spectrumLevels, width, height, spectrumMaxHeight)) {
+        ctx.fillStyle = gradients.played;
+        ctx.fill();
+      }
+    } else {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, splitX, height);
+      ctx.clip();
+      ctx.beginPath();
+      if (traceSpectrumBars(ctx, spectrumLevels, width, height, spectrumMaxHeight)) {
+        ctx.fillStyle = gradients.played;
+        ctx.fill();
+      }
+      ctx.restore();
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(splitX, 0, width - splitX, height);
+      ctx.clip();
+      ctx.beginPath();
+      if (traceSpectrumBars(ctx, spectrumLevels, width, height, spectrumMaxHeight)) {
+        ctx.fillStyle = gradients.unplayed;
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+  function paintSpectrum(levels) {
+    const {$} = app(), next = levels || ZERO_LEVELS;
+    const changedVisibility = (spectrumLevels === ZERO_LEVELS) !== (next === ZERO_LEVELS);
+    const targets = [$('footerWave'), $('footerWavePlayed')];
+    if (levels && !spectrumDisposed) ensureSpectrumCanvas();
+    if (changedVisibility) {
+      for (const target of targets) target?.classList.toggle('spectrum-empty', !levels);
+      spectrumCanvas?.classList.toggle('spectrum-empty', !levels);
     }
     spectrumLevels = next;
+    extensions.acousticStage?.onSpectrumLevels?.(next === ZERO_LEVELS ? null : next);
+    if (spectrumDisposed) return;
+    if (next === ZERO_LEVELS) { clearSpectrumCanvas(); return; }
+    renderSpectrumCanvas();
   }
+  api.seekProgressChanged = fraction => {
+    const numeric = Number(fraction);
+    const clamped = Number.isFinite(numeric) ? Math.max(0, Math.min(1, numeric)) : 0;
+    const changed = !hasSpectrumProgress || clamped !== spectrumProgress;
+    hasSpectrumProgress = true;
+    spectrumProgress = clamped;
+    if (changed && !spectrumDisposed && spectrumLevels !== ZERO_LEVELS) renderSpectrumCanvas();
+  };
   function spectrum() {
     if (!spectrumController) spectrumController = createSpectrumController({paint: paintSpectrum, now: () => window.performance.now(),
       requestFrame: callback => window.requestAnimationFrame(callback), cancelFrame: frame => window.cancelAnimationFrame(frame)});
@@ -457,7 +784,7 @@
       if (spectrumAllowed()) spectrum().receive(frame, {owner, rttMs: Math.max(0, window.performance.now() - started)});
     } finally {
       spectrumInFlight = false;
-      if (spectrumAllowed() && spectrum().eligible() && spectrumTimer === null) spectrumTimer = setTimeout(pollSpectrum, Math.max(0, 50 - (window.performance.now() - started)));
+      if (spectrumAllowed() && spectrum().eligible() && spectrumTimer === null) spectrumTimer = setTimeout(pollSpectrum, Math.max(0, 33 - (window.performance.now() - started)));
     }
   }
   api.openAppearance = (options = {}) => {
@@ -465,7 +792,7 @@
     const swatches = [], modes = [], palette = node('div', 'accent-presets'), modeRow = node('div', 'appearance-modes'), canSave = state.capabilities.persistUIState === true;
     body.classList.toggle('is-cover-mode', c.snapshotTheme().draft.accentMode === 'none');
     for (const [mode, label] of [['none', '封面原色'], ['color', '主题色']]) {
-      const control = button(label, 'button appearance-mode', () => { appearanceControls.textEditing = false; c.commitMode(mode); });
+      const control = button(label, 'button appearance-mode', () => { if (appearanceControls) appearanceControls.textEditing = false; c.commitMode(mode); });
       control.dataset.mode = mode; control.disabled = !canSave; control.setAttribute('aria-pressed', String(c.snapshotTheme().draft.accentMode === mode)); modes.push(control); modeRow.append(control);
     }
     body.append(modeRow);
@@ -473,27 +800,27 @@
     picker.type = 'color'; picker.value = c.snapshot().draft; picker.setAttribute('aria-label', '自定义强调色'); picker.disabled = !canSave;
     text.type = 'text'; text.maxLength = 7; text.value = c.snapshot().draft; text.setAttribute('aria-label', '十六进制强调色'); text.placeholder = '#A8B9FF'; text.spellcheck = false; text.disabled = !canSave;
     for (const [name, value] of PRESETS) {
-      const swatch = button(name, 'accent-swatch', () => { appearanceControls.textEditing = false; text.removeAttribute('aria-invalid'); c.commit(value, 'color'); }); swatch.dataset.color = value; swatch.style.setProperty('--swatch', value); swatch.setAttribute('aria-label', `${name} ${value}`); swatch.setAttribute('aria-pressed', String(c.snapshotTheme().draft.accentMode === 'color' && c.snapshot().draft === value)); swatch.disabled = !canSave; swatches.push(swatch); palette.append(swatch);
+      const swatch = button(name, 'accent-swatch', () => { if (appearanceControls) appearanceControls.textEditing = false; text.removeAttribute('aria-invalid'); c.commit(value, 'color'); }); swatch.dataset.color = value; swatch.style.setProperty('--swatch', value); swatch.setAttribute('aria-label', `${name} ${value}`); swatch.setAttribute('aria-pressed', String(c.snapshotTheme().draft.accentMode === 'color' && c.snapshot().draft === value)); swatch.disabled = !canSave; swatches.push(swatch); palette.append(swatch);
     }
-    picker.addEventListener('input', () => { if (canSave) { appearanceControls.textEditing = false; c.preview(picker.value, 'color'); text.value = picker.value.toUpperCase(); } });
+    picker.addEventListener('input', () => { if (canSave) { if (appearanceControls) appearanceControls.textEditing = false; c.preview(picker.value, 'color'); text.value = picker.value.toUpperCase(); } });
     picker.addEventListener('change', () => { if (canSave) c.commit(picker.value, 'color'); });
-    text.addEventListener('input', () => { appearanceControls.textEditing = true; if (canSave) c.preview(text.value, 'color'); });
+    text.addEventListener('input', () => { if (appearanceControls) appearanceControls.textEditing = true; if (canSave) c.preview(text.value, 'color'); });
     const commitText = () => {
       if (!canSave) return;
       if (!normalize(text.value)) { text.setAttribute('aria-invalid', 'true'); notify('请输入完整的六位十六进制颜色，例如 #A8B9FF。'); return; }
-      text.removeAttribute('aria-invalid'); appearanceControls.textEditing = false; c.commit(text.value, 'color');
+      text.removeAttribute('aria-invalid'); if (appearanceControls) appearanceControls.textEditing = false; c.commit(text.value, 'color');
     };
     text.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); commitText(); } });
-    const row = node('div', 'custom-accent'); row.append(picker, text, button('应用颜色', 'button', commitText));
+    const row = node('div', 'custom-accent'); row.append(picker, text, button('应用', 'button', commitText));
     row.children[2].disabled = !canSave;
-    const note = node('p', 'dialog-note', canSave ? '拖动取色器即时预览，松开后保存。输入色值后按 Enter 或应用颜色。' : '当前只读模式无法保存外观。');
-    body.append(palette, row, note); openDialog('光线与外观', body, options);
+    body.append(palette, row); openDialog('外观', body, options);
     appearanceControls = {body, picker, text, swatches, modes, textEditing: false};
   };
   api.dialogChanging = () => { if (appearanceControls) { appearanceControls = null; accentController?.cancelPreview(); } };
   api.updateLayout = () => {
     sleeveGesture?.cancel();
     document.body.dataset.layout = layoutMode(window.innerWidth, window.innerHeight);
+    if (syncSpectrumCanvasSize() && spectrumLevels !== ZERO_LEVELS) renderSpectrumCanvas();
     extensions.features?.layoutChanged();
   };
   api.diagnosticsLayout = () => {
@@ -506,22 +833,40 @@
       appReducedMotion, systemReducedMotion, effectiveReducedMotion: appReducedMotion || systemReducedMotion,
       accentColor: controller().snapshot().draft};
   };
-  let initialized = false;
+  let initialized = false, glassCleanup = null;
+  api.dispose = () => {
+    if (spectrumDisposed) return;
+    spectrumDisposed = true;
+    glassCleanup?.(); glassCleanup = null;
+    cancelBackdropCleanups();
+    sleeveGesture?.cancel();
+    cancelPlaybackMotions(); cancelSpectrumPoll(); spectrumController?.dispose();
+    spectrumResizeObserver?.disconnect(); spectrumResizeObserver = null;
+    clearSpectrumCanvas();
+    spectrumCanvas?.remove?.();
+    spectrumCanvas = null;
+    spectrumCtx = null;
+    spectrumGradients = null;
+    spectrumCssWidth = 0;
+    spectrumCssHeight = 0;
+    spectrumDpr = 1;
+    spectrumProgress = 0;
+    hasSpectrumProgress = false;
+    spectrumLevels = ZERO_LEVELS;
+  };
   api.init = () => {
     if (initialized) return; initialized = true;
-    app().$('dialog')?.addEventListener('close', () => api.dialogChanging());
+    const onDialogClose = () => api.dialogChanging();
+    const onWindowBlur = () => sleeveGesture?.cancel();
+    const motionPreferenceChanged = () => { if (motionReduced()) cancelPlaybackMotions(); syncSpectrum(); api.updateBackdrop(); };
+    app().$('dialog')?.addEventListener('close', onDialogClose);
     api.updateLayout(); window.addEventListener?.('resize', api.updateLayout);
     app().$('footerWave').classList.add('spectrum-empty'); app().$('footerWavePlayed').classList.add('spectrum-empty');
-    const motionPreferenceChanged = () => { if (motionReduced()) cancelPlaybackMotions(); syncSpectrum(); api.updateBackdrop(); };
     reducedMotionMedia?.addEventListener?.('change', motionPreferenceChanged);
     document.addEventListener('visibilitychange', syncSpectrum);
-    window.addEventListener?.('beforeunload', () => {
-      spectrumDisposed = true;
-      document.removeEventListener?.('visibilitychange', syncSpectrum);
-      reducedMotionMedia?.removeEventListener?.('change', motionPreferenceChanged);
-      cancelPlaybackMotions(); cancelSpectrumPoll(); spectrumController?.dispose();
-    }, {once: true});
+    window.addEventListener?.('blur', onWindowBlur);
     const deck = app().$('listeningDeck');
+    const listeningSearch = app().$('listeningSearch');
     sleeveGesture = createSleeveGesture({
       preview: (offset, dragging) => { deck.style.setProperty('--sleeve-drag', `${offset}px`); deck.classList.toggle('sleeve-dragging', dragging); },
       commit: (direction, key) => {
@@ -530,32 +875,54 @@
         Promise.resolve(app().commandTransport(direction)).finally(() => { gestureBusy = false; deck.removeAttribute('aria-busy'); });
       }
     });
-    deck.addEventListener('dragstart', event => event.preventDefault());
-    deck.addEventListener('pointerdown', event => {
+    const onDeckDragStart = event => event.preventDefault();
+    const onDeckPointerDown = event => {
       if (gestureBusy || app().isPlaybackPending() || !app().state.immersive) return;
       sleeveGesture.start({pointerId: event.pointerId, x: event.clientX, y: event.clientY, width: deck.getBoundingClientRect().width, key: gestureKey(), primary: event.isPrimary !== false, button: event.button || 0});
-    });
-    deck.addEventListener('pointermove', event => {
+    };
+    const onDeckPointerMove = event => {
       if (sleeveGesture.move({pointerId: event.pointerId, x: event.clientX, y: event.clientY})) {
         event.preventDefault(); if (!deck.hasPointerCapture?.(event.pointerId)) deck.setPointerCapture?.(event.pointerId);
       }
-    });
-    deck.addEventListener('pointerup', event => {
+    };
+    const onDeckPointerUp = event => {
       sleeveGesture.end({pointerId: event.pointerId, key: gestureKey()});
       if (deck.hasPointerCapture?.(event.pointerId)) deck.releasePointerCapture(event.pointerId);
-    });
-    deck.addEventListener('pointercancel', () => sleeveGesture.cancel());
-    deck.addEventListener('lostpointercapture', () => sleeveGesture.cancel());
-    deck.addEventListener('click', event => { if (sleeveGesture.consumeClick(event.detail)) { event.preventDefault(); event.stopImmediatePropagation(); } }, true);
-    window.addEventListener?.('blur', () => sleeveGesture.cancel());
-    app().$('listeningSearch').addEventListener('click', () => {
+    };
+    const onDeckPointerCancel = () => sleeveGesture.cancel();
+    const onDeckLostPointerCapture = () => sleeveGesture.cancel();
+    const onDeckClick = event => { if (sleeveGesture.consumeClick(event.detail)) { event.preventDefault(); event.stopImmediatePropagation(); } };
+    const onListeningSearchClick = () => {
       extensions.features?.leaveImmersive();
-      app().$(app().state.browseSource === 'apple' ? 'appleSearch' : 'search').focus();
-    });
+      app().$('search').focus();
+    };
+    deck?.addEventListener('dragstart', onDeckDragStart);
+    deck?.addEventListener('pointerdown', onDeckPointerDown);
+    deck?.addEventListener('pointermove', onDeckPointerMove);
+    deck?.addEventListener('pointerup', onDeckPointerUp);
+    deck?.addEventListener('pointercancel', onDeckPointerCancel);
+    deck?.addEventListener('lostpointercapture', onDeckLostPointerCapture);
+    deck?.addEventListener('click', onDeckClick, true);
+    listeningSearch?.addEventListener('click', onListeningSearchClick);
+    glassCleanup = () => {
+      app().$('dialog')?.removeEventListener('close', onDialogClose);
+      window.removeEventListener?.('resize', api.updateLayout);
+      window.removeEventListener?.('blur', onWindowBlur);
+      document.removeEventListener?.('visibilitychange', syncSpectrum);
+      reducedMotionMedia?.removeEventListener?.('change', motionPreferenceChanged);
+      deck?.removeEventListener('dragstart', onDeckDragStart);
+      deck?.removeEventListener('pointerdown', onDeckPointerDown);
+      deck?.removeEventListener('pointermove', onDeckPointerMove);
+      deck?.removeEventListener('pointerup', onDeckPointerUp);
+      deck?.removeEventListener('pointercancel', onDeckPointerCancel);
+      deck?.removeEventListener('lostpointercapture', onDeckLostPointerCapture);
+      deck?.removeEventListener('click', onDeckClick, true);
+      listeningSearch?.removeEventListener('click', onListeningSearchClick);
+    };
   };
   function gestureKey() {
     const player = app().state.player, id = player.currentTrackId || player.currentTrack?.id;
-    return ['local', 'apple'].includes(player.source) && player.available === true && ['playing', 'paused'].includes(player.state) && typeof id === 'string' && id ? `${player.source}:${id}:${player.generation ?? ''}` : null;
+    return player.source === 'local' && player.available === true && ['playing', 'paused'].includes(player.state) && typeof id === 'string' && id ? `${player.source}:${id}:${player.generation ?? ''}` : null;
   }
   return Object.freeze(api);
   }});

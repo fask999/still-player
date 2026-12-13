@@ -70,7 +70,7 @@ jobs:
       - name: Bootstrap exact reviewed verifier Node
         shell: pwsh
         run: ./scripts/prepare-release-tools-node.ps1
-      - name: Reverify exact bytes, create own draft, upload five assets, rehash remotely, publish
+      - name: Reverify exact bytes, create own draft, upload the exact release assets, rehash remotely, publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

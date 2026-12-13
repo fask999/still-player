@@ -16,25 +16,29 @@ function comparableSources(value) {
   return {...value, sources: {...value.sources, local}};
 }
 
-// One timer and one global in-flight read across all generations. Imports start nothing.
-function createRuntimePoll({read, publish, onError = () => {}, intervalMs = 600,
+// One timer with an independent in-flight read per source. Imports start nothing.
+function createRuntimePoll({read, publish, sources = [undefined], onError = () => {}, intervalMs = 600,
   setIntervalFn = setInterval, clearIntervalFn = clearInterval} = {}) {
-  let timer = null, epoch = 0, running = false, inFlight = null;
-  async function tick() {
-    if (!running || inFlight) return;
-    const requested = epoch, token = {};
+  let timer = null, epoch = 0, running = false;
+  const inFlight = new Set();
+  async function tickSource(source, requested) {
     const current = () => running && requested === epoch;
-    inFlight = token;
+    if (!current() || inFlight.has(source)) return;
+    inFlight.add(source);
     try {
-      const value = await read(current);
-      if (current()) await publish(value, current);
-    } catch (error) {if (current()) onError(error);}
-    finally {if (inFlight === token) inFlight = null;}
+      const value = await read(current, source);
+      if (current() && value != null) await publish(value, current, source);
+    } catch (error) {if (current()) onError(error, source);}
+    finally {inFlight.delete(source);}
+  }
+  async function tick() {
+    const requested = epoch;
+    await Promise.all(sources.map(source => tickSource(source, requested)));
   }
   function stop() {
     running = false; epoch++;
     if (timer !== null) {clearIntervalFn(timer); timer = null;}
-    // Do not clear inFlight: a hung older request must never overlap a new read.
+    // Keep each flight until it settles, including across stop/start.
   }
   function start() {
     if (running) return;
@@ -42,6 +46,6 @@ function createRuntimePoll({read, publish, onError = () => {}, intervalMs = 600,
     const scheduledEpoch = epoch;
     timer = setIntervalFn(() => {if (running && scheduledEpoch === epoch) void tick();}, intervalMs);
   }
-  return {start, stop, tick, state: () => ({running, inFlight: inFlight !== null, hasTimer: timer !== null, epoch})};
+  return {start, stop, tick, state: () => ({running, inFlight: inFlight.size > 0, hasTimer: timer !== null, epoch})};
 }
 module.exports = {createRuntimePoll, comparablePlayer, comparableSources};

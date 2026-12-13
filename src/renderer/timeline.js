@@ -9,18 +9,62 @@
     const offset = Number.isFinite(Number(offsetMs)) ? Number(offsetMs) : 0;
     return audio - offset;
   }
-  function lineIndex(lines, positionSeconds, offsetMs) {
-    const now = effectiveTime(positionSeconds, offsetMs);
-    let found = -1;
-    for (let i = 0; i < (Array.isArray(lines) ? lines.length : 0); i++) {
-      const raw = lines[i]?.startMs;
-      if (raw == null || (typeof raw === 'string' && !raw.trim())) continue;
-      const start = Number(raw);
-      if (Number.isFinite(start) && start <= now && (found < 0 || start >= Number(lines[found].startMs))) found = i;
+  const lineIndexCache = new WeakMap();
+  function parseTimestamp(raw) {
+    if (raw == null || (typeof raw === 'string' && !raw.trim())) return NaN;
+    return Number(raw);
+  }
+  function isLineActive(line, now) {
+    const end = parseTimestamp(line?.endMs);
+    return !Number.isFinite(end) || now < end;
+  }
+  function getLineIndexMeta(lines) {
+    let meta = lineIndexCache.get(lines);
+    if (meta && meta.length === lines.length) return meta;
+    const starts = [], indices = [], prefixMaxEnd = [];
+    let sorted = true, prev = -Infinity, maxEnd = -Infinity;
+    for (let i = 0; i < lines.length; i++) {
+      const start = parseTimestamp(lines[i]?.startMs);
+      if (!Number.isFinite(start)) continue;
+      if (start < prev) sorted = false;
+      prev = start;
+      const endVal = parseTimestamp(lines[i]?.endMs);
+      const effectiveEnd = Number.isFinite(endVal) ? endVal : Infinity;
+      maxEnd = Math.max(maxEnd, effectiveEnd);
+      starts.push(start);
+      indices.push(i);
+      prefixMaxEnd.push(maxEnd);
     }
-    if (found < 0) return -1;
-    const rawEnd = lines[found].endMs, end = Number(rawEnd);
-    return rawEnd != null && !(typeof rawEnd === 'string' && !rawEnd.trim()) && Number.isFinite(end) && now >= end ? -1 : found;
+    meta = {length: lines.length, sorted, starts, indices, prefixMaxEnd};
+    lineIndexCache.set(lines, meta);
+    return meta;
+  }
+  function lineIndex(lines, positionSeconds, offsetMs) {
+    if (!Array.isArray(lines) || !lines.length) return -1;
+    const now = effectiveTime(positionSeconds, offsetMs);
+    const meta = lines.length > 16 ? getLineIndexMeta(lines) : null;
+    if (meta?.sorted) {
+      const {starts, indices, prefixMaxEnd} = meta;
+      let lo = 0, hi = starts.length - 1, ans = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (starts[mid] <= now) { ans = mid; lo = mid + 1; }
+        else hi = mid - 1;
+      }
+      if (ans < 0) return -1;
+      if (isLineActive(lines[indices[ans]], now)) return indices[ans];
+      for (let k = ans - 1; k >= 0 && prefixMaxEnd[k] > now; k--) {
+        if (isLineActive(lines[indices[k]], now)) return indices[k];
+      }
+      return -1;
+    } else {
+      let found = -1, bestStart = -Infinity;
+      for (let i = 0; i < lines.length; i++) {
+        const start = parseTimestamp(lines[i]?.startMs);
+        if (Number.isFinite(start) && start <= now && isLineActive(lines[i], now) && (found < 0 || start >= bestStart)) { found = i; bestStart = start; }
+      }
+      return found;
+    }
   }
   function wordProgress(word, positionSeconds, offsetMs) {
     const start = Number(word?.startMs), end = Number(word?.endMs);

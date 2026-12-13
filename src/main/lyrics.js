@@ -10,9 +10,11 @@ const { version: productVersion } = require('../../package.json');
 const { createBoundedSerialFetch } = require('./bounded-serial-fetch');
 const { sourceUrl: qqSourceUrl, validRecord: validQqRecord, SOURCE: QQ_SOURCE } = require('./qq-lyrics');
 const { createEmbeddedLyricsReader } = require('./embedded-lyrics');
+const { createMediaFileReader } = require('./media-file-safety');
 
 const supportedFormats = Object.freeze(['lrc', 'yrc', 'qrc', 'txt', 'json', 'srt']);
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_RETRY_AFTER_MS = 30 * 60 * 1000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_TIMELINE_MS = 24 * 60 * 60 * 1000;
 const TRANSLATION_TOLERANCE_MS = 50;
@@ -80,10 +82,14 @@ function metadataLine(line, metadata) {
   return true;
 }
 
+// Preserve distinct starts for translation matching even when playback clamps them to zero.
+const unclampedLineStarts = new WeakMap();
+
 function finishTimed(lines, format, metadata = {}, durationMs) {
   lines.sort((a, b) => a.startMs - b.startMs);
   if (!lines.some(line => line.text.trim())) fail('未找到有效的歌词正文。');
   const embeddedOffsetMs = metadata.offsetMs || 0;
+  const toPlayback = time => Math.max(0, time - embeddedOffsetMs);
   const lastDuration = Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : undefined;
   const nextStarts = new Array(lines.length);
   let nextDistinct;
@@ -93,22 +99,26 @@ function finishTimed(lines, format, metadata = {}, durationMs) {
   }
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index];
-    if (line.endMs === undefined) {
-      const wordEnd = line.words?.length ? Math.max(...line.words.map(word => word.endMs ?? word.startMs)) : undefined;
-      const end = nextStarts[index] ?? lastDuration ?? wordEnd;
-      if (end !== undefined && end >= line.startMs) line.endMs = end;
+    if (line.words?.some(word => word.endMs < word.startMs)) fail('逐词时间戳顺序无效。');
+    const fileEnd = line.endMs ?? nextStarts[index];
+    // Track duration is already on the playback timeline.
+    let end = fileEnd === undefined ? lastDuration : toPlayback(fileEnd);
+    if (end === undefined && line.words?.length) {
+      const wordEnd = line.words.reduce((latest, word) => Math.max(latest, word.endMs ?? word.startMs), 0);
+      end = toPlayback(wordEnd);
     }
+    if (line.startMs < embeddedOffsetMs) unclampedLineStarts.set(line, line.startMs - embeddedOffsetMs);
+    line.startMs = toPlayback(line.startMs);
+    if (end !== undefined && end >= line.startMs) line.endMs = end;
     if (line.words) {
       for (let wordIndex = 0; wordIndex < line.words.length; wordIndex += 1) {
-        const word = line.words[wordIndex];
-        if (word.endMs === undefined) word.endMs = Math.max(word.startMs, line.words[wordIndex + 1]?.startMs ?? line.endMs ?? word.startMs);
-        if (word.endMs < word.startMs) fail('逐词时间戳顺序无效。');
-        word.startMs -= embeddedOffsetMs;
-        word.endMs -= embeddedOffsetMs;
+        const word = line.words[wordIndex], nextWord = line.words[wordIndex + 1];
+        word.startMs = toPlayback(word.startMs);
+        word.endMs = word.endMs === undefined
+          ? Math.max(word.startMs, nextWord ? toPlayback(nextWord.startMs) : line.endMs ?? word.startMs)
+          : toPlayback(word.endMs);
       }
     }
-    line.startMs -= embeddedOffsetMs;
-    if (line.endMs !== undefined) line.endMs -= embeddedOffsetMs;
   }
   const wordCount = lines.reduce((count, line) => count + (line.words?.length || 0), 0);
   return {
@@ -119,7 +129,7 @@ function finishTimed(lines, format, metadata = {}, durationMs) {
 
 function parseLrc(input, options = {}) {
   const text = textInput(input);
-  const metadata = {};
+  const metadata = Object.create(null);
   const lines = [];
   const plainLines = [];
   let malformed = false;
@@ -175,7 +185,7 @@ function parseLrc(input, options = {}) {
 
 function parseYrc(input, options = {}) {
   const text = textInput(input);
-  const metadata = {};
+  const metadata = Object.create(null);
   const lines = [];
   for (const raw of text.split('\n')) {
     const line = raw.trim();
@@ -227,7 +237,7 @@ function parseQrc(input, options = {}) {
     if (content === undefined) fail('QRC XML 缺少 LyricContent。');
     text = decodeXmlEntities(content).replace(/\r\n?/g, '\n');
   }
-  const metadata = {};
+  const metadata = Object.create(null);
   const lines = [];
   for (const raw of text.split('\n')) {
     const line = raw.trim();
@@ -312,7 +322,8 @@ function parseLyrics(input, options = {}) {
         const original = lyricString(object.yrc) || lyricString(object.lrc) || lyricString(object.syncedLyrics) || lyricString(object.lyric) || lyricString(object.plainLyrics);
         if (!original) fail('歌词 JSON 缺少可识别的明文 yrc/lrc/lyric/syncedLyrics/plainLyrics 字段。');
         if (/^[0-9a-f]{80,}$/i.test(original.trim())) fail('此 QRC JSON 含加密正文，需要先导出为明文。');
-        result = parseLyrics(original, { ...options, format: '' });
+        const { translation: _ignored, ...innerOptions } = options;
+        result = parseLyrics(original, { ...innerOptions, format: '' });
         if (result.status === 'parse-error') return result;
         const translated = lyricString(object.ytlrc) || lyricString(object.tlyric) || lyricString(object.translation) || lyricString(object.trans);
         if (translated) {
@@ -340,18 +351,37 @@ function parseLyrics(input, options = {}) {
 function alignTranslation(original, translated, { toleranceMs = 0 } = {}) {
   const result = clone(original);
   const sourceCounts = new Map(), translations = new Map();
-  for (const line of result) {
-    if (!Number.isFinite(line.startMs) || !line.text.trim()) continue;
-    sourceCounts.set(line.startMs, (sourceCounts.get(line.startMs) || 0) + 1);
+  const sourceZeroStarts = new Set(), translationZeroStarts = new Set();
+  const alignmentStart = line => line.startMs === 0 && line.endMs === 0 ? undefined : unclampedLineStarts.get(line) ?? line.startMs;
+  for (const [index, line] of result.entries()) {
+    const unclampedStart = unclampedLineStarts.get(original[index]);
+    if (unclampedStart !== undefined) unclampedLineStarts.set(line, unclampedStart);
+    const start = alignmentStart(line);
+    if (!Number.isFinite(start) || !line.text.trim()) continue;
+    sourceCounts.set(start, (sourceCounts.get(start) || 0) + 1);
+    if (line.startMs === 0) sourceZeroStarts.add(start);
   }
   for (const line of translated) {
-    if (!Number.isFinite(line.startMs) || !line.text.trim()) continue;
-    const group = translations.get(line.startMs) || new Set();
+    const start = alignmentStart(line);
+    if (!Number.isFinite(start) || !line.text.trim()) continue;
+    if (line.startMs === 0) translationZeroStarts.add(start);
+    const group = translations.get(start) || new Set();
     group.add(line.text);
-    translations.set(line.startMs, group);
+    translations.set(start, group);
   }
   const sortedTimes = map => [...map.keys()].sort((a, b) => a - b);
   const sourceTimes = sortedTimes(sourceCounts), translationTimes = sortedTimes(translations);
+  const ambiguousZero = sourceZeroStarts.size > 1 || translationZeroStarts.size > 1;
+  // Reserve exact and unique zero-point matches before considering nearby rows.
+  const claimedTranslations = new Set(sourceTimes.filter(start => translations.has(start)));
+  let zeroBridge;
+  if (sourceZeroStarts.size === 1 && translationZeroStarts.size === 1) {
+    const [sourceStart] = sourceZeroStarts, [translationStart] = translationZeroStarts;
+    if ((sourceStart < 0 && translationStart === 0) || (sourceStart === 0 && translationStart < 0)) {
+      zeroBridge = { sourceStart, translationStart };
+      claimedTranslations.add(translationStart);
+    }
+  }
   function nearest(target, times) {
     let start = 0, end = times.length;
     while (start < end) {
@@ -365,11 +395,17 @@ function alignTranslation(original, translated, { toleranceMs = 0 } = {}) {
     return leftGap < rightGap ? before : after;
   }
   for (const line of result) {
-    if (!line.text.trim()) continue;
-    let match = translations.has(line.startMs) ? line.startMs : undefined;
-    if (match === undefined && toleranceMs > 0 && sourceCounts.get(line.startMs) === 1) {
-      const candidate = nearest(line.startMs, translationTimes);
-      if (candidate !== undefined && translations.get(candidate).size === 1 && nearest(candidate, sourceTimes) === line.startMs) match = candidate;
+    const start = alignmentStart(line);
+    if (!Number.isFinite(start) || !line.text.trim()) continue;
+    let match;
+    if (translations.has(start)) match = start;
+    else if (start === zeroBridge?.sourceStart) match = zeroBridge.translationStart;
+    else if (toleranceMs > 0 && sourceCounts.get(start) === 1 &&
+        !(ambiguousZero && sourceZeroStarts.has(start))) {
+      const candidate = nearest(start, translationTimes);
+      if (candidate !== undefined && !claimedTranslations.has(candidate) &&
+          !(ambiguousZero && translationZeroStarts.has(candidate)) &&
+          translations.get(candidate).size === 1 && nearest(candidate, sourceTimes) === start) match = candidate;
     }
     if (match !== undefined) {
       const translation = [...translations.get(match)].filter(text => text.trim() !== line.text.trim()).join('\n');
@@ -488,9 +524,10 @@ function createLrclibClient({ fetchImpl = globalThis.fetch, apiBaseUrl = LRCLIB_
             if (response.status === 429) {
               const retry = response.headers.get('retry-after');
               const seconds = retry && /^\d+(?:\.\d+)?$/.test(retry.trim()) ? Number(retry) : NaN;
-              const until = Number.isFinite(seconds) ? Date.now() + seconds * 1000 : Date.parse(retry);
-              const minimum = Number.isFinite(until) && until > Date.now() ? until : Date.now() + 60000;
-              retryAt = Math.min(8640000000000000, minimum + Math.floor(Math.random() * Math.max(0, minimum - Date.now()) * 0.3));
+              const now = Date.now();
+              const until = Number.isFinite(seconds) ? now + seconds * 1000 : Date.parse(retry);
+              const minimum = Number.isFinite(until) && until > now ? Math.min(until, now + MAX_RETRY_AFTER_MS) : now + 60000;
+              retryAt = Math.min(now + MAX_RETRY_AFTER_MS, minimum + Math.floor(Math.random() * Math.max(0, minimum - now) * 0.3));
               await context.cancelBody(response);
               throw new LyricsError('LRCLIB 请求受限，请稍后重试。', 'network-error', 'RATE_LIMITED');
             }
@@ -933,28 +970,9 @@ function createLyricsService(options) {
   async function readState() {
     return readRegular(statePath);
   }
-  async function pruneRecoveryCopies(protectedFile, protectedIdentity) {
-    const pattern = /^state-corrupt-\d+(?:-[a-f0-9-]{36})?\.json$/;
-    const backups = [];
-    const directory = await io.opendir(folder);
-    let count = 0;
-    for await (const item of directory) {
-      if (++count > 4096) throw storageError('歌词恢复目录条目过多，无法保证恢复副本数量上限。');
-      if (!pattern.test(item.name)) continue;
-      const file = path.join(folder, item.name), info = await regular(file);
-      if (info) backups.push({file, time: timestamp(info.mtimeMs)});
-    }
-    backups.sort((a, b) => Number(b.file === protectedFile) - Number(a.file === protectedFile) || b.time - a.time || b.file.localeCompare(a.file));
-    for (const item of backups.slice(3)) {
-      await safeDirectory();
-      if (!sameIdentity(await regular(protectedFile), protectedIdentity)) throw storageError('最新歌词恢复副本已改变，已停止清理旧副本。');
-      if (await regular(item.file)) await io.unlink(item.file);
-    }
-  }
   async function initialize() {
     if (closed) throw new Error('歌词服务已关闭。');
     if (!initializing) initializing = storageTask(async () => {
-      let recoveryNotice;
       try {
         await safeDirectory(true);
         await io.mkdir(folder, {recursive: true, mode: 0o700});
@@ -963,54 +981,47 @@ function createLyricsService(options) {
           stateIdentity = stored.identity;
           activeGraphs++; reportStorage('graph-open');
           try {
-            let loaded;
-            try {
-              loaded = parseStoredState(stored.bytes);
-              reportStorage('graph-parsed', loaded);
-            } catch (error) {
-              loaded = null;
-              // Never move away the sole original. Commit a complete, fsynced
-              // recovery copy before replacing corrupt state with an empty file.
-              const backup = path.join(folder, `state-corrupt-${Date.now()}-${randomUUID()}.json`);
-              const copied = await atomicWrite(backup, stored.bytes);
-              if (!copied) throw storageError('歌词恢复副本未保存，原文件保持不变。');
-              const verifyBackup = async () => {
-                const verified = await readRegular(backup, copied, stored.bytes.length);
-                if (!verified || !verified.bytes.equals(stored.bytes)) throw storageError('最新歌词恢复副本不完整，原文件保持不变。');
-              };
-              await verifyBackup();
-              recoveryNotice = `歌词状态文件损坏，已保留副本：${error.message}`;
-              // The new independently verified copy and the original both exist.
-              // Retention must also run when replacing state keeps failing.
-              await pruneRecoveryCopies(backup, copied).catch(() => {recoveryNotice += '；旧恢复副本清理失败，恢复副本数量可能超过 3 份。';});
-              await verifyBackup();
-              const identity = await atomicWrite(statePath, JSON.stringify(state), {expected: stored.identity});
-              if (!identity) throw storageError('歌词状态恢复未保存，原文件保持不变。');
-              stateIdentity = identity;
-              state.recoveryWarning = recoveryNotice;
-            }
-            if (loaded) publishState(loaded);
-            loaded = null;
+            const loaded = parseStoredState(stored.bytes);
+            reportStorage('graph-parsed', loaded);
+            publishState(loaded);
           } finally {activeGraphs--; reportStorage('graph-close');}
         }
-      } catch (error) {readOnly(error); if (recoveryNotice) state.recoveryWarning += `；${recoveryNotice}`;}
+      } catch (error) {readOnly(error);}
       return {supportedFormats: [...supportedFormats], ...(state.recoveryWarning ? {warning: state.recoveryWarning} : {})};
     });
     return initializing;
   }
+  const mediaReader = createMediaFileReader({ fileSystem: io });
   async function readFileDocument(filePath, trackId, durationMs, source) {
-    const info = await io.stat(filePath);
-    if (!info.isFile() || info.size > MAX_FILE_BYTES) throw new LyricsError('歌词文件不是普通文件或超过 2 MiB 上限。');
-    const parsed = parseLyrics(await io.readFile(filePath), { format: path.extname(filePath).slice(1), durationMs });
+    if (typeof filePath !== 'string' || !path.isAbsolute(filePath) || (process.platform === 'win32' && /^\\\\/u.test(filePath))) {
+      throw new LyricsError('歌词文件路径无效。');
+    }
+    let bytes;
+    try {
+      ({ bytes } = await mediaReader.read(filePath, { maxBytes: MAX_FILE_BYTES }));
+    } catch (error) {
+      if (error?.code === 'ENOENT') throw error;
+      if (error?.code === 'ERR_MEDIA_TOO_LARGE' || error?.code === 'ERR_MEDIA_UNSAFE_PATH') {
+        throw new LyricsError('歌词文件不是独立的普通文件或超过 2 MiB 上限。');
+      }
+      throw error;
+    }
+    const parsed = parseLyrics(bytes, { format: path.extname(filePath).slice(1), durationMs });
     return { ...parsed, trackId, source, sourcePath: filePath, fileName: path.basename(filePath), sourceUrl: null, local: true, bound: false, fromCache: false, offsetMs: offset(trackId) };
   }
   async function attachSidecarTranslation(document, stem, durationMs) {
     if (!['ready', 'plain'].includes(document.status)) return document;
     for (const suffix of ['.translation.lrc', '.trans.lrc', '.zh.lrc', '.translation.txt', '.trans.txt', '.zh.txt']) {
+      const candidatePath = `${stem}${suffix}`;
       try {
-        const translation = await readFileDocument(`${stem}${suffix}`, document.trackId, durationMs, '本地译文');
+        const translation = await readFileDocument(candidatePath, document.trackId, durationMs, '本地译文');
+        if (!['ready', 'plain'].includes(translation.status)) {
+          document.translationWarning = translation.error || '本地译文没有有效正文或时间戳。';
+          continue;
+        }
+        delete document.translationWarning;
         attachTranslation(document, translation);
-        document.translationSourcePath = `${stem}${suffix}`;
+        document.translationSourcePath = candidatePath;
         break;
       } catch (error) { if (error.code !== 'ENOENT') document.translationWarning = error.message; }
     }
@@ -1138,7 +1149,7 @@ function createLyricsService(options) {
       const matches = records.filter(record => strict(record.trackName) === strict(track.title) && strict(record.artistName) === strict(track.artist)
         && strict(record.albumName) === strict(track.album) && Math.abs(record.duration - track.duration) <= 2);
       if (matches.length !== 1) return { document: failed('not-found', { reason: matches.length > 1 ? 'selection-required' : 'no-match', candidateCount: records.length }),
-        definitiveMiss: primaryMiss && records.length === 0 };
+        definitiveMiss: primaryMiss && records.length === 0, primaryError: primary.error };
       const record = await fallbackClient.get(matches[0], context);
       if (context.signal.aborted || !(await context.isCurrent())) return { document: primary };
       // Do not trust a custom/injected adapter to substitute a different version.
@@ -1177,30 +1188,40 @@ function createLyricsService(options) {
       if (!current(trackId, token)) return superseded(trackId);
       if (!(await sameTrack(trackId, track))) return empty(trackId, 'not-found', { superseded: true, reason: 'track-changed' });
       if (!current(trackId, token)) return superseded(trackId);
-      if (local) return decorate(local, trackId, { local: true });
+      if (local && SUCCESS.has(local.status)) return decorate(local, trackId, { local: true });
       const context = scope(trackId, 'resolve', () => contextCurrent(trackId, token, track));
       const embedded = await embeddedDocument(track, trackId, context);
       if (!current(trackId, token)) return superseded(trackId);
       if (!(await sameTrack(trackId, track))) return empty(trackId, 'not-found', { superseded: true, reason: 'track-changed' });
       if (!current(trackId, token)) return superseded(trackId);
       if (embedded && !embedded.warning) return decorate(embedded, trackId, { local: true });
-      const withEmbeddedWarning = document => embedded?.warning ? { ...document, embeddedWarning: embedded.warning } : document;
+      // Add diagnostics only to the requested result, after any cache writes.
+      const withSourceDiagnostics = (document, primaryFailure) => {
+        const warnings = embedded?.warning ? { embeddedWarning: embedded.warning } : null;
+        if (!local || SUCCESS.has(document.status)) return warnings ? { ...document, ...warnings } : document;
+        const error = primaryFailure ?? document.error;
+        if (document.status === 'not-found' && !error && document.reason !== 'selection-required') {
+          return decorate(local, trackId, { local: true, reason: document.reason, ...warnings });
+        }
+        const localError = `本地歌词解析失败：${local.error}`;
+        return { ...document, ...warnings, error: [error, localError].filter(Boolean).join('\n') };
+      };
       const prefs = await settings();
       const settingsAtStart = onlineSettingsVersion;
       if (!current(trackId, token)) return superseded(trackId);
       if (!(await sameTrack(trackId, track))) return empty(trackId, 'not-found', { superseded: true, reason: 'track-changed' });
       if (!current(trackId, token)) return superseded(trackId);
       const cached = prefs.cacheEnabled ? cacheDocument(trackId, track) : null;
-      if (cached && !force) return withEmbeddedWarning(cached);
+      if (cached && !force) return withSourceDiagnostics(cached);
       const blocked = onlineBlocked(prefs);
-      if (blocked || !allowOnline) return withEmbeddedWarning(cached || empty(trackId, 'not-found', { reason: blocked || 'no-match' }));
+      if (blocked || !allowOnline) return withSourceDiagnostics(cached || empty(trackId, 'not-found', { reason: blocked || 'no-match' }));
       const key = metadataFingerprint(track);
       const miss = !force && prefs.cacheEnabled ? rememberedMiss(trackId, key) : null;
-      if (miss) return withEmbeddedWarning(miss);
+      if (miss) return withSourceDiagnostics(miss);
       const { signal } = context;
       const onlineCurrent = async () => !signal.aborted && !onlineBlocked(await settings()) && await context.isCurrent();
-      let document, definitiveMiss;
-      try { ({ document, definitiveMiss } = await onlineDocument(track, trackId, force ? { ...prefs, cacheEnabled: false } : prefs, { signal, isCurrent: onlineCurrent })); }
+      let document, definitiveMiss, primaryError;
+      try { ({ document, definitiveMiss, primaryError } = await onlineDocument(track, trackId, force ? { ...prefs, cacheEnabled: false } : prefs, { signal, isCurrent: onlineCurrent })); }
       catch (error) {
         document = empty(trackId, error.status || 'network-error', { error: error.message, errorCode: error.code });
       }
@@ -1209,7 +1230,7 @@ function createLyricsService(options) {
       if (!current(trackId, token)) return superseded(trackId);
       if (!(await sameTrack(trackId, track))) return empty(trackId, 'not-found', { superseded: true, reason: 'track-changed' });
       if (!current(trackId, token)) return superseded(trackId);
-      if (onlineBlocked(latestPrefs)) return withEmbeddedWarning((latestPrefs.cacheEnabled && cached) || empty(trackId, 'not-found', { reason: onlineBlocked(latestPrefs) }));
+      if (onlineBlocked(latestPrefs)) return withSourceDiagnostics((latestPrefs.cacheEnabled && cached) || empty(trackId, 'not-found', { reason: onlineBlocked(latestPrefs) }));
       if (SUCCESS.has(document.status) && latestPrefs.cacheEnabled) {
         try {
           await commit(next => { next.cache[trackId] = { metadataKey: key, document: { ...clone(document), fromCache: false }, storedAt: Date.now() }; },
@@ -1221,13 +1242,18 @@ function createLyricsService(options) {
       if (!(await sameTrack(trackId, track))) return empty(trackId, 'not-found', { superseded: true, reason: 'track-changed' });
       if (!current(trackId, token)) return superseded(trackId);
       const offlineCopy = publicationPrefs.cacheEnabled ? cached : null;
-      if (onlineBlocked(publicationPrefs)) return withEmbeddedWarning(offlineCopy || empty(trackId, 'not-found', { reason: onlineBlocked(publicationPrefs) }));
-      if (offlineCopy && (['parse-error', 'network-error'].includes(document.status) || (!SUCCESS.has(document.status) && ['parse-error', 'network-error'].includes(document.primaryStatus)))) {
-        document = { ...offlineCopy, refreshStatus: document.status, error: document.error, errorCode: document.errorCode,
+      if (onlineBlocked(publicationPrefs)) return withSourceDiagnostics(offlineCopy || empty(trackId, 'not-found', { reason: onlineBlocked(publicationPrefs) }));
+      const primaryFailure = local && !document.error && primaryError ? `LRCLIB：${primaryError}` : undefined;
+      const refreshErrors = ['parse-error', 'network-error'];
+      const isRefreshError = refreshErrors.includes(document.status);
+      if (offlineCopy && (isRefreshError || (!SUCCESS.has(document.status) && refreshErrors.includes(document.primaryStatus)))) {
+        const usePrimaryRefreshError = local && !isRefreshError;
+        document = { ...offlineCopy, refreshStatus: usePrimaryRefreshError ? document.primaryStatus : document.status,
+          error: primaryFailure ?? document.error, errorCode: usePrimaryRefreshError ? document.errorCode ?? document.primaryErrorCode : document.errorCode,
           ...(document.primaryStatus ? { primaryStatus: document.primaryStatus, primaryErrorCode: document.primaryErrorCode } : {}) };
       }
       if (definitiveMiss && !offlineCopy && publicationPrefs.cacheEnabled && settingsAtStart === onlineSettingsVersion && !storageInvalidated) rememberMiss(trackId, key, document);
-      return withEmbeddedWarning(decorate(document, trackId, { fromCache: !!document.fromCache }));
+      return withSourceDiagnostics(decorate(document, trackId, { fromCache: !!document.fromCache }), primaryFailure);
     })();
     // Offset acknowledgements can use local and downloaded documents. They
     // must never become the request a foreground resolve joins for network work.

@@ -1,7 +1,7 @@
 'use strict';
 
 function isConfirmedPlayback(player) {
-  return player?.available === true && player.state === 'playing' && ['local', 'apple'].includes(player.source) &&
+  return player?.available === true && player.state === 'playing' && player.source === 'local' &&
     player.stale !== true && player.controlUncertain !== true && player.readOnly !== true &&
     player.connectionStatus !== 'degraded' && !Array.isArray(player.conflictingSources);
 }

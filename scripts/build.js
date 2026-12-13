@@ -1,76 +1,61 @@
 'use strict';
+
+const assert = require('node:assert/strict');
+const {createHash} = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const {spawnSync} = require('node:child_process');
-const {pathToFileURL, fileURLToPath} = require('node:url');
-const {verifySpectrumDelivery} = require('./install-spectrum-component');
-const {loadBackendBaselines} = require('./backend-baselines');
-const {verifyRuntimeAssets, assertRuntimeAssetSnapshot} = require('./runtime-assets');
-const {verifySpectrumClientRevision} = require('./spectrum-client-revision');
+const {Script} = require('node:vm');
+const pkg = require('../package.json');
+const lock = require('../package-lock.json');
+const manifest = require('../installer/public-files.json');
+const {assets} = require('../src/main/runtime-assets.json');
 const root = path.resolve(__dirname, '..');
-function checkRendererAssets(rendererDirectory) {
-  const renderer = fs.realpathSync(rendererDirectory);
-  const visited = new Set();
-  const checked = [];
-  function check(reference, owner, allowEmbedded = false) {
-    if (allowEmbedded && (reference.startsWith('#') || reference.startsWith('data:'))) return;
-    if (!reference) throw new Error('Renderer asset reference is empty');
-    const url = new URL(reference, pathToFileURL(owner));
-    if (url.protocol !== 'file:' || url.host) throw new Error(`External renderer asset is forbidden: ${reference}`);
-    const filename = fileURLToPath(url);
-    if (!fs.existsSync(filename) || !fs.statSync(filename).isFile()) throw new Error(`Renderer asset missing: ${reference} (in ${path.relative(root, owner)})`);
-    const real = fs.realpathSync(filename);
-    const relative = path.relative(renderer, real);
-    if (relative.startsWith('..') || path.isAbsolute(relative)) throw new Error(`Renderer asset escapes its directory: ${reference}`);
-    if (visited.has(real)) return;
-    visited.add(real); checked.push(real);
-    if (path.extname(real).toLowerCase() === '.css') {
-      const css = fs.readFileSync(real, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
-      for (const match of css.matchAll(/url\(\s*['"]?([^'"\s)]+)['"]?\s*\)|@import\s+['"]([^'"]+)['"]/gi)) check(match[1] || match[2], real, true);
-    }
-  }
-  const html = path.join(renderer, 'index.html');
-  for (const tag of fs.readFileSync(html, 'utf8').replace(/<!--[\s\S]*?-->/g, '').matchAll(/<(script|link)\b([^>]*)>/gi)) {
-    const attributes = Object.fromEntries([...tag[2].matchAll(/([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)].map(match => [match[1].toLowerCase(), match[2] ?? match[3] ?? match[4]]));
-    if (tag[1].toLowerCase() === 'script' && attributes.src) check(attributes.src, html);
-    if (tag[1].toLowerCase() === 'link' && attributes.rel?.toLowerCase().split(/\s+/).includes('stylesheet')) {
-      if (!attributes.href) throw new Error('Stylesheet link is missing href');
-      check(attributes.href, html);
-    }
-  }
-  return checked;
+const files = new Set(manifest.files.map(row => row.path));
+
+function included(file) {
+  assert.ok(files.has(file), 'Missing from public file list: ' + file);
+  const full = path.resolve(root, file);
+  assert.equal(path.relative(root, fs.realpathSync(full)).split(path.sep).join('/'), file, 'Invalid file path: ' + file);
+  assert.ok(!file.startsWith('../') && fs.lstatSync(full).isFile(), 'Not a regular application file: ' + file);
+  return full;
 }
-function build({sourceRoot = root, runSyntax = spawnSync, verifySpectrum = verifySpectrumDelivery, verifyClientRevision = verifySpectrumClientRevision} = {}) {
-  // Fail before syntax subprocesses or any build action when a reviewed raw
-  // policy/launcher asset is absent, linked, malformed or changed.
-  const runtimeAssets = verifyRuntimeAssets(sourceRoot);
-  const client = JSON.stringify(verifyClientRevision(sourceRoot));
-  for (const directory of ['src/main', 'src/renderer', 'scripts']) {
-    for (const filename of fs.readdirSync(path.join(sourceRoot, directory)).filter(file => file.endsWith('.js'))) {
-      const result = runSyntax(process.execPath, ['--check', path.join(sourceRoot, directory, filename)], {stdio: 'inherit'});
-      if (result.error) throw result.error;
-      if (result.status !== 0) throw new Error(`Syntax check failed: ${directory}/${filename}`);
+
+function verify(file, expected) {
+  const bytes = fs.readFileSync(included(file));
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), expected, 'Artifact mismatch: ' + file);
+  return bytes;
+}
+
+assert.equal(pkg.version, lock.version);
+assert.equal(pkg.version, lock.packages[''].version);
+assert.equal(manifest.schemaVersion, 1);
+assert.equal(files.size, manifest.files.length, 'Duplicate public files');
+for (const file of files) included(file);
+for (const item of fs.readdirSync(path.join(root, 'src'), {recursive: true, withFileTypes: true})) {
+  if (!item.isFile()) continue;
+  const file = path.relative(root, path.join(item.parentPath, item.name)).split(path.sep).join('/');
+  const full = included(file);
+  if (!file.endsWith('.js')) continue;
+  const source = fs.readFileSync(full, 'utf8');
+  new Script(source, {filename: file});
+  if (file.startsWith('src/main/')) {
+    for (const [, name] of source.matchAll(/\brequire\(['"](\.\.?\/[^'"]+)['"]\)/g)) {
+      const dependency = require.resolve(path.resolve(path.dirname(full), name));
+      if (dependency !== path.join(root, 'package.json')) included(path.relative(root, dependency).split(path.sep).join('/'));
     }
   }
-  for (const file of ['src/main/entry.js', 'src/main/main.js', 'src/main/preload.js', 'src/main/settings.js', 'src/main/foobar.js', 'src/main/backend.js', 'src/main/playback-coordinator.js', 'src/main/library.js', 'src/main/lyrics.js', 'src/renderer/index.html', 'docs/foobar-install-restore.md', 'scripts/foobar-coreaudio-probe.exe', 'scripts/foobar-coreaudio-probe.cs']) {
-    if (!fs.existsSync(path.join(sourceRoot, file))) throw new Error(`Required application file missing: ${file}`);
-  }
-  const assets = checkRendererAssets(path.join(sourceRoot, 'src/renderer'));
-  // Validate only the reviewed policy JSON; no private backend is read here.
-  loadBackendBaselines(sourceRoot);
-  // Hash/PE checks only: never require a host module or execute the delivered reader.
-  const spectrum = verifySpectrum(sourceRoot);
-  if (JSON.stringify({clientSource: spectrum.clientSource, clientRevision: spectrum.clientRevision, clientHashes: spectrum.clientHashes}) !== client) throw new Error('Spectrum delivery differs from the verified client revision');
-  if (!fs.readFileSync(path.join(sourceRoot, 'scripts', 'foobar-coreaudio-probe.exe')).subarray(0, 2).equals(Buffer.from('MZ'))) throw new Error('CoreAudio release probe is not a Windows executable');
-  const appleHost = path.join(sourceRoot, 'native', 'apple-host', 'bin');
-  for (const filename of ['StillAppleHost.exe', 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll', 'official-bridge.js', 'WebView2-LICENSE.txt', 'WebView2-NOTICE.txt']) {
-    if (!fs.statSync(path.join(appleHost, filename)).isFile()) throw new Error(`Official web host resource is missing: ${filename}`);
-    if (/\.(exe|dll)$/.test(filename) && !fs.readFileSync(path.join(appleHost, filename)).subarray(0, 2).equals(Buffer.from('MZ'))) throw new Error(`Official web host resource is not a Windows executable: ${filename}`);
-  }
-  assertRuntimeAssetSnapshot(runtimeAssets, verifyRuntimeAssets(sourceRoot));
-  if (JSON.stringify(verifyClientRevision(sourceRoot)) !== client) throw new Error('Spectrum client revision changed during build validation');
-  console.log(`Application sources passed syntax and completeness checks (${assets.length} renderer assets; ${spectrum.applicationRuntimeFiles.length} reviewed spectrum runtime files).`);
-  return {runtimeAssets};
 }
-if (require.main === module) {try {build();} catch (error) {console.error(error.message); process.exitCode = 1;}}
-module.exports = {checkRendererAssets, build};
+included(pkg.main);
+included('src/main/preload.js');
+const html = fs.readFileSync(included('src/renderer/index.html'), 'utf8');
+for (const [, asset] of html.matchAll(/<(?:script|link)\b[^>]*?\b(?:src|href)=["']([^"']+)["']/gi)) included('src/renderer/' + asset);
+for (const name of ['backendOutputPolicy', 'desktopMediaManifest', 'cueReadLeaseManifest']) {
+  const {relativePath, sha256} = assets[name];
+  const data = JSON.parse(verify(relativePath, sha256));
+  if (name === 'backendOutputPolicy') continue;
+  for (const entry of data.files) {
+    const file = path.posix.join(path.posix.dirname(relativePath), entry.path);
+    assert.equal(verify(file, entry.sha256).length, entry.bytes, file);
+  }
+}
+console.log('STILL ' + pkg.version + ': checked source, renderer references and ' + files.size + ' public files.');
