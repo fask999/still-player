@@ -25,26 +25,6 @@
     return [pcm.format, rate, bits + container, ch].filter(Boolean).join(' · ') || '未知';
   }
 
-  function formatTrackBadge(track) {
-    if (!track) return {label: '', kind: ''};
-    const codec = typeof track.codec === 'string' ? track.codec.trim().toUpperCase() : '';
-    const rate = Number(track.sampleRate) || 0;
-    const bits = Number(track.bitsPerSample) || 0;
-    const isDsd = /DSD|DSF|DFF/i.test(codec) || rate >= 2822400;
-    const isCue = track.source === 'cue' || /\.cue$/i.test(String(track.path || '')) || Number.isInteger(track.subsong) && track.subsong > 0;
-    if (isDsd) {
-      const mult = rate >= 2822400 ? Math.round(rate / 44100) : 64;
-      return {label: `DSD${mult}`, kind: 'dsd'};
-    }
-    const isHiRes = bits > 16 || rate > 48000;
-    const rateShort = rate > 0 ? `${rate % 1000 === 0 ? Math.round(rate / 1000) : (rate / 1000).toFixed(1)}k` : '';
-    const pcmPart = [bits > 0 ? `${bits}b` : '', rateShort].filter(Boolean).join('/');
-    if (isHiRes) return {label: [codec || 'PCM', pcmPart].filter(Boolean).join(' '), kind: 'hires'};
-    if (isCue) return {label: ['CUE', pcmPart || codec].filter(Boolean).join(' '), kind: 'cue'};
-    const fallback = [codec, pcmPart].filter(Boolean).join(' ');
-    return {label: fallback, kind: fallback ? 'std' : ''};
-  }
-
   function classifySignalPath(player, track) {
     const active = Boolean(player && player.source === 'local' && player.available === true &&
       ['playing', 'paused'].includes(player.state) && player.stale !== true && player.controlUncertain !== true);
@@ -141,7 +121,8 @@
     };
   }
 
-  function createDrawer({app, extensions}) {
+  function createDrawer({app, extensions, trackFormat}) {
+    const {formatTrackBadge} = trackFormat;
     const {$, node, icon, button, clean, time, invoke} = app;
     const lifecycle = typeof AbortController === 'function' ? new AbortController() : null;
     const opts = lifecycle ? {signal: lifecycle.signal} : undefined;
@@ -631,8 +612,10 @@
     });
   }
 
-  const exported = {classifySignalPath, formatTrackBadge, formatRate, formatPcmShort};
-  if (typeof module === 'object' && module.exports) module.exports = exported;
+  if (typeof module === 'object' && module.exports) {
+    const {formatTrackBadge} = require('./track-format');
+    module.exports = {classifySignalPath, formatTrackBadge, formatRate, formatPcmShort};
+  }
   if (typeof window !== 'undefined') {
     (window.StillModules ||= []).push({name: 'drawer', create: createDrawer});
   }

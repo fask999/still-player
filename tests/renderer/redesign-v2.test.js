@@ -360,7 +360,7 @@ function createDomEnv(htmlSource) {
   return {MiniEvent, MiniElement, doc};
 }
 
-async function bootRenderer(t, {tracks, player, settings, ipcOverrides = {}, withoutFeatureQueueAdder = false} = {}) {
+async function bootRenderer(t, {tracks, player, settings, ipcOverrides = {}, withoutFeatureQueueAdder = false, withoutDrawer = false} = {}) {
   const {MiniEvent, MiniElement, doc} = createDomEnv(HTML_SOURCE);
   const sampleTracks = tracks || [
     {id: 't1', title: 'Moonlight Sonata', artist: 'Beethoven', album: 'Masterpiece', albumArtist: 'Beethoven', codec: 'flac', sampleRate: 96000, bitsPerSample: 24, channels: 2, duration: 312, discNumber: 1, trackNumber: 1, year: 2024, genre: 'Classical', path: 'D:\\Music\\01.flac', valid: true, supported: true},
@@ -462,6 +462,7 @@ async function bootRenderer(t, {tracks, player, settings, ipcOverrides = {}, wit
   win.window = win;
   const ctx = vm.createContext(win);
   for (const file of SCRIPT_FILES) {
+    if (withoutDrawer && file === 'drawer.js') continue;
     vm.runInContext(SCRIPTS[file], ctx, {filename: path.join(RENDERER_DIR, file)});
   }
   if (withoutFeatureQueueAdder) {
@@ -574,6 +575,37 @@ test('KPI-3: Footer live lyric (right of title, opens Lyrics) + Signal Path LED 
   const esc = new h.MiniEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true});
   h.doc.dispatchEvent(esc);
   assert.equal(h.$('stillDrawer').hidden, true);
+});
+
+test('format facets overlap while badges keep DSD, Hi-Res and CUE priority', async context => {
+  const hiResCue = {id: 'hi', title: 'Studio', path: 'studio.CUE', sampleRate: 96000, bitsPerSample: 24};
+  const dsdCue = {id: 'dsd', title: 'Direct', codec: 'dsf', source: 'cue', sampleRate: 2822400};
+  const cd = {id: 'cd', title: 'Disc', sampleRate: 48000, bitsPerSample: 16};
+  assert.deepEqual(drawerHelpers.formatTrackBadge(dsdCue), {label: 'DSD64', kind: 'dsd'});
+  assert.deepEqual(drawerHelpers.formatTrackBadge(hiResCue), {label: 'PCM 24b/96k', kind: 'hires'});
+  assert.deepEqual(drawerHelpers.formatTrackBadge({path: 'disc.cue'}), {label: 'CUE', kind: 'cue'});
+  assert.deepEqual(drawerHelpers.formatTrackBadge({codec: 42}), {label: '', kind: ''});
+  const view = await bootRenderer(context, {tracks: [hiResCue, dsdCue, cd]});
+  for (const [facet, count] of [['cue', 2], ['hires', 1], ['dsd', 1], ['lossless', 3]]) {
+    view.$('facetBar').querySelector(`[data-facet="${facet}"]`).click();
+    await flush();
+    const rows = view.$('viewContent').querySelectorAll('.track-row');
+    assert.equal(rows.length, count, facet);
+    if (facet === 'hires') assert.ok(rows[0].textContent.includes(hiResCue.title));
+  }
+});
+
+test('without the drawer a path-only CUE still filters but has no compact album badge', async context => {
+  const tracks = [{id: 'cue', title: 'Suite', path: 'suite.cue', album: 'Suite', artist: 'Artist'},
+    {id: 'plain', title: 'Other', path: 'plain.flac', album: 'Other', artist: 'Artist'}];
+  const view = await bootRenderer(context, {tracks, withoutDrawer: true});
+  assert.equal(view.runtime.drawer, null);
+  view.$('facetBar').querySelector('[data-facet="cue"]').click();
+  await flush();
+  assert.equal(view.$('viewContent').querySelectorAll('.track-row').length, 1);
+  view.runtime.app.setView('albums');
+  await flush();
+  assert.equal(view.$('viewContent').querySelectorAll('.tile-format-badge').length, 0);
 });
 
 test('KPI-4: Format Facet Filters, Sortable Track Header, Album Badges, Multi-Disc Detail (no spec clutter) & Topbar Import', async t => {

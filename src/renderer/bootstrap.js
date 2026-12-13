@@ -38,12 +38,13 @@
     const extensions = {}, readonly = createReadonlyView(), timeline = registry.get('timeline')(), libraryState = registry.get('libraryState')();
     const coverPool = registry.has('coverPool') ? registry.get('coverPool')() : null;
     const popover = registry.has('popover') ? registry.get('popover')() : null;
-    const app = registry.get('app')({readonly, extensions, libraryState, coverPool, popover});
+    const trackFormat = registry.get('trackFormat')?.();
+    const app = registry.get('app')({readonly, extensions, libraryState, coverPool, popover, trackFormat});
     const glass = registry.get('glass')({app, extensions});
     extensions.glass = glass;
     const features = registry.get('features')({app, timeline, glass, extensions});
     extensions.features = features;
-    const drawer = registry.has('drawer') ? registry.get('drawer')({app, extensions}) : null;
+    const drawer = registry.has('drawer') ? registry.get('drawer')({app, extensions, trackFormat}) : null;
     if (drawer) extensions.drawer = drawer;
     const acousticStage = registry.has('acousticStage') ? registry.get('acousticStage')({app, extensions}) : null;
     if (acousticStage) extensions.acousticStage = acousticStage;

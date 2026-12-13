@@ -128,10 +128,16 @@
       "path": "src/main/foobar.js"
     },
     {
+      "path": "src/main/gstreamer-abx-preview.js"
+    },
+    {
       "path": "src/main/gstreamer-audio-preferences.js"
     },
     {
       "path": "src/main/gstreamer-cue.js"
+    },
+    {
+      "path": "src/main/gstreamer-protocol.js"
     },
     {
       "path": "src/main/gstreamer-runtime.js"
@@ -306,6 +312,9 @@
     },
     {
       "path": "src/renderer/tokens.css"
+    },
+    {
+      "path": "src/renderer/track-format.js"
     }
   ]
 }

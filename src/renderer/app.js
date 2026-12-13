@@ -1,9 +1,10 @@
 'use strict';
 
 (() => {
-  function createApp({readonly, extensions, libraryState, coverPool, popover}) {
+  function createApp({readonly, extensions, libraryState, coverPool, popover, trackFormat}) {
   if (!coverPool?.createCoverPool) throw new Error('Missing coverPool module');
   if (!popover?.createPopoverManager) throw new Error('Missing popover module');
+  if (!trackFormat?.matchesFacet || !trackFormat?.formatTrackBadge) throw new Error('Missing trackFormat module');
   const $ = id => document.getElementById(id);
   const state = {
     view: 'albums', detail: null, query: '', sort: 'order', facet: 'all', library: {tracks: [], playlists: []},
@@ -283,29 +284,9 @@
     if (!fields) { fields = [track.title, track.artist, track.album, track.albumArtist].map(value => String(value || '').toLocaleLowerCase()); searchText.set(track, fields); }
     return fields.some(value => value.includes(normalizedQuery));
   }
-  function matchesFacet(track) {
-    if (state.facet === 'all') return true;
-    const codec = String(track?.codec || '').toUpperCase();
-    const rate = Number(track?.sampleRate) || 0;
-    const bits = Number(track?.bitsPerSample) || 0;
-    const isDsd = /DSD|DSF|DFF/.test(codec) || rate >= 2822400;
-    const isCue = track?.source === 'cue' || /\.cue$/i.test(String(track?.path || '')) || (Number.isInteger(track?.subsong) && track.subsong > 0);
-    if (state.facet === 'dsd') return isDsd;
-    if (state.facet === 'hires') return !isDsd && (bits > 16 || rate > 48000);
-    if (state.facet === 'cue') return isCue;
-    if (state.facet === 'lossless') return isDsd || /FLAC|WAV|ALAC|APE|WV|AIFF|PCM/.test(codec) || (bits >= 16 && rate >= 44100);
-    return true;
-  }
   function formatTrackSpec(track) {
     if (extensions.drawer?.formatTrackBadge) return extensions.drawer.formatTrackBadge(track);
-    const codec = typeof track?.codec === 'string' ? track.codec.trim().toUpperCase() : '';
-    const rate = Number(track?.sampleRate) || 0, bits = Number(track?.bitsPerSample) || 0;
-    if (!codec && !rate && !bits) return {label: '', kind: ''};
-    const r = rate > 0 ? `${rate % 1000 === 0 ? Math.round(rate / 1000) : (rate / 1000).toFixed(1)}k` : '';
-    const pcm = [bits > 0 ? `${bits}b` : '', r].filter(Boolean).join('/');
-    const isDsd = /DSD|DSF|DFF/.test(codec) || rate >= 2822400;
-    const kind = isDsd ? 'dsd' : (bits > 16 || rate > 48000) ? 'hires' : (track?.source === 'cue' || track?.subsong > 0) ? 'cue' : 'std';
-    return {label: isDsd ? `DSD${rate >= 2822400 ? Math.round(rate / 44100) : 64}` : [codec, pcm].filter(Boolean).join(' '), kind};
+    return trackFormat.formatTrackBadge(track, {compact: true});
   }
   function syncFacetControls() {
     const bar = $('facetBar');
@@ -1905,7 +1886,7 @@
     if (!state.ready) { $('itemCount').textContent = ''; content.append(empty('正在准备音乐库', '请稍候。')); return; }
     const filtered = state.detail || state.view === 'playlists'
       ? null
-      : (normalizedQuery || state.facet !== 'all' ? tracks().filter(t => matches(t) && matchesFacet(t)) : tracks());
+      : (normalizedQuery || state.facet !== 'all' ? tracks().filter(t => matches(t) && trackFormat.matchesFacet(t, state.facet)) : tracks());
     if (state.detail) {
       const entries = sorted(detailEntries().filter(entry => matches(entry.track)));
       content.append(button('返回', 'back-button', backFromDetail, 'back'));
