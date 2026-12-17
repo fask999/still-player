@@ -167,7 +167,7 @@ async function application(t, dir) {
   for (const id of ['m441-wav', 'm441-flac', 'compare-changed', 'album-quiet', 'album-loud'])
     sources.set(id, await location(id));
   const tracks = [...sources.keys()].map((id, index) => ({id, title: id, path: sources.get(id).path, subsong: 0,
-    album: id.startsWith('album') ? 'Fixture album' : '', supported: true, valid: true, artist: 'Fixture',
+    album: id.startsWith('album') ? 'Fixture album' : '', editionKey: 'ed1_' + (id.startsWith('album') ? 'fixture' : id), supported: true, valid: true, artist: 'Fixture',
     trackNumber: index + 1, discNumber: 1}));
   const library = {getTrack: id => tracks.find(row => row.id === id), list: () => ({tracks}),
     resolveGStreamerLocation: input => sources.get(tracks.find(row => row.path === input.path)?.id)};
@@ -285,8 +285,8 @@ test('typed PCM settings drive the verified processing wire and real per-track a
   const file = path.join(dir, 'processed.f64le');
   const analysis = createHifiAnalysis({executable: helper});
   const quiet = await location('album-quiet'), loud = await location('album-loud');
-  const tracks = [{id: 'a', title: 'Quiet', path: quiet.path, album: 'Frozen album', albumArtist: 'Artist',
-    trackNumber: 1, supported: true}, {id: 'b', title: 'Loud', path: loud.path, album: 'Frozen album', albumArtist: 'Artist',
+  const tracks = [{id: 'a', title: 'Quiet', path: quiet.path, album: 'Frozen album', editionKey: 'ed1_frozen', albumArtist: 'Artist',
+    trackNumber: 1, supported: true}, {id: 'b', title: 'Loud', path: loud.path, album: 'Frozen album', editionKey: 'ed1_frozen', albumArtist: 'Artist',
     trackNumber: 2, supported: true}];
   const library = {getTrack: id => tracks.find(track => track.id === id), list: () => ({tracks}),
     resolveGStreamerLocation: input => input.path === quiet.path ? quiet : loud};

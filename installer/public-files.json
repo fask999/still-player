@@ -41,6 +41,12 @@
       "path": "native/desktop-media/bin/runtime-manifest.json"
     },
     {
+      "path": "src/main/analysis-store-worker.js"
+    },
+    {
+      "path": "src/main/analysis-store.js"
+    },
+    {
       "path": "src/main/backend-job.js"
     },
     {
@@ -72,6 +78,9 @@
     },
     {
       "path": "src/main/diagnostics.js"
+    },
+    {
+      "path": "src/main/edition.js"
     },
     {
       "path": "src/main/embedded-lyrics.js"
@@ -161,6 +170,9 @@
       "path": "src/main/playback-coordinator.js"
     },
     {
+      "path": "src/main/playlist-m3u8.js"
+    },
+    {
       "path": "src/main/preload.js"
     },
     {
@@ -171,6 +183,9 @@
     },
     {
       "path": "src/main/qq-lyrics.js"
+    },
+    {
+      "path": "src/main/quality-query.js"
     },
     {
       "path": "src/main/runtime-assets.json"

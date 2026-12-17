@@ -121,6 +121,7 @@ function createLocalCoverService({storage, fileSystem, coverTransform} = {}) {
     const artwork = embeddedUrl ? {url: embeddedUrl, image: await load(embeddedUrl).catch(() => null)} : await sidecar(record.path);
     const sourceUrl = artwork.url || '';
     const result = {...record, coverUrl: sourceUrl, coverThumbnailUrl: sourceUrl, coverLargeUrl: sourceUrl,
+      coverWidth: artwork.image?.size?.width ?? null, coverHeight: artwork.image?.size?.height ?? null,
       coverSource: sourceUrl ? embeddedUrl ? 'embedded' : 'sidecar' : '', _embeddedCoverUrl: embeddedUrl || ''};
     delete result._coverVariants;
     if (!artwork.image) return result;

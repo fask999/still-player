@@ -7,7 +7,7 @@
   if (!trackFormat?.matchesFacet || !trackFormat?.formatTrackBadge) throw new Error('Missing trackFormat module');
   const $ = id => document.getElementById(id);
   const state = {
-    view: 'albums', detail: null, query: '', sort: 'order', facet: 'all', library: {tracks: [], playlists: []},
+    view: 'albums', detail: null, qualityView: null, query: '', sort: 'order', facet: 'all', library: {tracks: [], playlists: []},
     player: {available: false, state: 'unavailable'}, settings: {}, ready: false, immersive: false, viewDirty: false,
     browseSource: 'local', sources: {}, capabilities: {}
   };
@@ -29,7 +29,7 @@
   let searchTimer = null, searchVersion = 0, composingSearch = false, normalizedQuery = '';
   let trackListRenderToken = 0, trackListRenderFrame = null, pendingLocalScroll = null, pendingBrowseLock = null;
   let cachedSeekRect = null, seekHoverFrame = null, pendingSeekHoverX = null;
-  let libraryRefreshPending = false, libraryImportPending = false;
+  let libraryRefreshPending = false, libraryImportPending = false, qualityRequestToken = 0, lastBrowseView = 'albums';
   let keyboardSeekTarget = null, keyboardSeekIdentity = null, keyboardSeekGeneration = 0, keyboardSeekResetTimer = null;
   let groupCache = {tracks: null, query: null, albums: null, artists: null};
   const localScrollByView = new Map();
@@ -46,7 +46,7 @@
   let currentLocalRow = null;
   let localRovingItems = [], localRovingGrid = null, localRovingAdapter = null;
   const rovingControllers = new WeakMap(), rovingRoots = new Set(), focusMemory = new Map();
-  const libraryWrites = new Set(), libraryWriteChannels = new Set(['library:import', 'library:remove', 'library:refresh', 'playlist:create', 'playlist:rename', 'playlist:delete', 'playlist:addTracks', 'playlist:removeItem', 'playlist:moveItem']);
+  const libraryWrites = new Set(), libraryWriteChannels = new Set(['library:import', 'library:remove', 'library:refresh', 'playlist:create', 'playlist:rename', 'playlist:delete', 'playlist:addTracks', 'playlist:removeItem', 'playlist:moveItem', 'playlist:importM3U8']);
   const libraryStore = libraryState.createLibraryState({fetchSnapshot: () => invoke('library:list', {}, {quiet: true}), onChange: acceptLibrary, onError: notify});
   const covers = coverPool.createCoverPool({
     icon,
@@ -686,9 +686,10 @@
     cleanupPlaylistDrag();
     cancelSearch(true);
     if (state.immersive && extensions.features) extensions.features.leaveImmersive();
-    const sameTopView = view === state.view && !state.detail;
-    if (!state.detail && state.view !== 'lab') localScrollByView.set(state.view, getBrowseScroll());
-    state.view = view; state.detail = null; state.sort = 'order';
+    const sameTopView = view === state.view && !state.detail && !state.qualityView;
+    if (!state.detail && !state.qualityView && state.view !== 'lab') localScrollByView.set(state.view, getBrowseScroll());
+    if (view !== 'lab') lastBrowseView = view;
+    state.view = view; state.detail = null; state.qualityView = null; state.sort = 'order';
     $('sortSelect').value = 'order'; syncSortControl();
     document.querySelectorAll('.nav-item[data-view]').forEach(item => {
       const active = item.dataset.view === view;
@@ -706,6 +707,9 @@
     if (view === 'library') requestBrowseLock('local');
     render({scrollTop: sameTopView ? 0 : (localScrollByView.get(view) ?? 0)});
     if (options.persist && state.capabilities.persistUIState === true) invoke('settings:update', {patch: {appearance: {localView: view}}});
+  }
+  function leaveLab() {
+    setView(labels[lastBrowseView] && lastBrowseView !== 'lab' ? lastBrowseView : 'albums');
   }
   function renderConnection() {
     const local = state.sources.local;
@@ -1106,7 +1110,9 @@
     }
     return [...groups.entries()].sort((a, b) => Number(!a[0] || a[0].startsWith('\u0000')) - Number(!b[0] || b[0].startsWith('\u0000')) || zhCollator.compare(a[0], b[0]));
   }
-  const albumKey = track => `${track.album || ''}\u0000${track.albumArtist || track.artist || ''}`;
+  const albumKey = track => (typeof track?.editionKey === 'string' && track.editionKey)
+    ? track.editionKey
+    : `${track?.album || ''}\u0000${track?.albumArtist || track?.artist || ''}`;
   function cachedGroups(kind, filtered) {
     const trackList = state.library?.tracks || null;
     if (groupCache.tracks !== trackList || groupCache.query !== normalizedQuery || groupCache.facet !== state.facet) {
@@ -1114,9 +1120,15 @@
     }
     if (kind === 'albums') {
       if (!groupCache.albums) {
-        groupCache.albums = groupBy(filtered, albumKey).sort((a, b) => {
-          const rank = group => !clean(group[0].album, '') ? 2 : group.some(track => coverUrl(track, 'large')) ? 0 : 1;
-          return rank(a[1]) - rank(b[1]);
+        const grouped = new Map();
+        for (const item of filtered) { const key = albumKey(item); (grouped.get(key) || grouped.set(key, []).get(key)).push(item); }
+        const edText = g => extensions.features?.formatEditionDisplay?.(g) || '';
+        groupCache.albums = [...grouped.entries()].sort((a, b) => {
+          const rank = g => !clean(g[0].album, '') ? 2 : g.some(t => coverUrl(t, 'large')) ? 0 : 1;
+          return (rank(a[1]) - rank(b[1])) ||
+            zhCollator.compare(clean(a[1][0].album, ''), clean(b[1][0].album, '')) ||
+            zhCollator.compare(clean(a[1][0].albumArtist || a[1][0].artist, ''), clean(b[1][0].albumArtist || b[1][0].artist, '')) ||
+            zhCollator.compare(edText(a[1]), edText(b[1])) || zhCollator.compare(a[0], b[0]);
         });
       }
       return groupCache.albums;
@@ -1124,6 +1136,29 @@
     if (!groupCache.artists) groupCache.artists = groupBy(filtered, track => String(track.artist || ''));
     return groupCache.artists;
   }
+  async function loadQualityView(filter = 'issues') {
+    const req = ++qualityRequestToken, prevSummary = state.qualityView?.summary || null;
+    state.qualityView = {filter, items: state.qualityView?.items || [], total: 0, summary: prevSummary, loading: true, error: ''};
+    render({scrollTop: 0});
+    const res = await invoke('library:quality', {scope: 'editions', filter, sort: 'default', cursor: 0, limit: 200}, {quiet: true, isCurrent: () => req === qualityRequestToken});
+    if (req !== qualityRequestToken || !state.qualityView) return;
+    const emptySummary = prevSummary || {missingCover: 0, smallCover: 0, missingYear: 0, measured: 0};
+    state.qualityView = res
+      ? {filter, items: Array.isArray(res.items) ? res.items : [], total: Number(res.total) || 0, summary: res.summary || emptySummary, loading: false, error: ''}
+      : {filter, items: [], total: 0, summary: emptySummary, loading: false, error: '暂时无法读取成色记录。'};
+    if (!state.detail && state.view !== 'lab') render({scrollTop: 0});
+  }
+  function openQualityView(filter = 'issues') {
+    clearTrackSelection(); cleanupPlaylistDrag(); cancelSearch(true);
+    if (state.immersive && extensions.features) extensions.features.leaveImmersive();
+    if (state.view === 'lab') {
+      extensions.hifiLab?.unmount?.(); state.view = 'albums'; lastBrowseView = 'albums'; $('content').hidden = false;
+      document.querySelectorAll('.nav-item[data-view]').forEach(item => { const a = item.dataset.view === 'albums'; item.classList.toggle('active', a); if (a) item.setAttribute('aria-current', 'page'); else item.removeAttribute('aria-current'); });
+      syncSlidingPills($('localNavigation'));
+    }
+    state.detail = null; void loadQualityView(filter);
+  }
+  function backFromQuality() { qualityRequestToken++; state.qualityView = null; render({scrollTop: localScrollByView.get(state.view) ?? 0}); }
   function openDetail(detail) {
     clearTrackSelection();
     cleanupPlaylistDrag();
@@ -1142,19 +1177,59 @@
     state.query = detailReturnQuery; $('search').value = detailReturnQuery; syncSearchClear();
     render({scrollTop: detailReturnScroll});
   }
+  function playlistOrderSignature(list) {
+    if (!list) return null;
+    if (Array.isArray(list.items)) {
+      return list.items.map(item => (item?.kind === 'missing' ? `m:${item.original || ''}` : `t:${item?.trackId || ''}`));
+    }
+    return Array.isArray(list.trackIds) ? list.trackIds.map(id => `t:${id}`) : [];
+  }
   function detailEntries() {
     const detail = state.detail;
     if (!detail) return [];
     if (detail.type === 'playlist') {
       const list = playlists().find(item => item.id === detail.id);
       if (!list) return [];
+      if (Array.isArray(list.items)) {
+        return list.items.map((item, originalIndex) => {
+          if (item?.kind === 'missing') {
+            const original = clean(item.original, '');
+            return {
+              track: {id: '', title: '曲目不可用', artist: original, album: '', valid: false, _missingOriginal: original},
+              originalIndex,
+              missing: true
+            };
+          }
+          const id = item?.trackId || '';
+          return {
+            track: libraryStore.getTrack(id) || {id, title: '曲目不可用', valid: false},
+            originalIndex,
+            missing: false
+          };
+        });
+      }
       return (Array.isArray(list.trackIds) ? list.trackIds : []).map((id, originalIndex) => ({
-        track: libraryStore.getTrack(id) || {id, title: '曲目不可用', valid: false}, originalIndex
+        track: libraryStore.getTrack(id) || {id, title: '曲目不可用', valid: false}, originalIndex, missing: false
       }));
     }
     const selected = tracks().filter(track => detail.type === 'album' ? albumKey(track) === detail.key : String(track.artist || '') === detail.key);
     if (detail.type === 'album') selected.sort((a, b) => (Number(a.discNumber) || 0) - (Number(b.discNumber) || 0) || (Number(a.trackNumber) || 0) - (Number(b.trackNumber) || 0));
-    return selected.map((track, originalIndex) => ({track, originalIndex}));
+    return selected.map((track, originalIndex) => ({track, originalIndex, missing: false}));
+  }
+  function buildPlayableSelection(entries, clickedIndex) {
+    if (!Array.isArray(entries) || clickedIndex < 0 || clickedIndex >= entries.length) return null;
+    const target = entries[clickedIndex]?.track;
+    if (!target?.id || target.valid === false || target.supported === false) return null;
+    const trackIds = [];
+    let startIndex = -1;
+    for (let i = 0; i < entries.length; i++) {
+      const tr = entries[i]?.track;
+      if (!tr?.id) continue;
+      if (i === clickedIndex) startIndex = trackIds.length;
+      trackIds.push(tr.id);
+    }
+    if (startIndex < 0 || !trackIds.length) return null;
+    return {source: 'local', trackId: target.id, trackIds, startIndex};
   }
   function sorted(entries) {
     if (state.sort === 'order') return entries;
@@ -1206,7 +1281,7 @@
   }
   function getPlaylistTrackOrder(playlistId) {
     const liveList = playlists().find(p => p.id === playlistId);
-    return liveList ? (Array.isArray(liveList.trackIds) ? liveList.trackIds : []) : null;
+    return playlistOrderSignature(liveList);
   }
   function isPlaylistDragStale(drag, liveOrder = getPlaylistTrackOrder(drag?.playlistId)) {
     if (!drag || !liveOrder) return true;
@@ -1870,38 +1945,54 @@
     const currentList = state.detail?.type === 'playlist' ? playlists().find(item => item.id === state.detail.id) : null;
     if (state.detail?.type === 'playlist' && !currentList) state.detail = null;
     const detailTitle = currentList ? clean(currentList.name, '未命名播放列表') : state.detail?.title;
-    $('content')?.classList.toggle('is-gallery', state.view === 'albums' && !state.detail);
-    $('content')?.classList.toggle('is-detail', !!state.detail);
+    const inQuality = Boolean(!state.detail && state.qualityView);
+    $('content')?.classList.toggle('is-gallery', state.view === 'albums' && !state.detail && !inQuality);
+    $('content')?.classList.toggle('is-detail', !!state.detail || inQuality);
     $('content')?.classList.toggle('is-library-empty', state.ready && tracks().length === 0);
     $('content')?.classList.toggle('is-searching', Boolean(state.query.trim()));
     $('content')?.classList.toggle('is-filtered', state.facet !== 'all');
     syncFacetControls();
-    $('sectionTitle').textContent = detailTitle || section;
-    $('sectionTitle').title = detailTitle || section;
-    $('sectionHint').textContent = state.detail?.subtitle || '';
-    $('sortControl').hidden = !state.detail && state.view !== 'library';
+    $('sectionTitle').textContent = inQuality ? '成色筛查' : (detailTitle || section);
+    $('sectionTitle').title = inQuality ? '成色筛查' : (detailTitle || section);
+    $('sectionHint').textContent = inQuality ? '只读检视 · 不触发扫描' : (state.detail?.subtitle || '');
+    $('sortControl').hidden = inQuality || (!state.detail && state.view !== 'library');
     syncSortControl();
     syncLocateButtons();
     const content = $('viewContent'); clearElementContent(content, [], {preserveDrag: keepDrag});
     if (!state.ready) { $('itemCount').textContent = ''; content.append(empty('正在准备音乐库', '请稍候。')); return; }
-    const filtered = state.detail || state.view === 'playlists'
+    const filtered = state.detail || inQuality || state.view === 'playlists'
       ? null
       : (normalizedQuery || state.facet !== 'all' ? tracks().filter(t => matches(t) && trackFormat.matchesFacet(t, state.facet)) : tracks());
+    if (inQuality) {
+      const qv = state.qualityView;
+      $('itemCount').textContent = qv.loading ? '读取中…' : `${qv.items.length} 张`;
+      extensions.features?.renderQualityView?.(content, qv, {
+        onBack: backFromQuality,
+        onFilter: key => { void loadQualityView(key); },
+        onOpenAlbum: detail => openDetail(detail),
+        onRegisterRoving: item => localRovingItems.push(item)
+      });
+      return;
+    }
     if (state.detail) {
       const entries = sorted(detailEntries().filter(entry => matches(entry.track)));
       content.append(button('返回', 'back-button', backFromDetail, 'back'));
       const layout = node('div', `detail-layout detail-${state.detail.type}`);
       const hero = node('div', 'collection-detail'), art = node('div', 'detail-cover'), copy = node('div', 'detail-copy'), songs = node('div', 'detail-tracks');
-      const reference = coverReference(entries.map(entry => entry.track.id), 'large');
+      const reference = coverReference(entries.map(entry => entry.track.id).filter(Boolean), 'large');
       cover(art, reference.resolve(), state.detail.type === 'artist' ? 'artist' : state.detail.type === 'playlist' ? 'playlist' : 'album', reference);
       const totalSec = entries.reduce((sum, e) => sum + (Number(e.track.duration) || 0), 0);
       const years = [...new Set(entries.map(e => Number(e.track.year)).filter(y => y > 1900 && y < 2200))];
       copy.append(node('h2', '', detailTitle || title), node('p', '', [state.detail.subtitle, years.length === 1 ? String(years[0]) : '', `${entries.length} 首曲目`, totalSec > 0 ? time(totalSec) : ''].filter(Boolean).join(' · ')));
-      const firstPlayable = entries.findIndex(entry => entry.track.valid !== false && entry.track.supported !== false);
       const detailTracks = entries.map(entry => entry.track);
+      if (state.detail.type === 'album') extensions.features?.appendAlbumDetailMeta?.(copy, detailTracks);
+      const firstPlayable = entries.findIndex(entry => entry.track.id && entry.track.valid !== false && entry.track.supported !== false);
       const detailRef = state.detail;
       const detailHeading = detailTitle || title;
-      const playAll = button('播放', 'button primary detail-play', () => playRequest(hero, {source: 'local', trackId: detailTracks[firstPlayable].id, trackIds: detailTracks.map(track => track.id), startIndex: firstPlayable}), 'play');
+      const playAll = button('播放', 'button primary detail-play', () => {
+        const payload = buildPlayableSelection(entries, firstPlayable);
+        if (payload) playRequest(hero, payload);
+      }, 'play');
       playAll.disabled = !localCanPlayTarget() || firstPlayable < 0;
       const moreBtn = titled(button('', 'button subtle detail-more', () => {
         extensions.features?.openCollectionMenu?.({
@@ -1912,12 +2003,8 @@
           anchor: moreBtn,
           onPlay: () => {
             if (!playAll.disabled && firstPlayable >= 0) {
-              playRequest(hero, {
-                source: 'local',
-                trackId: detailTracks[firstPlayable].id,
-                trackIds: detailTracks.map(track => track.id),
-                startIndex: firstPlayable
-              });
+              const payload = buildPlayableSelection(entries, firstPlayable);
+              if (payload) playRequest(hero, payload);
             }
           }
         });
@@ -2014,10 +2101,15 @@
     const listRows = [];
     for (const list of lists) {
       const ids = Array.isArray(list.trackIds) ? list.trackIds : [];
+      const missingCount = Array.isArray(list.items) ? list.items.filter(item => item?.kind === 'missing').length : 0;
+      const totalCount = Array.isArray(list.items) ? list.items.length : ids.length;
       const name = clean(list.name, '未命名播放列表'), row = node('div', 'list-row'), open = titled(node('button', 'list-open'), name), art = node('span', 'list-icon'), copy = node('span', 'list-copy');
       const reference = coverReference(ids);
       open.type = 'button'; cover(art, reference.resolve(), 'playlist', reference);
-      copy.append(node('strong', '', name), node('small', '', `${ids.length} 首曲目${list.source === 'foobar2000' ? ' · 导入的副本' : ''}`));
+      const subParts = [`${totalCount} 首曲目`];
+      if (missingCount > 0) subParts.push(`含 ${missingCount} 首失联`);
+      if (list.source === 'foobar2000') subParts.push('导入的副本');
+      copy.append(node('strong', '', name), node('small', '', subParts.join(' · ')));
       const chevron = icon('chevron'); chevron.setAttribute('class', 'icon list-chevron');
       open.append(art, copy, chevron);
       localNodeMeta.set(open, {kind: 'detail', detail: {type: 'playlist', id: list.id, title: name, subtitle: list.source === 'foobar2000' ? '导入的列表副本' : ''}});
@@ -2237,6 +2329,9 @@
       openDialog('导入结果', body);
     } else notify(count);
   }
+  function importM3U8() {
+    return extensions.features?.importM3U8?.() ?? Promise.resolve(null);
+  }
   async function importMusic(kind) {
     if (libraryImportPending) return null;
     libraryImportPending = true;
@@ -2403,11 +2498,12 @@
   $('topImportButton')?.addEventListener('click', event => {
     const writable = libraryWritable();
     openContextMenu({
-      title: '导入本地音乐',
+      title: '导入与曲库',
       anchor: event.currentTarget,
       actions: [
         {label: '导入文件夹…', icon: 'folder', disabled: !writable, run: () => importMusic('folder')},
         {label: '导入音频文件…', icon: 'plus', disabled: !writable, run: () => importMusic('files')},
+        {label: '导入 M3U8 播单…', icon: 'playlist', disabled: !writable, run: () => importM3U8()},
         {label: '刷新音乐库', icon: 'refresh', dividerBefore: true, disabled: !writable, run: () => refreshLibrary()}
       ]
     });
@@ -2450,24 +2546,13 @@
   async function refreshLibrary() {
     if (libraryRefreshPending) return null;
     libraryRefreshPending = true;
-    const btn = $('refreshButton');
-    if (btn) { btn.dataset.busy = 'true'; btn.disabled = true; btn.classList.add('is-loading'); setTooltip(btn, '正在刷新音乐库…'); }
     try {
       const result = await invoke('library:refresh');
       if (result) applyLibrary(result);
       extensions.glass?.retryArtwork();
       return result;
-    } finally {
-      libraryRefreshPending = false;
-      if (btn) {
-        delete btn.dataset.busy;
-        btn.classList.remove('is-loading');
-        btn.disabled = !libraryWritable() || btn.dataset.libraryBaseDisabled === 'true';
-        setTooltip(btn, '刷新音乐库');
-      }
-    }
+    } finally { libraryRefreshPending = false; }
   }
-  $('refreshButton').addEventListener('click', () => { void refreshLibrary(); });
   $('closeDialog').addEventListener('click', closeDialog);
   async function commandTransport(id) {
     const channel = {previous: 'player:previous', toggle: 'player:toggle', next: 'player:next'}[id];
@@ -2514,22 +2599,10 @@
       releasePointerButtonFocus(durationBtn, event, state.immersive ? $('immersive') : $('content'));
     }, listenerOptions);
   }
-  function syncFooterAudioTooltip(explicitLabel) {
-    const btn = $('footerAudioOutput');
-    if (!btn) return;
-    const label = (typeof explicitLabel === 'string' && explicitLabel.trim())
-      ? explicitLabel.trim()
-      : (extensions.features?.getAudioOutputLabel?.() || state.sources.local?.outputConnection?.output?.name || '');
-    const text = label ? `音频输出：${label}` : '音频输出与设置';
-    setTooltip(btn, text);
-    btn.setAttribute('aria-label', text);
-  }
+  function syncFooterAudioTooltip() {}
   $('footerQueueButton')?.addEventListener('click', () => {
     if (extensions.drawer) extensions.drawer.toggle('queue', {trigger: $('footerQueueButton')});
     else extensions.features?.showQueue?.();
-  }, listenerOptions);
-  $('footerAudioOutput')?.addEventListener('click', () => {
-    extensions.features?.showAudioSettings?.('audio');
   }, listenerOptions);
   function syncLocateButtons() {
     const localBtn = $('locatePlayingButton');
@@ -2891,7 +2964,8 @@
           const index = row ? Number(row.dataset.trackIndex) : -1;
           const entry = localTrackListState && Number.isInteger(index) && index >= 0 ? localTrackListState.entries[index] : null;
           if (!playBtn.disabled && entry) {
-            playRequest(row, {source: 'local', trackId: entry.track.id, trackIds: localTrackListState.trackIds, startIndex: index});
+            const payload = buildPlayableSelection(localTrackListState.entries, index);
+            if (payload) playRequest(row, payload);
           }
           releasePointerButtonFocus(playBtn, event, $('content'));
           return;
@@ -2903,7 +2977,8 @@
           const entry = localTrackListState && Number.isInteger(index) && index >= 0 ? localTrackListState.entries[index] : null;
           const rowRecord = Number.isInteger(index) && index >= 0 ? localRowsByIndex.get(index) : null;
           if (entry && rowRecord && !rowRecord.play.disabled) {
-            playRequest(row, {source: 'local', trackId: entry.track.id, trackIds: localTrackListState.trackIds, startIndex: index});
+            const payload = buildPlayableSelection(localTrackListState.entries, index);
+            if (payload) playRequest(row, payload);
           }
           return;
         }
@@ -2964,7 +3039,8 @@
         const entry = localTrackListState && Number.isInteger(index) && index >= 0 ? localTrackListState.entries[index] : null;
         const rowRecord = Number.isInteger(index) && index >= 0 ? localRowsByIndex.get(index) : null;
         if (entry && rowRecord && !rowRecord.play.disabled && !rowRecord.actions.contains(event.target) && event.target !== rowRecord.play) {
-          playRequest(row, {source: 'local', trackId: entry.track.id, trackIds: localTrackListState.trackIds, startIndex: index});
+          const payload = buildPlayableSelection(localTrackListState.entries, index);
+          if (payload) playRequest(row, payload);
         }
       }, listenerOptions);
       localHost.addEventListener('contextmenu', event => {
@@ -3303,8 +3379,8 @@
     setListening(value) { if (typeof value !== 'boolean') return false; if (value) { if (cancelSearch(true) || trackListRenderFrame !== null) state.viewDirty = true; cancelPendingTrackList({keepVirtual: true}); releaseCovers($('viewContent'), true); restoreCovers($('immersive')); } else { releaseCovers($('immersive'), true); if (!state.viewDirty) restoreCovers($('viewContent')); } state.immersive = value; return true; },
     clearViewDirty() { state.viewDirty = false; }
   });
-  for (const id of ['importFiles', 'importFolder', 'createPlaylist', 'refreshButton', 'topImportButton']) { if ($(id)) markLibraryWrite($(id)); }
-  return Object.freeze({state: readonly(state), actions, start, dispose, $, node, icon, button, titled, clean, time, isMotionReduced, createEqualizerIcon, paintRange, cover, coverUrl, isSafeCoverUrl, coverReference, releaseCovers, clearContent, scrollTrackIntoView, browseTrackKey, getBrowseScroll, restoreBrowseScroll, configureRoving, retryVisibleArtwork, empty, notify, tryInvoke, invoke, importMusic, refreshLibrary, openContextMenu, closeContextMenu, attachSlidingPill, syncSlidingPills, createGlassSelect, syncFooterAudioTooltip, closeOrderMenu: () => popovers.closeAll(false), libraryWritable, markLibraryWrite, tracks: () => readonly(tracks()), playlists: () => readonly(playlists()), getTrack: id => readonly(libraryStore.getTrack(id)), localAvailable, playRequest, commandTransport, consumeTrackDirection, seekPlayer, cancelSeekPreview, isPlaybackPending: () => !!pendingRow || transportPending > 0, render, updatePlayer, applyLibrary, applySettings, openDetail, setView, selectSource, openDialog, closeDialog});
+  for (const id of ['importFiles', 'importFolder', 'createPlaylist', 'topImportButton']) { if ($(id)) markLibraryWrite($(id)); }
+  return Object.freeze({state: readonly(state), actions, start, dispose, $, node, icon, button, titled, clean, time, isMotionReduced, createEqualizerIcon, paintRange, cover, coverUrl, isSafeCoverUrl, coverReference, releaseCovers, clearContent, scrollTrackIntoView, browseTrackKey, getBrowseScroll, restoreBrowseScroll, configureRoving, retryVisibleArtwork, empty, notify, tryInvoke, invoke, importMusic, importM3U8, refreshLibrary, openQualityView, albumKey, leaveLab, playlistOrderSignature, openContextMenu, closeContextMenu, attachSlidingPill, syncSlidingPills, createGlassSelect, syncFooterAudioTooltip, closeOrderMenu: () => popovers.closeAll(false), libraryWritable, markLibraryWrite, tracks: () => readonly(tracks()), playlists: () => readonly(playlists()), getTrack: id => readonly(libraryStore.getTrack(id)), localAvailable, playRequest, commandTransport, consumeTrackDirection, seekPlayer, cancelSeekPreview, isPlaybackPending: () => !!pendingRow || transportPending > 0, render, updatePlayer, applyLibrary, applySettings, openDetail, setView, selectSource, openDialog, closeDialog});
   }
   (window.StillModules ||= []).push({name: 'app', create: createApp});
 })();

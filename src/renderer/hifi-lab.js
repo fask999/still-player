@@ -82,6 +82,8 @@
     let activeTab = 'analyzer'; // 'analyzer' | 'compare' | 'abx'
     let outputsCache = null;
     let analysisRevision = 0;
+    let historyRevision = 0;
+    let historyLoadedFor = '';
     let analysisBusy = false;
     let analysisResult = null;
     let compareResult = null;
@@ -164,10 +166,24 @@
       }
     }
 
+    async function loadTrackHistory(trackId) {
+      if (!trackId || analysisBusy || !mounted || app.state.capabilities?.persistUIState !== true) return;
+      if (historyLoadedFor === trackId && analysisResult) return;
+      const req = ++historyRevision;
+      historyLoadedFor = trackId;
+      const value = await invoke('hifi:analyze', {source: {kind: 'track', id: trackId}, historyOnly: true}, {quiet: true, isCurrent: () => req === historyRevision});
+      if (req !== historyRevision || !mounted || analysisBusy || selectedTrackId !== trackId) return;
+      if (value && typeof value === 'object') {
+        analysisResult = value;
+        render();
+      }
+    }
+
     async function runAnalysis(channel, payload, target = 'analyzer') {
+      historyRevision++;
       const req = ++analysisRevision;
       analysisBusy = true;
-      if (target === 'analyzer') analysisResult = null;
+      if (target === 'analyzer') { analysisResult = null; historyLoadedFor = selectedTrackId; }
       else compareResult = null;
       render();
       const value = await invoke(channel, payload, {isCurrent: () => req === analysisRevision});
@@ -243,8 +259,24 @@
         select.value = selectedTrackId;
       };
       fillOptions();
-      search.addEventListener('input', () => { searchQuery = search.value; fillOptions(); });
-      select.addEventListener('change', () => { selectedTrackId = select.value; });
+      search.addEventListener('input', () => {
+        const prev = selectedTrackId;
+        searchQuery = search.value;
+        fillOptions();
+        if (selectedTrackId && selectedTrackId !== prev && !analysisBusy) {
+          if (analysisResult?.fromPersistedCache) analysisResult = null;
+          void loadTrackHistory(selectedTrackId);
+        }
+      });
+      select.addEventListener('change', () => {
+        selectedTrackId = select.value;
+        historyLoadedFor = '';
+        if (!analysisBusy) {
+          analysisResult = null;
+          render();
+          void loadTrackHistory(selectedTrackId);
+        }
+      });
 
       const analyzeTrackBtn = button('分析', 'button primary', () => {
         if (!selectedTrackId) { notify('请选择曲目'); return; }
@@ -268,6 +300,14 @@
         card.append(node('p', 'dialog-note', '测量中…'));
       } else if (analysisResult) {
         const row = analysisResult;
+        if (row.fromPersistedCache) {
+          const ts = row.measuredAt ? (() => {
+            const d = new Date(row.measuredAt);
+            return Number.isNaN(d.getTime()) ? String(row.measuredAt) : d.toLocaleString('zh-CN', {hour12: false});
+          })() : '';
+          const noteParts = ['历史测量', ts, row.stale ? '文件已变更，建议重测' : ''].filter(Boolean);
+          card.append(node('p', `lab-history-note${row.stale ? ' is-stale' : ''}`, noteParts.join(' · ')));
+        }
         const fmt = row.source;
         if (fmt) {
           card.append(node('p', 'dialog-note', [fmt.container, fmt.format, `${fmt.rate} Hz`, `${fmt.validBits}b`, `${fmt.channels}ch`].filter(Boolean).join(' · ')));
@@ -690,11 +730,13 @@
       root.replaceChildren();
 
       const header = node('div', 'lab-header');
-      const titleBox = node('div');
-      titleBox.append(node('h1', '', '音频实验室'));
+      const titleBox = node('div', 'lab-header-left');
+      const locked = isAbxLocked();
+      const backBtn = button('返回音乐库', 'back-button lab-back-btn', () => { if (!isAbxLocked()) app.leaveLab?.(); }, 'back');
+      backBtn.disabled = locked;
+      titleBox.append(backBtn, node('h1', '', '音频实验室'));
       const tabs = node('div', 'lab-tabs');
       tabs.setAttribute('role', 'tablist');
-      const locked = isAbxLocked();
       for (const [id, label] of [['analyzer', '分析'], ['compare', '对比'], ['abx', 'ABX']]) {
         const btn = node('button', `lab-tab${activeTab === id ? ' active' : ''}`, label);
         btn.type = 'button';
@@ -718,6 +760,9 @@
       mounted = true;
       root.hidden = false;
       render();
+      if (activeTab === 'analyzer' && selectedTrackId && !analysisBusy && !analysisResult) {
+        void loadTrackHistory(selectedTrackId);
+      }
       void refreshOutputs();
       void syncAbxState();
     }

@@ -42,7 +42,7 @@ function playbackTrack(value) {
   const subsong = item?.subsong === undefined ? 0 : item.subsong;
   if (typeof item?.path !== 'string' || !item.path || /[\0\r\n]/.test(item.path) || !integer(subsong)) throw new Error('曲目路径或子曲索引无效。');
   const track = {path: item.path, subsong, supported: true};
-  for (const field of ['id', 'title', 'artist', 'album', 'albumArtist', 'codec']) {
+  for (const field of ['id', 'title', 'artist', 'album', 'albumArtist', 'editionKey', 'codec']) {
     if (typeof item[field] === 'string') track[field] = item[field];
   }
   for (const field of ['sampleRate', 'bitsPerSample', 'channels']) {

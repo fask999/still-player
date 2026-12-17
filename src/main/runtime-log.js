@@ -13,6 +13,7 @@ const EVENTS = Object.freeze({
   'preload-error': '界面预加载失败。',
   'renderer-exited': '界面进程退出。',
   'service-unavailable': '可选服务暂不可用。',
+  'analysis-store-disabled': '本次运行已停用离线分析持久化。',
   'shutdown-failed': '安全退出尚未完成，仅保留只读状态与诊断。',
   'cover-gc-skipped': '本次退出未执行封面清理。',
   'cover-gc-expired': '封面清理预算已结束，后续删除已停止。',

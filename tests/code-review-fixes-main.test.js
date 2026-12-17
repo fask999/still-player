@@ -309,8 +309,8 @@ test('H14: planPcm uses probe() in loudness=off mode (0 full decodes) and analyz
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
 
   const tracks = [
-    {id: 't1', title: 'One', artist: 'Art', album: 'Alb', albumArtist: 'Art', discNumber: 1, trackNumber: 1, duration: 60, path: path.join(dir, '1.flac'), subsong: 0, valid: true, supported: true},
-    {id: 't2', title: 'Two', artist: 'Art', album: 'Alb', albumArtist: 'Art', discNumber: 1, trackNumber: 2, duration: 60, path: path.join(dir, '2.flac'), subsong: 0, valid: true, supported: true}
+    {id: 't1', title: 'One', artist: 'Art', album: 'Alb', editionKey: 'ed1_test', albumArtist: 'Art', discNumber: 1, trackNumber: 1, duration: 60, path: path.join(dir, '1.flac'), subsong: 0, valid: true, supported: true},
+    {id: 't2', title: 'Two', artist: 'Art', album: 'Alb', editionKey: 'ed1_test', albumArtist: 'Art', discNumber: 1, trackNumber: 2, duration: 60, path: path.join(dir, '2.flac'), subsong: 0, valid: true, supported: true}
   ];
   const fake = createFakeGStreamerSpawn();
   let probeCalls = 0, analyzeCalls = 0, albumCalls = 0, listCalls = 0;
@@ -380,11 +380,54 @@ test('H14: planPcm uses probe() in loudness=off mode (0 full decodes) and analyz
   assert.equal(listCalls, 0);
 });
 
+test('a tampered analysis database cannot populate PCM playback measurements or the in-memory LRU', async t => {
+  const {DatabaseSync} = require('node:sqlite');
+  const {createAnalysisStore} = require('../src/main/analysis-store');
+  const dataDir = await fsp.mkdtemp(path.join(tempRoot, 'still-pcm-isolation-'));
+  const file = path.join(dataDir, 'one.wav');
+  await fsp.writeFile(file, 'audio');
+  const analysisStore = createAnalysisStore({dataDir});
+  const library = createLibraryService({dataDir, analysisStore, gstreamerCue: true, metadataParser: () => ({})});
+  let service;
+  t.after(async () => {
+    await service?.close(); await library.close(); await analysisStore.close();
+    await fsp.rm(dataDir, {recursive: true, force: true});
+  });
+  const {tracks: [track]} = await library.importFiles([file]);
+  const segment = await library.resolveGStreamerLocation(track);
+  let scans = 0;
+  const options = {executable: process.execPath, analysisStore, scan: async (_, request) => {
+    if (request.job === 'track') scans++;
+    return {integratedLufs: -12, truePeakDbtp: -2, key: 'a'.repeat(64), fileWitness: segment.witness,
+      source: {rate: 44100, layout: ['FL', 'FR'], totalFrames: 44100},
+      range: {requestedStartNs: 0, requestedStopNs: -1, startFrame: 0, endFrame: 44100, frames: 44100},
+      measurement: {profile: pcmMeasurementProfile(44100), rate: 44100, resampled: false}};
+  }};
+  const first = createHifiAnalysis(options);
+  await first.analyze(segment, {persistTrackIds: [track.id]});
+  assert.equal((await analysisStore.quality({})).items[0].lufs, -12);
+  const db = new DatabaseSync(path.join(dataDir, 'analysis.sqlite'));
+  db.exec("UPDATE analysis_result SET result_json=json_set(result_json,'$.integratedLufs',-75); UPDATE quality_track SET lufs=-75");
+  db.close();
+  assert.equal((await analysisStore.history('track', track.id)).integratedLufs, -75);
+  assert.equal((await first.analyze(segment)).integratedLufs, -12);
+  assert.equal(scans, 1);
+  const fake = createFakeGStreamerSpawn();
+  service = createGStreamerService({dataDir, executable: process.execPath, spawnImpl: fake.spawnImpl,
+    analysis: createHifiAnalysis(options), resolveLocation: () => segment});
+  await service.selectOutput('wasapi:dx5');
+  await service.setAudioPreferences({loudness: {mode: 'track', targetLufs: -18, truePeakDbtp: -1}});
+  await service.play([track]);
+  const wire = fake.commands.find(command => command.cmd === 'open').args.find(arg => arg.startsWith('pcm='));
+  assert.equal(Number(Buffer.from(wire.slice(4), 'base64').toString().split('|')[5]), 10 ** (-6 / 20));
+  assert.equal(scans, 2);
+});
+
 test('album reads reuse a current view and refresh on revision or cursor mismatch', async t => {
-  const selected = {id: 'b', path: path.resolve('b.flac'), album: ' Album ', artist: 'Artist', trackNumber: 2, supported: true};
+  const selected = {id: 'b', path: path.resolve('b.flac'), album: ' Album ', editionKey: 'ed1_test', artist: 'Artist', trackNumber: 2, supported: true};
   const related = (id, numbers) => ({...selected, id, path: path.resolve(`${id}.flac`), ...numbers});
   const tracks = [related('disc2', {discNumber: 2, trackNumber: 1}), selected, related('a', {}), related('first', {trackNumber: 0}),
-    {...selected, id: 'other', albumArtist: 'Unrelated'}];
+    {...selected, id: 'other', albumArtist: 'Unrelated', editionKey: 'ed1_other'}];
   const snapshot = (rows, revision, sequence) => ({tracks: rows, revision, eventCursors: {library: {streamId: '122b6356-be34-4f41-b6f2-df0bb0c61381', sequence}}});
   let current = snapshot(tracks, 1, 1), listCalls = 0;
   const library = {getSnapshotState: () => current, list() {listCalls++; return current;},
@@ -422,7 +465,7 @@ test('album reads reuse a current view and refresh on revision or cursor mismatc
 
 test('album refresh does not overwrite a view updated while list() was pending', async () => {
   const libraryView = createLibraryView();
-  const track = {id: 'song', album: 'Album', supported: true};
+  const track = {id: 'song', album: 'Album', editionKey: 'ed1_test', supported: true};
   libraryView.replace({tracks: [track]});
   const {promise, resolve} = Promise.withResolvers();
   const album = resolveHifiAlbum({list: () => promise}, track, {libraryView});
@@ -434,7 +477,7 @@ test('album refresh does not overwrite a view updated while list() was pending',
 
 test('album refresh uses the snapshot without changing a view bound to another stream', async () => {
   const libraryView = createLibraryView();
-  const track = {id: 'id-000', album: 'Album', supported: true};
+  const track = {id: 'id-000', album: 'Album', editionKey: 'ed1_test', supported: true};
   const original = {tracks: [track], revision: 1,
     eventCursors: {library: {streamId: '122b6356-be34-4f41-b6f2-df0bb0c61381', sequence: 1}}};
   const snapshot = {tracks: [track, {...track, id: 'id-001'}], revision: 1,

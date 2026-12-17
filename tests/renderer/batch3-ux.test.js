@@ -1757,10 +1757,10 @@ test('1.2: local .collection-detail (album, artist, playlist) renders .detail-pl
   assert.ok(moreBtn);
   h.pointerClick(moreBtn);
   let labels = h.$('stillContextMenu').querySelectorAll('.ctx-label').map(n => n.textContent);
-  assert.deepEqual(labels, ['播放', '全部加入临时队列', '全部添加到播放列表…', '重命名', '删除列表']);
+  assert.deepEqual(labels, ['播放', '全部加入临时队列', '全部添加到播放列表…', '导出 M3U8…', '重命名', '删除列表']);
 
   // Rename via collection detail menu
-  h.$('stillContextMenu').querySelectorAll('.ctx-item')[3].click();
+  h.$('stillContextMenu').querySelectorAll('.ctx-item')[4].click();
   assert.equal(h.$('dialog').open, true);
   assert.equal(h.$('dialogTitle').textContent, '重命名列表');
   h.$('playlistNameInput').value = 'Renamed Mix';
@@ -1773,7 +1773,7 @@ test('1.2: local .collection-detail (album, artist, playlist) renders .detail-pl
   // Delete via collection detail menu
   moreBtn = h.$('viewContent').querySelector('.collection-detail .detail-more');
   h.pointerClick(moreBtn);
-  h.$('stillContextMenu').querySelectorAll('.ctx-item')[4].click();
+  h.$('stillContextMenu').querySelectorAll('.ctx-item')[5].click();
   assert.equal(h.$('dialog').open, true);
   assert.equal(h.$('dialogTitle').textContent, '删除列表');
   h.ipcCalls.length = 0;
@@ -2367,7 +2367,7 @@ test('3.1: cabin header omits quick lyric toolbar & features exports remain inta
 // 4. Footer Quick Buttons, Wheel Volume, Remaining Time, Shortcuts, Locate & Search
 // ============================================================================
 
-test('4.1: #footerQueueButton, #footerAudioOutput tooltip updates (local, audio:select), and #queueButton uniqueness', async t => {
+test('4.1: #footerQueueButton drawer toggle, #audioButton audio settings, and #queueButton uniqueness (#footerAudioOutput removed)', async t => {
   const outputs = [
     {id: 'out-1', name: 'Built-in Speakers', typeName: 'Shared'},
     {id: 'out-2', name: 'USB DAC', typeName: 'WASAPI'}
@@ -2396,7 +2396,7 @@ test('4.1: #footerQueueButton, #footerAudioOutput tooltip updates (local, audio:
   assert.ok(h.$('queueButton'));
   assert.ok(h.$('settingsPlaybackControls').contains(h.$('queueButton')));
   assert.ok(h.$('footerQueueButton'));
-  assert.equal(h.$('footerAudioOutput').dataset.tooltip, '音频输出：Built-in Speakers');
+  assert.equal(h.$('footerAudioOutput'), null, 'Duplicate #footerAudioOutput button must be removed');
 
   // #footerQueueButton toggles non-blocking right slide-over Queue drawer
   h.pointerClick(h.$('footerQueueButton'));
@@ -2407,11 +2407,12 @@ test('4.1: #footerQueueButton, #footerAudioOutput tooltip updates (local, audio:
   h.pointerClick(h.$('footerQueueButton'));
   assert.equal(h.$('stillDrawer').hidden, true);
 
-  // #footerAudioOutput opens audio settings on audio tab & updates tooltip after audio:select
-  h.pointerClick(h.$('footerAudioOutput'));
+  // Audio settings opened via #audioButton can switch output via audio:select
+  h.pointerClick(h.$('audioButton'));
   await flushMicrotasks();
   assert.equal(h.$('dialog').open, true);
   assert.equal(h.$('dialogTitle').textContent, '音频与设置');
+  h.$('settings-tab-audio')?.click();
   assert.equal(h.$('settings-tab-audio').getAttribute('aria-selected'), 'true');
   assert.equal(h.$('settings-pane-audio').hidden, false);
 
@@ -2420,7 +2421,7 @@ test('4.1: #footerQueueButton, #footerAudioOutput tooltip updates (local, audio:
   select.value = 'out-2';
   select.dispatchEvent(new h.dom.Event('change', {bubbles: true}));
   await flushMicrotasks();
-  assert.equal(h.$('footerAudioOutput').dataset.tooltip, '音频输出：USB DAC');
+  assert.equal(selectedId, 'out-2');
   h.app().closeDialog();
 });
 
@@ -2827,7 +2828,7 @@ test('5.2: dynamic data-tooltip sync without conflicting title attr on footer/he
     }
   });
 
-  const ids = ['previous', 'toggle', 'next', 'orderTrigger', 'volumeMute', 'refreshButton', 'duration', 'footerAudioOutput'];
+  const ids = ['previous', 'toggle', 'next', 'orderTrigger', 'volumeMute', 'duration', 'topImportButton', 'audioButton'];
   for (const id of ids) {
     const el = h.$(id);
     assert.ok(el, `#${id} must exist`);
@@ -2854,20 +2855,9 @@ test('5.2: dynamic data-tooltip sync without conflicting title attr on footer/he
   assert.equal(h.$('duration').dataset.tooltip, '剩余时间（点击切换总时长）');
   assert.equal(h.$('duration').hasAttribute('title'), false);
 
-  // #footerAudioOutput synced
-  assert.equal(h.$('footerAudioOutput').dataset.tooltip, '音频输出：Studio DAC');
-  assert.equal(h.$('footerAudioOutput').hasAttribute('title'), false);
-
-  // #refreshButton during & after refresh
-  let resolveRefresh;
-  h.ipcHandlers.set('library:refresh', () => new Promise(res => { resolveRefresh = res; }));
-  h.$('refreshButton').click();
-  assert.equal(h.$('refreshButton').dataset.tooltip, '正在刷新音乐库…');
-  assert.equal(h.$('refreshButton').hasAttribute('title'), false);
-  resolveRefresh(h.snapshotLibrary());
-  await flushMicrotasks();
-  assert.equal(h.$('refreshButton').dataset.tooltip, '刷新音乐库');
-  assert.equal(h.$('refreshButton').hasAttribute('title'), false);
+  // Consolidated header/footer buttons remain removed
+  assert.equal(h.$('footerAudioOutput'), null);
+  assert.equal(h.$('refreshButton'), null);
 });
 
 test('5.3: static HTML & CSS audit (unique IDs, tooltip backdrop-filter & align, @media 900px/720px landscape, scrollbar rules)', () => {
@@ -2880,12 +2870,13 @@ test('5.3: static HTML & CSS audit (unique IDs, tooltip backdrop-filter & align,
   for (const requiredId of [
     'queueButton',
     'footerQueueButton',
-    'footerAudioOutput',
     'duration',
     'locatePlayingButton'
   ]) {
     assert.equal(counts.has(requiredId), true, `Missing required ID #${requiredId}`);
   }
+  assert.equal(counts.has('footerAudioOutput'), false, '#footerAudioOutput must be removed');
+  assert.equal(counts.has('refreshButton'), false, '#refreshButton must be removed');
   assert.equal(counts.has('cabinLyricTools'), false, '#cabinLyricTools must be removed');
   assert.equal(counts.has('lyricsSource'), false, '#lyricsSource must be removed');
   assert.equal(counts.has('sourceLocal'), false, '#sourceLocal must be removed');
@@ -2909,14 +2900,13 @@ test('5.3: static HTML & CSS audit (unique IDs, tooltip backdrop-filter & align,
 
   // Right-edge buttons carry data-tooltip-align="right"
   for (const rightId of [
-    'refreshButton',
+    'topImportButton',
     'audioButton',
     'locatePlayingButton',
     'listeningSearch',
     'duration',
     'orderTrigger',
     'footerQueueButton',
-    'footerAudioOutput',
     'volumeMute'
   ]) {
     const tagMatch = HTML_SOURCE.match(new RegExp(`<[^>]*\\bid="${rightId}"[^>]*>`));

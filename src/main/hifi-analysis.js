@@ -784,7 +784,7 @@ function checkedRate(rate) {
   return rate;
 }
 
-function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWorker} = {}) {
+function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWorker, analysisStore} = {}) {
   const reader = createMediaFileReader();
   const caches = Object.fromEntries(Object.keys(CACHE_LIMITS).map(job => [job, new Map()]));
   const pending = new Map();
@@ -852,28 +852,45 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
       let helper;
       try { helper = await stat(executable, {bigint: true}); } catch (cause) { throw failure('UNAVAILABLE', cause); }
       if (!helper.isFile()) throw failure('UNAVAILABLE');
-      const key = digest([VERSION, request, executable, helper.dev.toString(), helper.ino.toString(),
-        helper.size.toString(), helper.mtimeNs.toString(), helper.ctimeNs.toString()]);
+      const helperFields = [executable, helper.dev.toString(), helper.ino.toString(), helper.size.toString(), helper.mtimeNs.toString(), helper.ctimeNs.toString()];
+      const key = digest([VERSION, request, ...helperFields]);
+      // Only an explicit offline IPC request supplies this write-only sink.
+      // Neither the scanner inputs nor the four LRUs ever read persisted data.
+      const trackIds = options.persistTrackIds;
+      function persist(entry) {
+        if (!analysisStore || job === 'probe' || alignmentMode === 'abx' || !Array.isArray(trackIds) || entry.saved) return;
+        entry.saved = true;
+        analysisStore.save({request, key, version: VERSION, helperIdentity: digest(helperFields), trackIds,
+          value: entry.value, measuredAt: entry.measuredAt});
+      }
       checkCancelled(signal);
       const cache = caches[job], cached = cache.get(key);
       if (cached) {
         cache.delete(key); cache.set(key, cached);
-        return structuredClone(cached);
+        persist(cached);
+        return structuredClone(cached.value);
       }
       const existing = pending.get(key);
-      if (existing && !existing.controller.signal.aborted) return await share(existing, signal);
+      if (existing && !existing.controller.signal.aborted) {
+        const result = await share(existing, signal);
+        persist(existing.entry);
+        return result;
+      }
       const controller = new AbortController();
       const task = {controller, clients: 0};
       task.result = (async () => {
         const value = await scan(engine, request, controller.signal);
         for (const segment of rawSegments) { checkCancelled(controller.signal); await verify(segment); }
         checkCancelled(controller.signal);
-        cache.set(key, value);
+        task.entry = {value, measuredAt: new Date().toISOString(), saved: false};
+        cache.set(key, task.entry);
         if (cache.size > CACHE_LIMITS[job]) cache.delete(cache.keys().next().value);
         return value;
       })().finally(() => {if (pending.get(key) === task) pending.delete(key);});
       pending.set(key, task);
-      return await share(task, signal);
+      const result = await share(task, signal);
+      persist(task.entry);
+      return result;
     } finally {
       active--;
     }

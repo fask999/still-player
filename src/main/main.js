@@ -13,9 +13,10 @@ const {createShutdownCoverGc, retainedPlayerCoverUrls} = require('./shutdown-cov
 const {createSettingsService} = require('./settings');
 const {createPlaybackCoordinator} = require('./playback-coordinator');
 const {emptySpectrum} = require('./empty-spectrum');
-const {createMediaFileReader} = require('./media-file-safety');
+const {createMediaFileReader, isWithin} = require('./media-file-safety');
 const {COVER_LIMITS} = require('./local-covers');
 const {createHifiAnalysis} = require('./hifi-analysis');
+const {createAnalysisStore} = require('./analysis-store');
 const {createNativeCoverTransform} = require('./native-cover-transform');
 const {createDesktopIntegration, desktopWindowOptions} = require('./desktop-integration');
 const {createDesktopArtworkReader} = require('./desktop-artwork');
@@ -145,6 +146,14 @@ async function run({runtimeBoundary} = {}) {
       localAppData: process.env.LOCALAPPDATA, dataOverride: process.env.STILL_DATA_DIR}) : null;
   }
   const dataDir = appDataDirectory({publicDataDir: publicPaths?.dataDir, runtimeRoot});
+  const smokeMode = process.env.STILL_SMOKE_TEST === '1';
+  if (smokeMode) {
+    const normalDir = appDataDirectory({runtimeRoot, env: {...process.env, STILL_DATA_DIR: ''},
+      publicDataDir: publicInstallation ? path.join(process.env.LOCALAPPDATA, 'STILL') : undefined});
+    if (!path.isAbsolute(process.env.STILL_DATA_DIR || '') || isWithin(normalDir, dataDir)) {
+      throw new Error('只读检查必须指定独立的绝对 STILL_DATA_DIR。');
+    }
+  }
   if (publicInstallation) {await assertPublicDataPaths(dataDir); assertActive();}
   // Keep Chromium cache and user preferences portable too.
   await fs.mkdir(path.join(dataDir, 'electron', 'session'), {recursive: true}); assertActive();
@@ -152,7 +161,6 @@ async function run({runtimeBoundary} = {}) {
   app.setPath('userData', path.join(dataDir, 'electron'));
   app.setPath('sessionData', path.join(dataDir, 'electron', 'session'));
   if (!app.requestSingleInstanceLock()) {runtimeLog.record('single-instance', {level: 'error'}); failures.dispose(); app.exit(process.env.STILL_SMOKE_TEST === '1' ? 1 : 0); return;}
-  const smokeMode = process.env.STILL_SMOKE_TEST === '1';
   const metadataStreamUUID = randomUUID(); let metadataSequence = 0;
   let lastState = null, lastSources = null, libraryView = null, invalidatePlaybackContext = () => {};
   let emittedGeneration = -1, emittedRevision = -1, cachedPlayer = null;
@@ -207,7 +215,9 @@ async function run({runtimeBoundary} = {}) {
   const decorateLibrarySnapshot = value => ({...value, tracks: value.tracks.map(decorateLibraryTrack),
     eventCursors: {...value.eventCursors, metadata: {streamId: metadataStreamUUID, sequence: metadataSequence}}});
   libraryView = createLibraryView();
-  const library = createLibraryService({dataDir, coverTransform: createNativeCoverTransform(nativeImage),
+  const analysisStore = createAnalysisStore({dataDir, persistUIState: !smokeMode, record: (event, details) => runtimeLog.record(event, details)});
+  fatalServices.push(() => analysisStore.close());
+  const library = createLibraryService({dataDir, analysisStore, persistUIState: !smokeMode, coverTransform: createNativeCoverTransform(nativeImage),
     gstreamerCue: true, returnDeltas: true, onDelta: delta => {
     if (!libraryView.apply(delta)) return;
     if (delta.removedTrackIds?.length) metadataCovers?.forgetTracks(delta.removedTrackIds);
@@ -217,7 +227,7 @@ async function run({runtimeBoundary} = {}) {
   const shutdownCoverGc = createShutdownCoverGc({library, record: (event, details) => runtimeLog.record(event, details)});
   cancelCoverCollection = shutdownCoverGc.cancel;
   const nativeRuntime = gstreamerRuntime({appRoot: root, dataDir});
-  const hifiAnalysis = createHifiAnalysis(nativeRuntime);
+  const hifiAnalysis = createHifiAnalysis({...nativeRuntime, analysisStore});
   let abxPreview;
   local = createGStreamerService({dataDir, ...nativeRuntime, analysis: hifiAnalysis,
     resolveAlbum: track => resolveHifiAlbum(library, track, {libraryView}), enabled: !smokeMode, persistOutputSelection: !smokeMode,
@@ -291,7 +301,7 @@ async function run({runtimeBoundary} = {}) {
   const lyrics = createLyricsService({dataDir, getTrack: getLyricsTrack, getSettings: () => settings.get(), fetchImpl: publicFetch,
     fallbackClient: createQqLyricsClient({fetchImpl: publicFetch})});
   fatalServices.push(() => lyrics.close(), () => diagnosticExport.close?.());
-  const initialLibrary = await library.initialize({reset: process.argv?.includes('--reset-library') === true}); assertActive();
+  const initialLibrary = await library.initialize({reset: !smokeMode && process.argv?.includes('--reset-library') === true}); assertActive();
   if (!Array.isArray(initialLibrary?.tracks) || initialLibrary.kind === 'library-delta' || !libraryView.replace(initialLibrary)) {
     const snapshot = await library.list(); assertActive();
     libraryView.replace(snapshot);
@@ -350,7 +360,7 @@ async function run({runtimeBoundary} = {}) {
     backendError: local.getInfo().error || null, managedBackend: getBackendInfo(), library: libraryView.summary()});
   const observePlayer = (state, options) => {if (rememberPlayer(state, options)) diagnosticExport.observePlayer(state);};
   const observeSources = value => {desktop?.observeSources(value); diagnosticExport.observeSources(value);};
-  let handlers = createHandlers({library, localEngine: local, coordinator, hifiAnalysis, abxPreview, lyrics, settings, dialog, shell, dataDir, emit,
+  let handlers = createHandlers({library, localEngine: local, coordinator, hifiAnalysis, analysisStore, abxPreview, lyrics, settings, dialog, shell, dataDir, emit,
     window: () => mainWindow, version: app.getVersion(), getRestoreInfo, libraryView,
     getLibrarySnapshot: async () => {
       if (!libraryView.matchesSnapshotState(library.getSnapshotState?.())) await refreshLibraryView(library, libraryView);
@@ -438,7 +448,7 @@ async function run({runtimeBoundary} = {}) {
   });
   let shutdownWork = null, normalShutdownResult;
   const closeReadServices = () => waitForShutdownServices(
-    closeMetadataCovers(), closeOnlineArtwork(), library.close(), lyrics.close(), closePublicFetch()
+    closeMetadataCovers(), closeOnlineArtwork(), library.close().finally(() => analysisStore.close()), lyrics.close(), closePublicFetch()
   );
   const beginShutdown = ({forceCloseReadServices = false} = {}) => {
     if (!shutdownWork) {

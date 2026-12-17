@@ -657,7 +657,7 @@ test('unchanged playlist operations do not write, advance cursors, emit, or trig
   const file = path.join(dataDir, 'library.json'), changes = [], rename = t.mock.fn(fsp.rename);
   const library = createLibraryService({dataDir, returnDeltas: true, onDelta: delta => changes.push(delta), fileSystem: {...fsp, rename}});
   t.after(async () => {await library.close(); await fsp.rm(dataDir, {recursive: true, force: true});});
-  const bytes = JSON.stringify({version: 2, revision: 9, tracks: ['one', 'two'].map(id => ({id, path: path.join(dataDir, id + '.wav')})),
+  const bytes = JSON.stringify({version: 2, revision: 9, tracks: ['one', 'two'].map(id => ({id, valid: true, path: path.join(dataDir, id + '.wav')})),
     playlists: [{id: 'list', name: 'Saved', updatedAt: '2020-01-01', trackIds: ['one', 'one']}]});
   await fsp.writeFile(file, bytes);
   const snapshot = await library.initialize(), [first, second] = snapshot.tracks.map(track => track.id);

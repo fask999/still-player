@@ -383,7 +383,7 @@ function createDomEnv(htmlSource) {
   return {MiniEvent, MiniEventTarget, MiniElement, doc};
 }
 
-async function bootRenderer(t, {tracks, player, ipcOverrides = {}, onImportDroppedFiles} = {}) {
+async function bootRenderer(t, {tracks, playlists = [], readOnly = false, localView = 'library', player, ipcOverrides = {}, onImportDroppedFiles} = {}) {
   const {MiniEvent, MiniEventTarget, MiniElement, doc} = createDomEnv(HTML_SOURCE);
   const sampleTracks = tracks || [
     {id: 't1', title: 'Track A', artist: 'Artist A', album: 'Album 1', codec: 'flac', sampleRate: 96000, bitsPerSample: 24, channels: 2, duration: 200, path: 'D:\\Music\\a.flac', valid: true, supported: true},
@@ -407,7 +407,7 @@ async function bootRenderer(t, {tracks, player, ipcOverrides = {}, onImportDropp
     playbackOrder: {id: 0, name: '默认'}
   };
   let liveSettings = {
-    appearance: {accentColor: '#A8B9FF', accentMode: 'none', theme: 'obsidian', reducedMotion: false, localView: 'library', showAudioSpecs: true},
+    appearance: {accentColor: '#A8B9FF', accentMode: 'none', theme: 'obsidian', reducedMotion: false, localView, showAudioSpecs: true},
     lyrics: {fontSize: 30, translationSize: 18, lineHeight: 1.75, showOriginal: true, showTranslation: true, onlineEnabled: true, cacheEnabled: true}
   };
 
@@ -416,17 +416,17 @@ async function bootRenderer(t, {tracks, player, ipcOverrides = {}, onImportDropp
   const handlers = new Map([
     ['app:bootstrap', () => ({
       library: {
-        tracks: sampleTracks, playlists: [], folders: [], revision: 1,
+        tracks: sampleTracks, playlists, folders: [], revision: 1,
         eventCursors: {
           library: {streamId: '11111111-1111-4111-8111-111111111111', sequence: 1},
           metadata: {streamId: '22222222-2222-4222-8222-222222222222', sequence: 1}
         },
-        status: {readOnly: false}
+        status: {readOnly}
       },
       player: samplePlayer,
       settings: liveSettings,
       sources: {local: {available: true, backendReachable: true, capabilities: {playback: true}, outputConnection: {status: 'connected', output: {id: 'wasapi:dac', name: 'DAC'}}}},
-      capabilities: {persistUIState: true, spectrum: true, exportDiagnostics: true},
+      capabilities: {persistUIState: !readOnly, spectrum: true, exportDiagnostics: !readOnly},
       selectedSource: 'local'
     })],
     ['queue:list', () => ({selectionToken: 'tok-q0', items: []})],
@@ -979,4 +979,208 @@ test('#7: WASAPI Exclusive separates exclusive mode from unmodified Bit-Perfect 
   const h100 = await bootRenderer(t, {player: {...makePlayer({}), currentTrackId: 't1', position: 10, duration: 200, volume: 1, generation: 1, revision: 1, playbackOrders: [{id: 0, name: '默认'}], playbackOrder: {id: 0, name: '默认'}}});
   assert.equal(h100.$('signalPathPill').dataset.quality, 'bitperfect');
   assert.equal(h100.$('volumeBitPerfectDot').hidden, false);
+});
+
+test('PR1-UI: minimalist reductions remove #footerAudioOutput, #refreshButton, and topbar lab tab while keeping lab & refresh reachable', async t => {
+  const h = await bootRenderer(t, {localView: 'albums'});
+  const navViews = h.$('localNavigation').querySelectorAll('.nav-item[data-view]').map(el => el.dataset.view);
+  assert.deepEqual(navViews, ['albums', 'library', 'artists', 'playlists']);
+  assert.equal(h.$('refreshButton'), null);
+  assert.equal(h.$('footerAudioOutput'), null);
+
+  // Top + menu consolidates import folder/files, M3U8 import, and refresh
+  h.$('topImportButton').click();
+  const labels = h.$('stillContextMenu').querySelectorAll('.ctx-label').map(el => el.textContent);
+  assert.deepEqual(labels, ['导入文件夹…', '导入音频文件…', '导入 M3U8 播单…', '刷新音乐库']);
+
+  // Enter Hi-Fi Lab programmatically / via palette and return via back button
+  h.runtime.app.setView('lab');
+  assert.equal(h.$('hifiLabView').hidden, false);
+  const backBtn = findButtonByText(h.$('hifiLabView'), '返回音乐库');
+  assert.ok(backBtn, 'Lab must render 返回音乐库 button');
+  backBtn.click();
+  assert.equal(h.$('hifiLabView').hidden, true);
+  assert.equal(h.$('content').hidden, false);
+  assert.equal(h.runtime.app.state.view, 'albums');
+});
+
+test('PR1-F5: editionKey splits same-title editions cleanly, keeps album grid clean, and renders detail edition line only when present', async t => {
+  const tracks = [
+    {
+      id: 'e1-t1', title: 'Part I', artist: 'Keith Jarrett', album: 'The Köln Concert', albumArtist: 'Keith Jarrett',
+      codec: 'flac', sampleRate: 44100, bitsPerSample: 16, channels: 2, duration: 300, year: 1975,
+      path: 'D:\\Music\\Koln-DE\\01.flac', valid: true, supported: true,
+      editionKey: 'ed1_' + 'a'.repeat(64),
+      editionDisplay: {label: 'ECM', country: 'DE', catalogNumber: 'ECM 1064/65'},
+      coverUrl: 'still-cover://art/' + '1'.repeat(64) + '.jpg', coverWidth: 1000, coverHeight: 1000
+    },
+    {
+      id: 'e2-t1', title: 'Part I', artist: 'Keith Jarrett', album: 'The Köln Concert', albumArtist: 'Keith Jarrett',
+      codec: 'flac', sampleRate: 96000, bitsPerSample: 24, channels: 2, duration: 300, year: null,
+      path: 'D:\\Music\\Koln-JP\\01.flac', valid: true, supported: true,
+      editionKey: 'ed1_' + 'b'.repeat(64),
+      editionDisplay: null,
+      coverUrl: '', coverWidth: null, coverHeight: null
+    }
+  ];
+  const h = await bootRenderer(t, {tracks, localView: 'albums'});
+  const tiles = h.$('viewContent').querySelectorAll('.tile-card');
+  assert.equal(tiles.length, 2, 'Two distinct editionKeys must split into two album cards');
+  // Main gallery must NOT print edition catalog or LUFS/quality clutter on cover tiles
+  assert.equal(h.$('viewContent').textContent.includes('ECM 1064/65'), false);
+  assert.equal(h.$('viewContent').textContent.includes('缺封面'), false);
+
+  // Open first edition -> edition display line appears, no quality note
+  h.runtime.app.openDetail({type: 'album', key: tracks[0].editionKey, title: 'The Köln Concert', subtitle: 'Keith Jarrett'});
+  const edLine1 = h.$('viewContent').querySelector('.detail-edition');
+  assert.ok(edLine1);
+  assert.equal(edLine1.textContent, 'ECM · DE · ECM 1064/65');
+  assert.equal(h.$('viewContent').querySelector('.detail-quality-note'), null);
+
+  // Open second edition -> no edition display line, subtle quality note appears
+  h.runtime.app.openDetail({type: 'album', key: tracks[1].editionKey, title: 'The Köln Concert', subtitle: 'Keith Jarrett'});
+  assert.equal(h.$('viewContent').querySelector('.detail-edition'), null);
+  const qNote = h.$('viewContent').querySelector('.detail-quality-note');
+  assert.ok(qNote);
+  assert.match(qNote.textContent, /缺封面.*缺年份/);
+});
+
+test('PR1-F4: quality screening view queries library:quality read-only and hifi-lab loads persisted historyOnly without triggering scan', async t => {
+  const h = await bootRenderer(t, {
+    localView: 'albums',
+    ipcOverrides: {
+      'library:quality': p => ({
+        items: p.filter === 'missing-cover' ? [] : [{
+          editionKey: 'ed1_' + 'c'.repeat(64),
+          sampleTrackId: 't1',
+          album: 'Album 1',
+          artist: 'Artist A',
+          issues: ['small-cover', 'missing-year'],
+          coverWidth: 300,
+          coverHeight: 300,
+          lufs: -14.2,
+          truePeak: -1.1,
+          stale: true,
+          isDsd: false
+        }],
+        total: p.filter === 'missing-cover' ? 0 : 1,
+        nextCursor: null,
+        summary: {missingCover: 0, smallCover: 1, missingYear: 1, measured: 1}
+      }),
+      'hifi:analyze': p => (p.historyOnly ? {
+        integratedLufs: -15.4,
+        truePeakDbtp: -0.8,
+        samplePeakDbfs: -1.0,
+        crestFactorDb: 12.1,
+        fullScaleSamples: 0,
+        clippedSamples: 0,
+        measuredAt: '2026-12-16T10:00:00.000Z',
+        stale: true,
+        fromPersistedCache: true
+      } : null)
+    }
+  });
+
+  h.runtime.app.openQualityView('issues');
+  await flush(12);
+  assert.equal(h.$('sectionTitle').textContent, '成色筛查');
+  assert.match(h.$('viewContent').textContent, /封面偏小 \(300×300\).*缺年份/);
+  assert.match(h.$('viewContent').textContent, /-14\.2 LUFS/);
+
+  // Empty filter state
+  findButtonByText(h.$('viewContent'), '缺封面').click();
+  await flush(12);
+  assert.match(h.$('viewContent').textContent, /还没有可筛的问题/);
+
+  // Leaving quality view restores clean gallery
+  findButtonByText(h.$('viewContent'), '返回').click();
+  assert.equal(h.runtime.app.state.qualityView, null);
+  assert.equal(h.$('sectionTitle').textContent, '唱片收藏');
+
+  // Hi-Fi Lab loads persisted historyOnly on mount
+  h.ipcCalls.length = 0;
+  h.runtime.app.setView('lab');
+  await flush(16);
+  const histCall = h.ipcCalls.find(([ch]) => ch === 'hifi:analyze');
+  assert.deepEqual(JSON.parse(JSON.stringify(histCall?.[1] || null)), {source: {kind: 'track', id: 't1'}, historyOnly: true});
+  assert.match(h.$('hifiLabView').textContent, /历史测量.*文件已变更，建议重测/);
+  assert.match(h.$('hifiLabView').textContent, /-15\.40 LUFS/);
+});
+
+test('PR1-F6: M3U8 import/export, missing playlist items stay unplayable yet removable, and playback maps valid trackIds cleanly', async t => {
+  const playlists = [{
+    id: 'pl-m3u',
+    name: 'Mixed List',
+    trackIds: ['t1', 't2'],
+    items: [
+      {kind: 'track', trackId: 't1'},
+      {kind: 'missing', original: 'D:\\Lost\\gone.flac'},
+      {kind: 'track', trackId: 't2'}
+    ]
+  }];
+  const h = await bootRenderer(t, {
+    playlists,
+    localView: 'playlists',
+    ipcOverrides: {
+      'player:play': p => ({
+        available: true, state: 'playing', source: 'local', lastSource: 'local', generation: 2, revision: 1,
+        position: 0, duration: 200, volume: 1, currentTrackId: p.trackId, playbackList: {id: 'deck-2', index: p.startIndex},
+        playbackOrders: [{id: 0, name: '默认'}], playbackOrder: {id: 0, name: '默认'}
+      }),
+      'playlist:exportM3U8': () => ({saved: true, filePath: 'D:\\out.m3u8', exportedCount: 3, missingCount: 1}),
+      'playlist:removeItem': () => ({
+        tracks: h.runtime.app.tracks(), playlists: [{id: 'pl-m3u', name: 'Mixed List', trackIds: ['t1', 't2'], items: [{kind: 'track', trackId: 't1'}, {kind: 'track', trackId: 't2'}]}],
+        folders: [], revision: 2,
+        eventCursors: {library: {streamId: '11111111-1111-4111-8111-111111111111', sequence: 2}, metadata: {streamId: '22222222-2222-4222-8222-222222222222', sequence: 1}},
+        status: {readOnly: false}
+      })
+    }
+  });
+  const bubbleClick = el => el.dispatchEvent(new h.MiniEvent('click', {bubbles: true}));
+
+  assert.match(h.$('viewContent').textContent, /3 首曲目 · 含 1 首失联/);
+
+  // Export M3U8 from playlist menu
+  bubbleClick(h.$('viewContent').querySelector('.row-action'));
+  const exportBtn = findButtonByText(h.$('stillContextMenu'), '导出 M3U8…');
+  assert.ok(exportBtn && !exportBtn.disabled);
+  bubbleClick(exportBtn);
+  await flush(12);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.ipcCalls.find(([ch]) => ch === 'playlist:exportM3U8')?.[1] || null)), {playlistId: 'pl-m3u'});
+
+  // Open playlist detail: 3 rows rendered, row 1 is missing & disabled, clicking row 2 sends trackIds:['t1','t2'], startIndex:1
+  h.runtime.app.openDetail({type: 'playlist', id: 'pl-m3u', title: 'Mixed List', subtitle: ''});
+  const rows = h.$('viewContent').querySelectorAll('.track-row');
+  assert.equal(rows.length, 3);
+  assert.equal(rows[1].querySelector('.track-play').disabled, true);
+  assert.match(rows[1].textContent, /曲目不可用/);
+  assert.match(rows[1].textContent, /gone\.flac/);
+
+  // Click third row (t2) -> startIndex maps to 1 (excluding missing item)
+  h.ipcCalls.length = 0;
+  bubbleClick(rows[2].querySelector('.track-play'));
+  await flush(12);
+  const playCall = h.ipcCalls.find(([ch]) => ch === 'player:play');
+  assert.deepEqual(JSON.parse(JSON.stringify(playCall?.[1] || null)), {source: 'local', trackId: 't2', trackIds: ['t1', 't2'], startIndex: 1});
+
+  // Missing row context menu disables playback/queue but allows removing at true items index 1
+  bubbleClick(rows[1].querySelector('.row-action'));
+  const removeBtn = findButtonByText(h.$('stillContextMenu'), '从此列表移除这一项');
+  assert.ok(removeBtn && !removeBtn.disabled);
+  const queueBtn = findButtonByText(h.$('stillContextMenu'), '加入本地临时队列');
+  assert.equal(queueBtn.disabled, true);
+  bubbleClick(removeBtn);
+  await flush(12);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.ipcCalls.find(([ch]) => ch === 'playlist:removeItem')?.[1] || null)), {id: 'pl-m3u', index: 1});
+});
+
+test('PR1-ReadOnly: M3U8 import/export and write actions are disabled in read-only / smoke mode', async t => {
+  const h = await bootRenderer(t, {
+    playlists: [{id: 'pl-ro', name: 'RO List', trackIds: ['t1'], items: [{kind: 'track', trackId: 't1'}]}],
+    readOnly: true,
+    localView: 'playlists'
+  });
+  h.$('viewContent').querySelector('.row-action').dispatchEvent(new h.MiniEvent('click', {bubbles: true}));
+  const exportBtn = findButtonByText(h.$('stillContextMenu'), '导出 M3U8…');
+  assert.equal(exportBtn.disabled, true);
 });
