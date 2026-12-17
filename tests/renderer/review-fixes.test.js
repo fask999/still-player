@@ -1184,3 +1184,9 @@ test('PR1-ReadOnly: M3U8 import/export and write actions are disabled in read-on
   const exportBtn = findButtonByText(h.$('stillContextMenu'), '导出 M3U8…');
   assert.equal(exportBtn.disabled, true);
 });
+
+test('Immersive topbar tooltips sit above .listening-cabin stacking context and adjacent hover controls', () => {
+  const css = fs.readFileSync(path.join(RENDERER_DIR, 'room.css'), 'utf8');
+  assert.match(css, /\.topbar,\.immersive-top\{[^}]*position:relative;z-index:12\}/);
+  assert.match(css, /\[data-tooltip\]\[data-tooltip-pos\]:is\(:hover,:focus-visible\)\{z-index:2\}/);
+});
