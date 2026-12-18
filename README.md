@@ -3,8 +3,8 @@
 STILL · 静室是一款面向 **Windows x64** 与 **Ubuntu x64** 的独立本地 Hi-Fi 桌面音乐播放器。基于原生 **GStreamer** 播放与离线分析引擎，配合 **Acoustic Gallery 2.0** 界面，在安静克制的唱片库、可视化信号路径与音频实验室之间专注本地无损聆听。
 
 > **当前发布概览**
-> - **当前源码：1.2.0**。本次更新拆分 GStreamer 协议与 ABX 预览模块，移除已退役的旧 foobar2000 播放后端及相关授权模块，并将播放协调与主进程收敛为纯本地 GStreamer 生命周期。此版本仅更新源码，不替换下列安装包。
-> - **最新预发布（推荐体验）**：[`installers-1.1.3-preview.3`](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.3) — **STILL 1.1.3（Acoustic Gallery 2.0 + GStreamer 原生 Hi-Fi 引擎 + 真 20Hz 实时频谱）**，提供 Windows x64 与 Ubuntu x64 安装包。
+> - **当前源码：1.3.0**。新增发行版本分组、成色筛查、M3U8 播单、分设备音量保护、续听与定点停播，Windows 支持系统托盘和 WASAPI 独占输出健康监测。详见[更新日志](CHANGELOG.md)。
+> - **历史预发布**：[`installers-1.1.3-preview.3`](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.3) — **STILL 1.1.3（Acoustic Gallery 2.0 + GStreamer 原生 Hi-Fi 引擎 + 真 20Hz 实时频谱）**，提供 Windows x64 与 Ubuntu x64 安装包。
 > - **历史稳定版（旧架构）**：[`v1.1.2`](https://github.com/fask999/still-player/releases/tag/v1.1.2) — 旧版 Windows（foobar2000 + Apple Music）发布包。
 
 ![STILL 本地唱片库界面](docs/images/library.png)
@@ -13,13 +13,13 @@ STILL · 静室是一款面向 **Windows x64** 与 **Ubuntu x64** 的独立本�
 
 > 上方两张预览图拍摄于 Acoustic Gallery 2.0 重做之前，使用自编曲名、歌词和原创示意封面；STILL 不附带任何音乐文件。[查看素材来源](docs/images/README.md)。
 
-## 下载与安装（STILL 1.1.3 预发布）
+## 下载与安装
 
-前往 [STILL 1.1.3 — Acoustic Gallery 2.0 Releases 页面](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.3) 下载对应平台安装包及 `SHA256SUMS.txt` 校验文件：
+Windows x64 正式版安装包名为 `STILL-1.3.0-Setup-x64.exe`，校验文件为 `SHA256SUMS-1.3.0.txt`。请在 [Releases](https://github.com/fask999/still-player/releases) 核对版本和附件。下方 Ubuntu 安装说明对应 [1.1.3 预发布版](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.3)。
 
 ### Windows x64（Windows 10 / 11）
 
-1. 下载并运行 `STILL-1.1.3-Setup-x64.exe`（默认安装至 `%LOCALAPPDATA%\Programs\STILL`，当前安装程序未进行 Authenticode 签名 / unsigned）。
+1. 下载并运行 `STILL-1.3.0-Setup-x64.exe`（默认安装至 `%LOCALAPPDATA%\Programs\STILL`，当前安装程序未进行 Authenticode 签名 / unsigned）。
 2. 安装包内置 Electron 45.1.0、私有 GStreamer 1.28.9 运行时、支持精确 PCM 协商的修改版 WASAPI2 插件与 `gstaudiobuffersplit` 频谱切片插件，**无需自行安装 Node.js、GStreamer 或 foobar2000**。
 3. 打开 **音频与设置 → 音频 → 本地播放输出**，选择系统共享设备或标有 **WASAPI 独占** 的 USB DAC 端点。
 4. 通过顶栏 **+ 导入**（选择文件或文件夹）建立本地曲库。曲库、播放列表、歌词缓存与偏好存于 `%LOCALAPPDATA%\STILL`。
@@ -59,7 +59,7 @@ STILL · 静室是一款面向 **Windows x64** 与 **Ubuntu x64** 的独立本�
 
 ## 源码与开发
 
-本分支保存 STILL 1.2.0 源码。本次源码更新精简了播放架构：拆分 GStreamer 协议、ABX 预览与曲目格式模块，移除已退役的旧 foobar2000 后端及相关授权模块，`playback-coordinator.js` 与 `main.js` 收敛为纯本地播放协调与生命周期，现有音质与界面行为保持不变，也不替换 1.1.3 预发布安装包。1.1.3 预发布安装包对应的源码见 [`244f7c06b1b38986c4ba5b5a534137d6837337e4`](https://github.com/fask999/still-player/commit/244f7c06b1b38986c4ba5b5a534137d6837337e4)。
+本分支保存 STILL 1.3.0 源码。1.1.3 预发布安装包对应的源码见 [`244f7c06b1b38986c4ba5b5a534137d6837337e4`](https://github.com/fask999/still-player/commit/244f7c06b1b38986c4ba5b5a534137d6837337e4)。
 
 现有安装包的下载、校验值和源码出处以各自发布页为准。此分支的变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 
