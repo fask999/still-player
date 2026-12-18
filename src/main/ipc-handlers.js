@@ -199,6 +199,9 @@ function mapPlayer(state, tracks, decorateTrack) {
   const currentPath = current?.path || state.path;
   const match = currentPath ? byPath.get(identity({...current, path: currentPath, subsong: current?.subsong ?? state.subsong})) : tracks.find(track => track.id === state.currentTrackId);
   const result = {...state, ...(match ? {currentTrackId: match.id, currentTrack: {...current, ...match}} : {})};
+  // The coordinator clears source on stop. Per-open totals remain bound to
+  // their own occurrence and device, unlike an active signal path.
+  result.outputHealth = state.source == null || state.source === 'local' ? state.outputHealth ?? null : null;
   if (state.source !== 'local' || state.available !== true || !['playing', 'paused'].includes(state.state) ||
       state.controlUncertain || state.stale || state.error || state.conflictingSources) {
     result.signalPath = null;

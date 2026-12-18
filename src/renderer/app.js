@@ -2232,8 +2232,8 @@
       previous.outputConnection?.retryRequired !== player.outputConnection?.retryRequired ||
       previous.outputConnection?.selectionMatches !== player.outputConnection?.selectionMatches ||
       previous.stale !== player.stale || previous.controlUncertain !== player.controlUncertain ||
-      JSON.stringify([previous.signalPath, previous.submittedSignalPath, previous.pcmProcessing, previous.pcmPolicy, previous.dsdTransport, previous.endLatch]) !==
-      JSON.stringify([player.signalPath, player.submittedSignalPath, player.pcmProcessing, player.pcmPolicy, player.dsdTransport, player.endLatch]);
+      JSON.stringify([previous.signalPath, previous.submittedSignalPath, previous.pcmProcessing, previous.pcmPolicy, previous.dsdTransport, previous.endLatch, previous.outputHealth]) !==
+      JSON.stringify([player.signalPath, player.submittedSignalPath, player.pcmProcessing, player.pcmPolicy, player.dsdTransport, player.endLatch, player.outputHealth]);
     if (!metaChanged) {
       if (!seeking) {
         const clamped = Math.min(position, duration);

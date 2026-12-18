@@ -140,13 +140,15 @@ test('large playlists keep duplicated occurrence indices across native navigatio
 });
 
 test('reads are lazy and a disabled service never creates a native process', async t => {
-  const {service, native} = await fixture(t, {enabled: false});
+  const {service, native, dataDir} = await fixture(t, {enabled: false});
   assert.equal((await service.getState()).state, 'unavailable');
+  assert.equal((await service.audioDetails()).outputHealth, null);
   assert.equal((await service.initialize()).available, false);
   assert.deepEqual((await service.outputs()).outputs, []);
   await assert.rejects(service.play([OTHER]), {code: 'STILL_GSTREAMER_UNAVAILABLE'});
   assert.equal(native.children.length, 0);
   assert.equal((await service.close()).evidence.kind, 'process-not-started');
+  assert.deepEqual(await fs.readdir(dataDir), []);
 });
 
 test('default track changes reuse output discovery and explicit reads refresh it', async t => {
@@ -809,6 +811,113 @@ function verifiedCue(location) {
     stopNs: location.subsong === 3 ? -1 : location.subsong * 10 * NS, witness: verifiedWitness};
 }
 
+const healthEvidence = (token, epoch, submittedFrames, state = 'running') => ({token, epoch, wasapiMode: 'event', state,
+  submittedFrames, unexpectedZeroFillFrames: '0', xrunCount: '0', driverTimeouts: '0'});
+
+test('per-open output health survives control epochs, failed opens and release, and becomes stale on output change', async t => {
+  let failOpen = false;
+  const native = ownedChild({capabilities: {outputHealth: 1}, onCommand({row, child, fail}) {
+    if (row.name === 'open') {
+      if (failOpen) {fail('OPEN_FAILED'); return true;}
+      child.state.outputHealth = healthEvidence(Number(row.args[0]), child.state.epoch + 1, '0', 'priming');
+    }
+    if (['pause', 'resume', 'seek', 'stop'].includes(row.name)) child.state.outputHealth = null;
+  }});
+  const {service} = await fixture(t, {native});
+  await service.selectOutput(dac.id);
+  assert.equal((await service.audioDetails()).outputHealth, null);
+  const first = await service.play([OTHER]);
+  const [child] = native.children;
+  assert.deepEqual(first.outputHealth, {playbackOccurrence: first.playbackOccurrence, openedOccurrence: first.playbackOccurrence,
+    outputId: dac.id, mode: dac.mode, status: 'playing', stale: false, wasapiMode: 'event', state: 'priming',
+    submittedFrames: '0', unexpectedZeroFillFrames: '0', xrunCount: '0', driverTimeouts: '0'});
+  child.state.outputHealth = healthEvidence(child.state.token, child.state.epoch, '9007199254740993');
+  const live = (await service.getState()).outputHealth;
+  assert.equal(live.submittedFrames, '9007199254740993');
+  assert.deepEqual((await service.pause()).outputHealth, {...live, status: 'paused'});
+  assert.deepEqual((await service.seek(2)).outputHealth, {...live, status: 'paused'});
+  assert.deepEqual((await service.resume()).outputHealth, live);
+  child.state.outputHealth = healthEvidence(child.state.token, child.state.epoch, '1');
+  assert.deepEqual((await service.getState()).outputHealth, live);
+  const stopped = await service.stop();
+  assert.equal(stopped.submittedSignalPath, null);
+  assert.deepEqual(stopped.outputHealth, {...live, status: 'stopped'});
+  assert.deepEqual(mapPlayer({...stopped, source: 'local'}, []).outputHealth, stopped.outputHealth);
+  assert.equal(mapPlayer({...stopped, source: 'other'}, []).outputHealth, null);
+  failOpen = true;
+  await assert.rejects(service.play([AUDIO]), {code: 'OPEN_FAILED'});
+  assert.deepEqual((await service.audioDetails()).outputHealth, stopped.outputHealth);
+  await service.selectOutput(dac.id);
+  assert.equal((await service.getState()).outputHealth.stale, false);
+  await service.selectOutput(defaultOutput.id);
+  assert.deepEqual((await service.audioDetails()).outputHealth, {...stopped.outputHealth, stale: true});
+  await service.selectOutput(dac.id);
+  assert.equal((await service.getState()).outputHealth.stale, true);
+  failOpen = false;
+  const next = await service.play([AUDIO]);
+  assert.notEqual(next.playbackOccurrence, first.playbackOccurrence);
+  assert.equal(next.outputHealth.submittedFrames, '0');
+  assert.equal(next.outputHealth.stale, false);
+  await service.selectOutput(defaultOutput.id);
+  const shared = (await service.play([AUDIO])).outputHealth;
+  assert.equal(shared.mode, 'default');
+  for (const key of ['wasapiMode', 'state', 'submittedFrames', 'unexpectedZeroFillFrames', 'xrunCount', 'driverTimeouts'])
+    assert.equal(shared[key], null);
+});
+
+test('terminal events retain the last release counters and gapless tokens share one open', async t => {
+  const native = ownedChild({capabilities: {...cueCapabilities, outputHealth: 1}});
+  const {service} = await fixture(t, {native, resolveLocation: verifiedCue});
+  await service.selectOutput(dac.id);
+  const first = await service.play(cueLocations);
+  const [child] = native.children;
+  child.state.outputHealth = healthEvidence(child.state.token, child.state.epoch, '48000');
+  await service.getState();
+  child.transition();
+  const second = await service.getState();
+  assert.notEqual(second.playbackOccurrence, first.playbackOccurrence);
+  assert.equal(second.outputHealth.openedOccurrence, first.playbackOccurrence);
+  assert.equal(second.outputHealth.playbackOccurrence, second.playbackOccurrence);
+  assert.equal(second.outputHealth.submittedFrames, '48000');
+  child.transition();
+  for (const event of ['end', 'error']) {
+    if (event === 'error') await service.play([OTHER]);
+    Object.assign(child.state, {epoch: child.state.epoch + 1, state: 'stopped', released: true, outputHealth: null});
+    const {token, epoch} = child.state;
+    child.send({event, token, epoch, released: true, code: 'PLAYBACK_FAILED', message: 'error',
+      outputHealth: {...healthEvidence(token, epoch, '96000', 'stopped'), driverTimeouts: event === 'error' ? '2' : '0'}});
+    const stopped = await service.getState();
+    assert.equal(stopped.outputHealth.status, 'stopped');
+    assert.equal(stopped.outputHealth.submittedFrames, '96000');
+    assert.equal(stopped.outputHealth.driverTimeouts, event === 'error' ? '2' : '0');
+    assert.deepEqual((await service.audioDetails()).outputHealth, stopped.outputHealth);
+    assert.deepEqual(mapPlayer({...stopped, source: 'local'}, []).outputHealth, stopped.outputHealth);
+  }
+});
+
+test('a legacy helper cannot claim WASAPI health by attaching unsolicited zeroes', async t => {
+  const native = ownedChild({onCommand({row, child}) {
+    if (row.name === 'open') child.state.outputHealth = healthEvidence(Number(row.args[0]), child.state.epoch + 1, '0');
+  }});
+  const {service} = await fixture(t, {native});
+  await service.selectOutput(dac.id);
+  const {outputHealth} = await service.play([OTHER]);
+  assert.equal(service.capabilities().outputHealth, 0);
+  assert.equal(outputHealth.submittedFrames, null);
+  assert.equal(outputHealth.driverTimeouts, null);
+});
+
+test('ALSA output does not acquire WASAPI evidence', async t => {
+  const alsa = {id: 'alsa:hw:1', mode: 'alsa-hw', name: 'hw:1', device: 'hw:1', exclusive: true};
+  const native = ownedChild({deviceRows: [alsa], capabilities: {outputHealth: 1}});
+  const {service} = await fixture(t, {native});
+  await service.selectOutput(alsa.id);
+  const {outputHealth} = await service.play([OTHER]);
+  assert.equal(outputHealth.mode, 'alsa-hw');
+  assert.equal(outputHealth.submittedFrames, null);
+  assert.equal(outputHealth.driverTimeouts, null);
+});
+
 test('extends a compatible album with a bounded tail and clears it before a queue edit', async t => {
   const native = ownedChild({capabilities: {gapless: true, gaplessRefill: true}});
   const {service} = await fixture(t, {native, resolveLocation: verifiedCue});
@@ -1212,7 +1321,11 @@ test('confirmed gain is retained if writing a new ceiling fails', async t => {
 });
 
 for (const route of ['pcm', 'dsp', 'dop', 'asio-native']) test(`resume ${route} opens once at the witnessed offset without a zero-start seek`, async t => {
-  const native = ownedChild({capabilities: {gapless: true, pcmProcessing: 1, dsdTransport: 1, precisionPolicy: 1}});
+  const native = ownedChild({capabilities: {gapless: true, pcmProcessing: 1, dsdTransport: 1, precisionPolicy: 1, outputHealth: 1},
+    onCommand({row, child}) {
+      if (row.name === 'open') child.state.outputHealth = {...healthEvidence(Number(row.args[0]), child.state.epoch + 1, '512'),
+        wasapiMode: 'push', driverTimeouts: null};
+    }});
   const {dataDir, create} = await fixture(t, {native});
   const isDsd = ['dop', 'asio-native'].includes(route);
   const track = {path: isDsd ? path.join(DIR, 'track.dsf') : AUDIO, id: 't1', subsong: 0, duration: 80};
@@ -1248,6 +1361,13 @@ for (const route of ['pcm', 'dsp', 'dop', 'asio-native']) test(`resume ${route} 
   assert.equal(args.some(arg => arg === 'paused=1' || arg.startsWith('files,')), false);
   assert.equal(args.some(arg => arg.startsWith('pcm=')), route === 'dsp');
   assert.equal(args.some(arg => arg.startsWith('dsd=')), isDsd);
+  assert.equal(playing.outputHealth.submittedFrames, isDsd ? null : '512');
+  assert.equal(playing.outputHealth.driverTimeouts, null);
+  const stopped = await ipc['player:stop']();
+  assert.equal(stopped.source, null);
+  assert.deepEqual(stopped.outputHealth, {...playing.outputHealth, status: 'stopped'});
+  assert.deepEqual((await ipc['player:state']()).outputHealth, stopped.outputHealth);
+  assert.deepEqual((await ipc['audio:details']()).outputHealth, stopped.outputHealth);
 });
 
 test('pause, stop, sleep and quit capture pre-release position; EOS and new selections clear bookmarks', async t => {

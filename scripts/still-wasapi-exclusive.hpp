@@ -737,6 +737,102 @@ still_wasapi_packet_quantization (const StillWasapiPacking &pack,
       ? StillWasapiQuantization::Gain : StillWasapiQuantization::None;
 }
 
+// One ring per open, including any flush seeks and gapless continuations.
+// The control/streaming threads only gate the supply phase. Only the I/O
+// worker writes counters. Never inspect sample values to infer starvation.
+class StillWasapiHealth
+{
+  static_assert (ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_BOOL_LOCK_FREE == 2,
+      "WASAPI health requires lock-free counters and phase");
+  enum Phase : guint { Priming, Running, Draining, Stopped };
+  enum Mode : guint { Unknown, Event, Push };
+  std::atomic<guint> mode_ {Unknown}, phase_ {Stopped};
+  std::atomic<guint64> sequence_ {0}, submitted_ {0}, fill_ {0}, xruns_ {0}, timeouts_ {0};
+  std::atomic<bool> waited_ {false}, unavailable_ {false};
+  bool starved_ = false; // I/O worker only
+
+public:
+  void Configure (bool push)
+  {
+    phase_ = Priming;
+    mode_ = push ? Push : Event;
+  }
+
+  void Invalidate () { unavailable_ = true; }
+  void Start ()
+  {
+    // A short stream can already be draining when the ring starts.
+    guint stopped = Stopped;
+    phase_.compare_exchange_strong (stopped, Priming);
+  }
+  void Flush ()
+  {
+    if (phase_ != Stopped)
+      phase_ = Priming;
+  }
+  void Drain () { phase_ = Draining; }
+  void Stop () { phase_ = Stopped; }
+  void Pause ()
+  {
+    guint running = Running;
+    phase_.compare_exchange_strong (running, Priming);
+  }
+
+  void WaitResult (DWORD result)
+  {
+    if (mode_ != Event)
+      return;
+    if (result == WAIT_TIMEOUT && phase_ == Running)
+      ++timeouts_;
+    if (!waited_)
+      waited_ = true;
+  }
+
+  void Submitted (UINT32 frames, const StillWasapiPacket &packet,
+      const StillWasapiSubmission &result, bool started, bool muted)
+  {
+    if (!result.released || result.release != S_OK || !packet.source_known)
+      return;
+    ++sequence_;
+    if (!(result.flags & AUDCLNT_BUFFERFLAGS_SILENT))
+      submitted_ += packet.valid;
+    guint phase = phase_.load ();
+    if (started && phase == Priming && packet.valid)
+      phase_.compare_exchange_strong (phase, Running);
+    // The first supplied period arms monitoring for the *next* period.
+    // Untagged slots before that point are startup/seek padding, not loss.
+    const bool short_period = started && phase == Running && !muted && packet.valid < frames;
+    if (short_period) {
+      fill_ += frames - packet.valid;
+      if (!starved_)
+        ++xruns_;
+    }
+    starved_ = short_period;
+    ++sequence_;
+  }
+
+  // Called only from the non-real-time property reader.
+  GstStructure *Read () const
+  {
+    const guint64 before = sequence_;
+    const guint mode = mode_, phase = phase_;
+    const bool waited = waited_;
+    const guint64 submitted = submitted_, fill = fill_, xruns = xruns_, timeouts = timeouts_;
+    if (mode == Unknown || unavailable_ || (before & 1) || before != sequence_)
+      return nullptr;
+    const char *states[] = {"priming", "running", "draining", "stopped"};
+    auto snapshot = gst_structure_new ("still-output-health-v1",
+        "wasapiMode", G_TYPE_STRING, mode == Push ? "push" : "event",
+        "state", G_TYPE_STRING, states[phase],
+        "submittedFrames", G_TYPE_UINT64, submitted,
+        "unexpectedZeroFillFrames", G_TYPE_UINT64, fill,
+        "xrunCount", G_TYPE_UINT64, xruns, nullptr);
+    if (mode == Event && waited)
+      gst_structure_set (snapshot, "driverTimeouts", G_TYPE_UINT64, timeouts, nullptr);
+    return snapshot;
+  }
+};
+
 // Single I/O writer. All payload words are atomic, so an overlapping poll can
 // discard an incomplete sample without blocking the render thread.
 class StillWasapiObservation

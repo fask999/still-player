@@ -221,6 +221,10 @@ typedef struct {
     guint64 submission_fence_qpc;
     gboolean precision_supported;
     gboolean submission_supported;
+    gboolean health_supported;
+    gboolean health_live;
+    gint64 health_token;
+    GstStructure *final_health;
     gdouble volume;
     gboolean exact_pcm;
     gboolean exact_sink_gain;
@@ -1488,6 +1492,14 @@ playback_release(Playback *playback)
     const gboolean sink_closed = !playback->native_sink ||
         (gst_element_get_state(playback->native_sink, &current, &pending, 0) == GST_STATE_CHANGE_SUCCESS &&
          current == GST_STATE_NULL && pending == GST_STATE_VOID_PENDING);
+    /* The private sink retains counters after NULL, when the last callback
+     * has finished. Never replace them with a failed open's preroll. */
+    if (playback->health_live) {
+        g_clear_pointer(&playback->final_health, gst_structure_free);
+        playback->final_health = still_output_health(playback->native_sink);
+        playback->health_token = playback->token;
+        playback->health_live = FALSE;
+    }
     playback->teardown_failed = !pipeline_closed || !sink_closed;
     if (playback->teardown_failed)
         return FALSE;
@@ -2272,6 +2284,40 @@ append_dsd_state(GString *json, Playback *playback)
 #endif
 
 static void
+finish_playback_reply(Playback *playback, GString *reply)
+{
+    GstStructure *live = playback->health_live ? still_output_health(playback->native_sink) : NULL;
+    const GstStructure *health = playback->health_live ? live : playback->final_health;
+    const gint64 token = playback->health_live ? playback->token : playback->health_token;
+    const gchar *mode = health ? gst_structure_get_string(health, "wasapiMode") : NULL;
+    const gchar *phase = health ? gst_structure_get_string(health, "state") : NULL;
+    guint64 frames, fill, xruns, timeouts;
+    g_string_append(reply, ",\"outputHealth\":");
+    if (health && gst_structure_has_name(health, "still-output-health-v1") &&
+        mode && (g_str_equal(mode, "event") || g_str_equal(mode, "push")) &&
+        phase && (g_str_equal(phase, "priming") || g_str_equal(phase, "running") ||
+                  g_str_equal(phase, "draining") || g_str_equal(phase, "stopped")) &&
+        gst_structure_get_uint64(health, "submittedFrames", &frames) &&
+        gst_structure_get_uint64(health, "unexpectedZeroFillFrames", &fill) &&
+        gst_structure_get_uint64(health, "xrunCount", &xruns)) {
+        g_string_append_printf(reply, "{\"token\":%" G_GINT64_FORMAT ",\"epoch\":%" G_GUINT64_FORMAT
+            ",\"wasapiMode\":\"%s\",\"state\":\"%s\",\"submittedFrames\":\"%" G_GUINT64_FORMAT
+            "\",\"unexpectedZeroFillFrames\":\"%" G_GUINT64_FORMAT "\",\"xrunCount\":\"%" G_GUINT64_FORMAT
+            "\",\"driverTimeouts\":", token, playback->epoch, mode, phase, frames, fill, xruns);
+        if (g_str_equal(mode, "event") && gst_structure_get_uint64(health, "driverTimeouts", &timeouts))
+            g_string_append_printf(reply, "\"%" G_GUINT64_FORMAT "\"", timeouts);
+        else
+            g_string_append(reply, "null");
+        g_string_append_c(reply, '}');
+    } else {
+        g_string_append(reply, "null");
+    }
+    g_clear_pointer(&live, gst_structure_free);
+    g_string_append(reply, "}\n");
+    wire_control(playback->wire, g_string_free(reply, FALSE));
+}
+
+static void
 send_state_at_position(Playback *playback, gint64 id)
 {
     const gchar *state = playback->teardown_failed || !holds_output(playback) ? "stopped" : playback->playing ? "playing" : "paused";
@@ -2288,8 +2334,7 @@ send_state_at_position(Playback *playback, gint64 id)
 #ifdef G_OS_WIN32
     append_dsd_state(reply, playback);
 #endif
-    g_string_append(reply, "}\n");
-    wire_control(playback->wire, g_string_free(reply, FALSE));
+    finish_playback_reply(playback, reply);
 }
 
 #ifdef G_OS_WIN32
@@ -2320,9 +2365,11 @@ static void
 send_error(Playback *playback, gint64 id, const gchar *code, const gchar *message)
 {
     gchar *quoted = error_text(message);
-    wire_control(playback->wire, g_strdup_printf(
-        "{\"id\":%" G_GINT64_FORMAT ",\"ok\":false,\"code\":\"%s\",\"message\":%s,\"released\":%s}\n",
-        id, code, quoted, holds_output(playback) ? "false" : "true"));
+    GString *reply = g_string_new(NULL);
+    g_string_append_printf(reply,
+        "{\"id\":%" G_GINT64_FORMAT ",\"ok\":false,\"code\":\"%s\",\"message\":%s,\"released\":%s",
+        id, code, quoted, holds_output(playback) ? "false" : "true");
+    finish_playback_reply(playback, reply);
     g_free(quoted);
 }
 
@@ -2374,8 +2421,7 @@ update_dsd_progress(Playback *playback)
         g_free(detail);
     }
     append_dsd_state(event, playback);
-    g_string_append(event, "}\n");
-    wire_control(playback->wire, g_string_free(event, FALSE));
+    finish_playback_reply(playback, event);
 }
 #endif
 
@@ -2404,22 +2450,18 @@ dispatch_terminal(Playback *playback)
     const gboolean released = playback_release(playback);
     playback->playing = FALSE;
 
+    GString *event = g_string_new(NULL);
+    g_string_append_printf(event, "{\"event\":\"%s\",\"token\":%" G_GINT64_FORMAT
+        ",\"epoch\":%" G_GUINT64_FORMAT ",\"released\":%s",
+        detail || !released ? "error" : "end", playback->token, playback->epoch, released ? "true" : "false");
     if (detail || !released) {
         gchar *quoted = error_text(detail ? detail : "The audio sink did not close after playback completed");
-        wire_control(playback->wire, g_strdup_printf(
-            "{\"event\":\"error\",\"token\":%" G_GINT64_FORMAT ",\"epoch\":%" G_GUINT64_FORMAT
-            ",\"code\":\"%s\",\"message\":%s,\"released\":%s}\n",
-            playback->token, playback->epoch, released ? reason : "RELEASE_FAILED", quoted,
-            released ? "true" : "false"));
+        g_string_append_printf(event, ",\"code\":\"%s\",\"message\":%s", released ? reason : "RELEASE_FAILED", quoted);
         g_free(quoted);
         g_free(detail);
         g_clear_error(&playback->pipeline_error);
-        return;
     }
-
-    wire_control(playback->wire, g_strdup_printf(
-        "{\"event\":\"end\",\"token\":%" G_GINT64_FORMAT ",\"epoch\":%" G_GUINT64_FORMAT
-        ",\"released\":true}\n", playback->token, playback->epoch));
+    finish_playback_reply(playback, event);
 }
 
 static void
@@ -2752,8 +2794,10 @@ open_dsd_if_needed(Playback *playback, gint64 id, gint64 token, const gchar *uri
         playback->volume = volume;
         if (!still_dsd_win_set_playing(playback->dsd, TRUE, &error))
             fail_dsd(playback, id, &error);
-        else
+        else {
+            g_clear_pointer(&playback->final_health, gst_structure_free);
             send_state(playback, id);
+        }
     }
     return TRUE;
 }
@@ -2912,6 +2956,9 @@ open_audio(Playback *playback, gint64 id, gint64 token, const gchar *uri,
         }
     }
     playback->playing = play;
+    g_clear_pointer(&playback->final_health, gst_structure_free);
+    playback->health_live = playback->health_supported && !playback->test_audio_sink &&
+        g_str_equal(playback->output_mode, "wasapi-exclusive");
     if (plan->count > 0 || playback->file_sequence)
         send_state_at_position(playback, id);
     else
@@ -3301,8 +3348,8 @@ handle_command(Playback *playback, const InputLine *line)
         wire_control(playback->wire, g_strdup_printf(
             "{\"id\":%" G_GINT64_FORMAT ",\"ok\":true,\"protocol\":1,\"gstreamerVersion\":%s,"
             "\"capabilities\":{\"signalPath\":true,\"contiguousCue\":true,\"gapless\":true,\"gaplessRefill\":true,"
-            "\"precisionPolicy\":%d,\"submittedSignalPath\":%d,\"hifiAnalysis\":1,\"pcmProcessing\":%d,\"dsdTransport\":%d}}\n",
-            id, quoted, playback->precision_supported, playback->submission_supported,
+            "\"precisionPolicy\":%d,\"submittedSignalPath\":%d,\"outputHealth\":%d,\"hifiAnalysis\":1,\"pcmProcessing\":%d,\"dsdTransport\":%d}}\n",
+            id, quoted, playback->precision_supported, playback->submission_supported, playback->health_supported,
             playback->precision_supported || playback->test_exclusive_sink,
 #ifdef G_OS_WIN32
             !playback->test_audio_sink
@@ -3432,7 +3479,8 @@ main(int argc, char **argv)
         .test_audio_sink = test_audio_sink, .test_exclusive_sink = test_exclusive_sink,
         .test_capture = test_capture ? argv[2] : NULL
     };
-    still_output_wasapi_capabilities(&playback.precision_supported, &playback.submission_supported);
+    still_output_wasapi_capabilities(&playback.precision_supported, &playback.submission_supported,
+                                     &playback.health_supported);
 
     while (!should_interrupt(&playback)) {
         consume_bus(&playback);
@@ -3452,6 +3500,7 @@ main(int argc, char **argv)
     if (holds_output(&playback))
         playback_invalidate(&playback);
     const gboolean released = playback_release(&playback);
+    g_clear_pointer(&playback.final_health, gst_structure_free);
     g_mutex_lock(&feed->lock);
     feed->stopping = TRUE;
     g_cond_signal(&feed->changed);

@@ -3,7 +3,8 @@ param(
   [string]$SdkRoot = $env:STILL_GSTREAMER_SDK,
   [string]$CacheDirectory = (Join-Path $env:LOCALAPPDATA 'STILL-build/gstreamer-1.28.9'),
   [string]$VcVars = $env:STILL_MSVC_VCVARS,
-  [switch]$BuildOnly
+  [switch]$BuildOnly,
+  [switch]$TestHealth
 )
 
 $ErrorActionPreference = 'Stop'
@@ -66,6 +67,17 @@ cl /nologo /c /TP /std:c++17 /utf-8 /W4 /WX /O2 /MD /EHsc /D_CRT_SECURE_NO_WARNI
 if errorlevel 1 exit /b 1
 link /nologo /out:still-gstreamer.exe "/LIBPATH:%STILL_GST_SDK_BUILD%\lib" still-gstreamer.obj still-spectrum.obj gst-output.obj gst-media-source.obj still-hifi-scan.obj still-pcm-processing.obj still-dop-guard.obj still-dsd-win.obj %GST_LIBS% gstapp-1.0.lib winmm.lib advapi32.lib user32.lib
 if errorlevel 1 exit /b 1
+if not "%STILL_GST_TEST_HEALTH%"=="1" goto plugin
+cl /nologo /TP /std:c++14 /utf-8 /W4 /WX /O2 /MD /EHsc %GST_INCLUDES% /I%WASAPI2% "%STILL_GST_SOURCE_BUILD%\test-wasapi-health.cpp" /link "/LIBPATH:%STILL_GST_SDK_BUILD%\lib" %GST_LIBS%
+if errorlevel 1 exit /b 1
+setlocal
+set "PATH=%STILL_GST_SDK_BUILD%\bin;%PATH%"
+set "GST_REGISTRY=%CD%\health-registry.bin"
+set "GST_PLUGIN_SYSTEM_PATH_1_0=%CD%\no-plugins"
+set "GST_PLUGIN_PATH_1_0=%CD%\no-plugins"
+.\test-wasapi-health.exe || exit /b 1
+endlocal
+:plugin
 rem Allow the pinned upstream plugin's unused parameters, integer narrowing, and shadowing.
 cl /nologo /TP /std:c++14 /utf-8 /W4 /WX /wd4100 /wd4244 /wd4456 /wd4457 /O2 /MD /EHsc /LD /DHAVE_CONFIG_H /DWINVER=0x0A00 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=WDK_NTDDI_VERSION %GST_INCLUDES% /I%WASAPI2% %WASAPI2%\*.cpp /Fe:gstwasapi2.dll /link "/LIBPATH:%STILL_GST_SDK_BUILD%\lib" %GST_LIBS% mmdevapi.lib avrt.lib winmm.lib
 '@ | Set-Content -LiteralPath $batch -Encoding ASCII
@@ -73,6 +85,7 @@ $buildEnvironment = @{
   STILL_GST_MSVC_BUILD = (Resolve-Path -LiteralPath $VcVars).Path
   STILL_GST_SDK_BUILD = $SdkRoot
   STILL_GST_SOURCE_BUILD = $source
+  STILL_GST_TEST_HEALTH = [int]$TestHealth.IsPresent
 }
 $previous = @{}
 foreach ($key in $buildEnvironment.Keys) {

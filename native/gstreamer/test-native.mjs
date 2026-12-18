@@ -163,9 +163,13 @@ test('retains every nonzero S32LE sample through the shared sink while monitorin
     const runtime = native(t, ['--test-audio-capture', capture]);
     const hello = await runtime.command('hello');
     assert.equal(hello.capabilities.signalPath, true);
+    assert.equal(hello.protocol, 1);
+    assert.ok([0, 1].includes(hello.capabilities.outputHealth));
+    assert.equal((await runtime.command('state')).outputHealth, null);
     const opened = await runtime.command('open', 1, uri, 0, -1, encode('default'), 1, witness);
     assert.equal(opened.ok, true, JSON.stringify(opened));
     assert.deepEqual(opened.signalPath, {mode: 'default', source: format, output: format, hardware: null, volume: 1});
+    assert.equal(opened.outputHealth, null);
     const spectrum = await runtime.until(() => runtime.events.find((entry) => entry.event === 'spectrum'));
     assert.equal(spectrum.sampleRate, format.sampleRate);
     assert.equal(spectrum.channels, format.channels);
@@ -190,6 +194,7 @@ test('continues witnessed CUE ranges on one clock with exact adjacent PCM and st
     assert.equal(opened.token, 1);
     const openedAt = performance.now();
     assert.equal(opened.signalPath.hardware, null);
+    assert.equal(opened.outputHealth, null, 'test-exclusive file output is not a WASAPI observation');
     const firstSwitch = await runtime.until(() => runtime.events.find((entry) => entry.event === 'transition'));
     assert.deepEqual([firstSwitch.previousToken, firstSwitch.token, firstSwitch.positionNs], [1, 2, time(first)]);
     assert.ok(performance.now() - openedAt > (time(first - start) / 1_000_000 - 75), 'logical track switched early');
@@ -199,6 +204,8 @@ test('continues witnessed CUE ranges on one clock with exact adjacent PCM and st
     const end = await runtime.until(() => runtime.events.find((entry) => entry.event === 'end'), 3_000);
     assert.equal(end.token, 3);
     assert.equal(end.released, true);
+    assert.equal(end.outputHealth, null);
+    assert.equal((await runtime.command('state')).outputHealth, null);
     assert.deepEqual(runtime.events.filter(({event}) => event === 'transition').map(({previousToken, token, positionNs}) =>
       [previousToken, token, positionNs]), [[1, 2, time(first)], [2, 3, time(second)]]);
     const rendered = await readFile(capture);

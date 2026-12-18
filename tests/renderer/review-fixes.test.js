@@ -1414,3 +1414,82 @@ test('PR2-F3: cold start resumeBookmark renders ghost state without local source
   assert.equal(h2.$('playerFooter').classList.contains('is-idle'), true);
   assert.equal(h2.$('nowTitle').textContent, 'STILL');
 });
+
+test('PR3-F7: Output Health panel is absent when null, collapsed by default, distinguishes 0 from null, retains after stop/stale, and never changes footer LED', async t => {
+  const occ = 'b'.repeat(64);
+  const basePlayer = {
+    available: true, state: 'playing', source: 'local', lastSource: 'local', generation: 1, revision: 1,
+    position: 10, duration: 200, volume: 1, outputId: 'wasapi:dac', outputRevision: 1, volumeLimit: 1,
+    currentTrackId: 't1', currentTrack: {id: 't1', title: 'Track A', artist: 'Artist A', album: 'Album 1'},
+    output: {mode: 'wasapi-exclusive', name: 'DAC'},
+    submittedSignalPath: {
+      mode: 'wasapi-exclusive', precisionLoss: 'none',
+      source: {format: 'S24LE', sampleRate: 96000, bitsPerSample: 24, containerBits: 32, channels: 2},
+      output: {format: 'S32LE', sampleRate: 96000, bitsPerSample: 24, containerBits: 32, channels: 2},
+      hardware: {format: 'S32LE', sampleRate: 96000, bitsPerSample: 32, containerBits: 32, channels: 2},
+      submission: {silent: false, gainRamp: false, gainFirst: 1, gainLast: 1, tpdfSamples: '0'}
+    },
+    pcmProcessing: {srcApplied: false, outputOverFullScaleSamples: '0', processedFrames: '0'},
+    playbackOrders: [{id: 0, name: '顺序播放'}], playbackOrder: {id: 0, name: '顺序播放'},
+    outputHealth: null
+  };
+  const h = await bootRenderer(t, {player: basePlayer});
+  h.runtime.drawer.open('signal');
+  await flush(12);
+
+  // 1) Null outputHealth -> no panel rendered
+  assert.equal(h.$('drawerBody').querySelector('[data-output-health="true"]'), null);
+
+  // 2) Push mode measured zeros vs null driverTimeouts
+  h.runtime.app.updatePlayer({
+    ...basePlayer, revision: 2,
+    outputHealth: {
+      playbackOccurrence: occ, openedOccurrence: occ, outputId: 'wasapi:dac',
+      mode: 'wasapi-exclusive', status: 'playing', stale: false,
+      wasapiMode: 'push', state: 'running',
+      submittedFrames: '96000', unexpectedZeroFillFrames: '0', xrunCount: '0', driverTimeouts: null
+    }
+  });
+  let panel = h.$('drawerBody').querySelector('[data-output-health="true"]');
+  assert.ok(panel);
+  assert.equal(panel.open, false);
+  assert.equal(panel.querySelector('summary').textContent, '输出健康');
+  let dds = panel.querySelectorAll('dd').map(el => el.textContent);
+  assert.equal(dds[1], 'WASAPI 独占 · Push');
+  assert.equal(dds[3], '96000');
+  assert.equal(dds[4], '0');
+  assert.equal(dds[5], '0');
+  assert.equal(dds[6], '未报告');
+
+  // 3) Non-zero xruns updates summary without auto-opening fold or altering footer LED color
+  h.runtime.app.updatePlayer({
+    ...basePlayer, revision: 3,
+    outputHealth: {
+      playbackOccurrence: occ, openedOccurrence: occ, outputId: 'wasapi:dac',
+      mode: 'wasapi-exclusive', status: 'playing', stale: false,
+      wasapiMode: 'event', state: 'running',
+      submittedFrames: '192000', unexpectedZeroFillFrames: '480', xrunCount: '2', driverTimeouts: '1'
+    }
+  });
+  panel = h.$('drawerBody').querySelector('[data-output-health="true"]');
+  assert.equal(panel.open, false);
+  assert.equal(panel.querySelector('summary').textContent, '输出健康 · 欠载 2');
+  assert.equal(h.$('signalPathPill').dataset.quality, 'bitperfect');
+
+  // 4) Retained after stop + stale after device switch
+  h.runtime.app.updatePlayer({
+    ...basePlayer, revision: 4, state: 'stopped', source: null, submittedSignalPath: null,
+    outputHealth: {
+      playbackOccurrence: occ, openedOccurrence: occ, outputId: 'wasapi:dac',
+      mode: 'wasapi-exclusive', status: 'stopped', stale: true,
+      wasapiMode: 'event', state: 'stopped',
+      submittedFrames: '192000', unexpectedZeroFillFrames: '0', xrunCount: '0', driverTimeouts: '0'
+    }
+  });
+  panel = h.$('drawerBody').querySelector('[data-output-health="true"]');
+  assert.ok(panel);
+  assert.equal(panel.querySelector('summary').textContent, '输出健康 · 已切换设备');
+  dds = panel.querySelectorAll('dd').map(el => el.textContent);
+  assert.match(dds[0], /上次播放（已停播）.*设备已切换/);
+  assert.equal(dds[6], '0');
+});

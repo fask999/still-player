@@ -7,7 +7,7 @@ const {createHmac, randomBytes, randomInt, randomUUID} = require('node:crypto');
 const {performance} = require('node:perf_hooks');
 const {MAX_LINE, createGStreamerTransport, encodeNativeText, protocolError} = require('./gstreamer-transport');
 const {integer, activeState, validOutputId, validOutputMode, validVolume,
-  decodeSelection, decodeCapabilities, decodeDsd, decodeState} = require('./gstreamer-protocol');
+  decodeSelection, decodeCapabilities, decodeOutputHealth, decodeDsd, decodeState} = require('./gstreamer-protocol');
 const {createGStreamerAbxPreview, ABX_MIN_DURATION_SECONDS, ABX_MAX_DURATION_SECONDS} = require('./gstreamer-abx-preview');
 const {errorWith} = require('./transport-primitives');
 const {emptySpectrum} = require('./empty-spectrum');
@@ -84,7 +84,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   let closed = false, closing = null, order = 0, outputRevision = 1, volumeClamped = false;
   let playlist = null, cursor = null, shuffle = [], queue = [], queueRevision = 0;
   let autoAllowed = false, ended = null, autoTask = null;
-  let lastSubmission = null;
+  let lastSubmission = null, outputHealth = null;
 
   function report(event) {try {onDiagnostic?.(event);} catch {}}
   function publish() {try {onUpdate?.(snapshot());} catch {}}
@@ -188,7 +188,10 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   }
   async function rememberSelection({id, name, mode}, context) {
     if (persistOutputSelection) await writePreference(selectionFile, {version: 1, id, name, mode}, () => context.check());
-    if (selection?.id !== id) {outputRevision++; volumeClamped = false;}
+    if (selection?.id !== id) {
+      outputRevision++; volumeClamped = false;
+      if (outputHealth) outputHealth = {...outputHealth, stale: true};
+    }
     selection = {id, name, mode}; preferenceError = null;
   }
   async function readVolume() {
@@ -292,6 +295,8 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       currentTrack: occurrence?.entry.track || null, playbackOccurrence: occurrence?.proof || null, signalPath: observeSignalPath(),
       endLatch: boundary.snapshot(available && activeState(native.state) && !controlsUncertain() ? occurrence : null, order),
       submittedSignalPath: observeSignalPath('submittedSignalPath'),
+      outputHealth: outputHealth && Object.freeze({...outputHealth,
+        status: available || native.released ? native.state : 'unavailable'}),
       pcmProcessing: observeSignalPath('pcmProcessing'), pcmPolicy: occurrence?.pcmPolicy ?? null,
       dsdTransport: occurrence?.token === native.token ? native.dsdTransport ?? null : null,
       ...(occurrence && {playbackList: {id: occurrence.playlist?.id || `gstreamer-queue-${occurrence.entry.id}`, index: occurrence.index ?? 0}}),
@@ -307,6 +312,27 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       error: lastError?.message || preferenceError?.message || null};
   }
 
+  // Unlike the last submitted packet, these totals survive epoch changes,
+  // terminal events and output release. Gapless transitions share one sink.
+  function retainOutputHealth(row, load, command) {
+    if (!load || row.token !== load.token) return;
+    const {id: outputId, mode} = load.output;
+    if (command === 'open') {
+      outputHealth = {playbackOccurrence: load.proof, openedOccurrence: load.proof, outputId, mode, stale: false,
+        wasapiMode: null, state: null, submittedFrames: null, unexpectedZeroFillFrames: null, xrunCount: null, driverTimeouts: null};
+    } else if (command === 'transition' && outputHealth) {
+      outputHealth = {...outputHealth, playbackOccurrence: load.proof};
+    }
+    const sample = row.outputHealth;
+    if (!sample || mode !== 'wasapi-exclusive' || load.dsd || row.dsdTransport ||
+        outputHealth?.playbackOccurrence !== load.proof || outputHealth.stale) return;
+    // Ignore old/reset readbacks within an open. A new open is the only
+    // boundary at which a lower counter can replace a confirmed total.
+    for (const key of ['submittedFrames', 'unexpectedZeroFillFrames', 'xrunCount', 'driverTimeouts']) {
+      if (sample[key] !== null && outputHealth[key] !== null && BigInt(sample[key]) < BigInt(outputHealth[key])) return;
+    }
+    outputHealth = {...outputHealth, ...sample};
+  }
   function applyNative(row, host, command) {
     if (connection !== host) throw protocolError();
     const load = opening?.load.token === row.token ? opening.load : current;
@@ -329,13 +355,18 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     if (row.pcmProcessing && (!activeState(row.state) || !load?.pcmPolicy?.active)) throw protocolError();
     if (row.dsdTransport && (!load || row.dsdTransport.released !== row.released)) throw protocolError();
     if (row.state === 'stopped' && row.token === load?.token) load.remaining.length = 0;
+    retainOutputHealth(row, load, command);
     native = row;
     releaseEvidence = row.state === 'stopped' && row.released ?
       {kind: 'native-output-released', command, sessionId: host.sessionId, token: row.token, epoch: row.epoch} : null;
   }
   function acknowledgeError(row, host, command) {
-    if (row.released) applyNative({...native, state: 'stopped', released: true, signalPath: null, submittedSignalPath: null, pcmProcessing: null, dsdTransport: null}, host, command);
-    else {
+    if (row.released) {
+      const epoch = row.outputHealth?.epoch;
+      const health = integer(epoch, native.epoch) ? decodeOutputHealth(row.outputHealth, negotiated, native.token, epoch) : null;
+      applyNative({...native, state: 'stopped', released: true, signalPath: null, submittedSignalPath: null,
+        outputHealth: health, pcmProcessing: null, dsdTransport: null}, host, command);
+    } else {
       native = {...native, signalPath: null, submittedSignalPath: null};
       releaseEvidence = null;
       if (row.code === 'RELEASE_FAILED') host.fault(errorWith(row.code, row.message, {released: false}));
@@ -703,6 +734,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     const minimumGeneration = lastSubmission ? BigInt(lastSubmission.generation) + 1n : 1n;
     const load = continuationLoad(host, target, segment, output, effectiveKind, remaining, fileRun, precisionPolicy, minimumGeneration), {token} = load;
     load.pcmPolicy = pcmPolicy;
+    load.dsd = Boolean(dsdWire);
     load.openStartNs = openStartNs;
     if (paused && (dsdWire || pcmPolicy?.active)) throw errorWith('STILL_PAUSED_RANGE_UNSUPPORTED', '请恢复播放后再定位此音频。');
     const pcmWire = encodePcmPlan(pcmPolicy);
@@ -846,7 +878,8 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     load.remaining.shift();
     if (committed) commitLoad(next);
     else opening.load = next;
-    applyNative({...native, token, epoch, positionNs, durationNs, signalPath: null, submittedSignalPath: null}, host, 'transition');
+    applyNative({...native, token, epoch, positionNs, durationNs, signalPath: null, submittedSignalPath: null,
+      outputHealth: null}, host, 'transition');
     if (committed) {publish(); refillFilePlan(host, next);}
   }
   function finishBoundary(host, load, released) {
@@ -881,6 +914,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     const duration = current.segment.stopNs >= 0 ? current.segment.stopNs : native.durationNs;
     current.eventEpoch = event.epoch;
     applyNative({...native, epoch: event.epoch, state: 'stopped', released: event.released, signalPath: null, submittedSignalPath: null,
+      outputHealth: decodeOutputHealth(event.outputHealth, negotiated, event.token, event.epoch),
       pcmProcessing: null, dsdTransport: negotiated.dsdTransport === 1 ? decodeDsd(event.dsdTransport, event.token, event.epoch) : null,
       positionNs: event.event === 'end' && duration >= 0 ? duration : native.positionNs}, host, event.event);
     if (boundary.terminal(current) && (event.event === 'end' || (!event.released && event.code === 'RELEASE_FAILED'))) {
@@ -1301,6 +1335,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       return {available: state.available, backendReachable: state.backendReachable, selection: outputs.selected, ...gain(),
         configured: selectedDevice(), active: outputs.active, outputConnection: outputs.outputConnection,
         source: state.currentTrack, signalPath: state.signalPath, submittedSignalPath: state.submittedSignalPath,
+        outputHealth: state.outputHealth,
         pcmProcessing: state.pcmProcessing, pcmPolicy: state.pcmPolicy, dsdTransport: state.dsdTransport,
         position: state.position, duration: state.duration, state: state.state, released: !!releaseEvidence,
         releaseEvidence: releaseEvidence && {...releaseEvidence}, capabilities: capabilities(), actualDacRate: null,

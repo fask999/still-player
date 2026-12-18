@@ -10,7 +10,7 @@ const activeState = state => ['playing', 'paused'].includes(state);
 const validOutputId = id => typeof id === 'string' && !!id && !/[\0\r\n\t]/.test(id) && Buffer.byteLength(id) <= 4096;
 const validVolume = value => Number.isFinite(value) && value >= 0 && value <= 1;
 const nativeCapabilities = Object.freeze({signalPath: false, contiguousCue: false, gapless: false, gaplessRefill: false,
-  precisionPolicy: 0, submittedSignalPath: 0, hifiAnalysis: 0, pcmProcessing: 0, dsdTransport: 0});
+  precisionPolicy: 0, submittedSignalPath: 0, outputHealth: 0, hifiAnalysis: 0, pcmProcessing: 0, dsdTransport: 0});
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 function decodeSelection(raw) {
@@ -34,6 +34,7 @@ function decodeCapabilities(row) {
   return Object.freeze({signalPath: row.signalPath === true, contiguousCue: row.contiguousCue === true,
     gapless: row.gapless === true, gaplessRefill: row.gapless === true && row.gaplessRefill === true,
     precisionPolicy: row.precisionPolicy === 1 ? 1 : 0, submittedSignalPath: row.submittedSignalPath === 1 ? 1 : 0,
+    outputHealth: row.outputHealth === 1 ? 1 : 0,
     hifiAnalysis: row.hifiAnalysis === 1 ? 1 : 0, pcmProcessing: row.pcmProcessing === 1 ? 1 : 0,
     dsdTransport: row.dsdTransport === 1 ? 1 : 0});
 }
@@ -87,6 +88,17 @@ function decodeSubmittedSignalPath(path, token, epoch) {
     hardware: Object.freeze({...submittedPcm, channelMask: hardware.channelMask}),
     submission: Object.freeze({generation, qpc, qpcFrequency, validFrames, fillFrames, releaseFlags, gainFirst, gainLast, gainRamp,
       silent, prefill, quantization, tpdfSamples, ...(hasRange && {sourceStartFrame, sourceEndFrame})})});
+}
+
+function decodeOutputHealth(value, negotiated, token, epoch) {
+  if (negotiated.outputHealth !== 1 || value == null) return null;
+  if (!object(value) || !integer(value.token, 1) || !integer(value.epoch, 1)) throw protocolError();
+  if (value.token !== token || value.epoch !== epoch) return null;
+  const {wasapiMode, state, submittedFrames, unexpectedZeroFillFrames, xrunCount, driverTimeouts} = value;
+  if (!['event', 'push'].includes(wasapiMode) || !['priming', 'running', 'draining', 'stopped'].includes(state) ||
+      ![submittedFrames, unexpectedZeroFillFrames, xrunCount].every(u64) ||
+      (driverTimeouts !== null && (wasapiMode !== 'event' || !u64(driverTimeouts)))) throw protocolError();
+  return Object.freeze({wasapiMode, state, submittedFrames, unexpectedZeroFillFrames, xrunCount, driverTimeouts});
 }
 
 function decodeProcessing(value, token, epoch) {
@@ -151,9 +163,10 @@ function decodeState(row, negotiated) {
   if ((signalPath || submittedSignalPath) && !activeState(row.state)) throw protocolError();
   return Object.freeze({token: row.token, epoch: row.epoch, state: row.state,
     positionNs: row.positionNs, durationNs: row.durationNs, released: row.released, signalPath, submittedSignalPath,
+    outputHealth: decodeOutputHealth(row.outputHealth, negotiated, row.token, row.epoch),
     pcmProcessing: negotiated.pcmProcessing === 1 ? decodeProcessing(row.pcmProcessing, row.token, row.epoch) : null,
     dsdTransport: negotiated.dsdTransport === 1 ? decodeDsd(row.dsdTransport, row.token, row.epoch) : null});
 }
 
 module.exports = {integer, activeState, validOutputId, validOutputMode, validVolume,
-  decodeSelection, decodeCapabilities, decodePcm, decodeSubmittedSignalPath, decodeDsd, decodeState};
+  decodeSelection, decodeCapabilities, decodePcm, decodeSubmittedSignalPath, decodeOutputHealth, decodeDsd, decodeState};

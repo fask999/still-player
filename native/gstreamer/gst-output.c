@@ -710,7 +710,30 @@ gboolean still_output_has_submissions(GstElement *sink)
 #endif
 }
 
-void still_output_wasapi_capabilities(gboolean *precision, gboolean *submission)
+/* Versioned, optional boxed property. Never query a missing property on an
+ * older private plugin or on the upstream wasapi2sink. */
+static gboolean has_output_health(GstElement *sink)
+{
+#ifdef G_OS_WIN32
+    if (!sink)
+        return FALSE;
+    GParamSpec *data = g_object_class_find_property(G_OBJECT_GET_CLASS(sink), "still-output-health-v1");
+    return data && G_PARAM_SPEC_VALUE_TYPE(data) == GST_TYPE_STRUCTURE && (data->flags & G_PARAM_READABLE);
+#else
+    (void) sink;
+    return FALSE;
+#endif
+}
+
+GstStructure *still_output_health(GstElement *sink)
+{
+    GstStructure *snapshot = NULL;
+    if (has_output_health(sink))
+        g_object_get(sink, "still-output-health-v1", &snapshot, NULL);
+    return snapshot;
+}
+
+void still_output_wasapi_capabilities(gboolean *precision, gboolean *submission, gboolean *health)
 {
     GstElement *sink = NULL;
 #ifdef G_OS_WIN32
@@ -718,6 +741,7 @@ void still_output_wasapi_capabilities(gboolean *precision, gboolean *submission)
 #endif
     *precision = still_output_has_precision_policy(sink);
     *submission = *precision && still_output_has_submissions(sink);
+    *health = has_output_health(sink);
     g_clear_pointer(&sink, gst_object_unref);
 }
 
