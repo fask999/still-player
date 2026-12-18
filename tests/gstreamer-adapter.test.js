@@ -11,7 +11,8 @@ const test = require('node:test');
 const {fileURLToPath} = require('node:url');
 const {createGStreamerService} = require('../src/main/gstreamer');
 const {createPlaybackCoordinator} = require('../src/main/playback-coordinator');
-const {mapPlayer} = require('../src/main/ipc-handlers');
+const {createHandlers, mapPlayer} = require('../src/main/ipc-handlers');
+const {createResumeBookmark} = require('../src/main/resume-bookmark');
 
 const NS = 1e9;
 const DIR = path.join(os.tmpdir(), 'STILL 测试');
@@ -139,13 +140,15 @@ test('large playlists keep duplicated occurrence indices across native navigatio
 });
 
 test('reads are lazy and a disabled service never creates a native process', async t => {
-  const {service, native} = await fixture(t, {enabled: false});
+  const {service, native, dataDir} = await fixture(t, {enabled: false});
   assert.equal((await service.getState()).state, 'unavailable');
+  assert.equal((await service.audioDetails()).outputHealth, null);
   assert.equal((await service.initialize()).available, false);
   assert.deepEqual((await service.outputs()).outputs, []);
   await assert.rejects(service.play([OTHER]), {code: 'STILL_GSTREAMER_UNAVAILABLE'});
   assert.equal(native.children.length, 0);
   assert.equal((await service.close()).evidence.kind, 'process-not-started');
+  assert.deepEqual(await fs.readdir(dataDir), []);
 });
 
 test('default track changes reuse output discovery and explicit reads refresh it', async t => {
@@ -391,15 +394,17 @@ test('explicit output selection survives restart and a missing or busy output ne
   assert.equal((await restarted.getState()).playbackOccurrence, active.playbackOccurrence);
 });
 
-test('explicit local volume survives output cutover, helper restart and service restart including mute', async t => {
+const volumeFile = volume => ({version: 2, default: {volume, limit: 1}, devices: []});
+
+test('local volume is isolated across output cutover and survives helper and service restarts including mute', async t => {
   const {service, native, create, dataDir} = await fixture(t);
   const file = path.join(dataDir, 'gstreamer-volume.json');
   const read = async () => JSON.parse(await fs.readFile(file, 'utf8'));
-  assert.equal((await service.getState()).volume, 1);
+  assert.equal((await service.getState()).volume, 0.2);
   await assert.rejects(fs.access(file), {code: 'ENOENT'});
   assert.equal((await service.setVolume(0.37)).volume, 0.37);
   assert.equal(native.children.length, 0);
-  assert.deepEqual(await read(), {version: 1, volume: 0.37});
+  assert.deepEqual(await read(), volumeFile(0.37));
   await service.close();
 
   const restarted = create();
@@ -407,14 +412,14 @@ test('explicit local volume survives output cutover, helper restart and service 
   assert.equal(native.children.length, 0);
   await restarted.play([AUDIO]);
   await restarted.selectOutput(dac.id);
-  assert.equal((await restarted.getState()).volume, 0.37);
+  assert.equal((await restarted.getState()).volume, 0.2);
   await restarted.play([AUDIO]);
-  assert.deepEqual(native.opens().map(({args}) => [decode(args[4]), Number(args[5])]), [['default', 0.37], [dac.id, 0.37]]);
-  assert.deepEqual(await read(), {version: 1, volume: 0.37});
+  assert.deepEqual(native.opens().map(({args}) => [decode(args[4]), Number(args[5])]), [['default', 0.37], [dac.id, 0.2]]);
+  assert.deepEqual(await read(), volumeFile(0.37));
   assert.equal((await restarted.setVolume(0)).volume, 0);
   const {name, args} = native.commands.at(-1);
   assert.deepEqual({name, args}, {name: 'volume', args: ['0']});
-  assert.deepEqual(await read(), {version: 1, volume: 0});
+  assert.deepEqual(await read(), {...volumeFile(0.37), devices: [{id: dac.id, volume: 0, limit: 1}]});
 
   native.children[0].exit();
   await restarted.retry();
@@ -445,7 +450,7 @@ test('local volume persists only after the native command is successfully acknow
   const fail = await pending.promise;
   try {
     assert.equal((await service.getState()).volume, 0.24);
-    assert.deepEqual(await read(), {version: 1, volume: 0.24});
+    assert.deepEqual(await read(), volumeFile(0.24));
   } finally {fail();}
   await rejected;
   assert.equal((await service.getState()).volume, 0.24);
@@ -472,12 +477,12 @@ test('overlapping volume commands save the gain in native acknowledgement order'
   await superseded;
   const acknowledgeSecond = await second.promise;
   try {
-    assert.deepEqual(await read(), {version: 1, volume: 0.25});
+    assert.deepEqual(await read(), volumeFile(0.25));
     assert.equal((await service.getState()).volume, 0.25);
   } finally {acknowledgeSecond();}
   assert.equal((await latest).volume, 0.5);
   assert.deepEqual(native.commands.filter(({name}) => name === 'volume').map(({args}) => args), [['0.25'], ['0.5']]);
-  assert.deepEqual(await read(), {version: 1, volume: 0.5});
+  assert.deepEqual(await read(), volumeFile(0.5));
 });
 
 test('coordinator volume changes do not cancel a track lookup', async t => {
@@ -499,7 +504,7 @@ test('coordinator volume changes do not cancel a track lookup', async t => {
   assert.equal((await switching).currentTrack.path, OTHER);
   const state = await coordinator.getState();
   assert.deepEqual([state.state, state.currentTrack.path, state.volume, state.generation], ['playing', OTHER, 0.35, generation]);
-  assert.deepEqual(native.opens().map(({args}) => [fileURLToPath(decode(args[1])), args[5]]), [[AUDIO, '1'], [OTHER, '0.35']]);
+  assert.deepEqual(native.opens().map(({args}) => [fileURLToPath(decode(args[1])), args[5]]), [[AUDIO, '0.2'], [OTHER, '0.35']]);
 });
 
 test('coordinator volume changes wait for a dispatched open without cancelling it', async t => {
@@ -551,7 +556,7 @@ for (const method of ['play', 'next', 'previous']) {
     const [, , playing] = await Promise.all([stale, mute, switching]);
     assert.equal(playing.currentTrack.path, OTHER);
     assert.equal(native.commands.filter(row => row.name === 'open').at(-1).args[5], '0');
-    assert.deepEqual(JSON.parse(await fs.readFile(path.join(dataDir, 'gstreamer-volume.json'), 'utf8')), {version: 1, volume: 0});
+    assert.deepEqual(JSON.parse(await fs.readFile(path.join(dataDir, 'gstreamer-volume.json'), 'utf8')), volumeFile(0));
   });
 }
 
@@ -640,7 +645,7 @@ test('R1: play delayed by ABX release does not cancel a newer mute waiting on na
   assert.equal((await muting).volume, 0);
   const state = await service.getState();
   assert.deepEqual([state.state, state.currentTrack.path, state.volume], ['playing', OTHER, 0]);
-  assert.deepEqual(JSON.parse(await fs.readFile(path.join(dataDir, 'gstreamer-volume.json'), 'utf8')), {version: 1, volume: 0});
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(dataDir, 'gstreamer-volume.json'), 'utf8')), volumeFile(0));
   assert.deepEqual(gains(), [['0.3'], ['0']]);
 });
 
@@ -689,7 +694,7 @@ test('coordinator volume requires ABX release and shutdown waits for an in-fligh
     assert.equal(drained, false);
   } finally {acknowledge();}
   await shutdown;
-  assert.deepEqual(JSON.parse(await fs.readFile(path.join(dataDir, 'gstreamer-volume.json'), 'utf8')), {version: 1, volume: 0.5});
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(dataDir, 'gstreamer-volume.json'), 'utf8')), volumeFile(0.5));
 });
 
 test('invalid local volume preferences preserve the initial gain without rewriting the file', async t => {
@@ -700,7 +705,7 @@ test('invalid local volume preferences preserve the initial gain without rewriti
     const diagnostics = [];
     await fs.writeFile(file, contents);
     const service = create({onDiagnostic: event => diagnostics.push(event)});
-    assert.equal((await service.getState()).volume, 1);
+    assert.equal((await service.getState()).volume, 0.2);
     assert.deepEqual(diagnostics.map(({code}) => code), ['STILL_VOLUME_PREFERENCE_INVALID']);
     assert.equal(await fs.readFile(file, 'utf8'), contents);
     await service.close();
@@ -714,11 +719,11 @@ test('volume persistence can be disabled for a temporary service', async t => {
   const contents = JSON.stringify({version: 1, volume: 0.43});
   await fs.writeFile(file, contents);
   const transient = create({persistOutputSelection: false});
-  assert.equal((await transient.getState()).volume, 1);
+  assert.equal((await transient.getState()).volume, 0.2);
   assert.equal((await transient.setVolume(0)).volume, 0);
   await transient.close();
   assert.equal(await fs.readFile(file, 'utf8'), contents);
-  assert.equal((await create().getState()).volume, 0.43);
+  assert.equal((await create().outputs()).volume, 0.43);
 });
 
 test('a failed preference replacement preserves live gain and cleans up the temporary file', async t => {
@@ -805,6 +810,113 @@ function verifiedCue(location) {
   return {path: AUDIO, startNs: (location.subsong - 1) * 10 * NS,
     stopNs: location.subsong === 3 ? -1 : location.subsong * 10 * NS, witness: verifiedWitness};
 }
+
+const healthEvidence = (token, epoch, submittedFrames, state = 'running') => ({token, epoch, wasapiMode: 'event', state,
+  submittedFrames, unexpectedZeroFillFrames: '0', xrunCount: '0', driverTimeouts: '0'});
+
+test('per-open output health survives control epochs, failed opens and release, and becomes stale on output change', async t => {
+  let failOpen = false;
+  const native = ownedChild({capabilities: {outputHealth: 1}, onCommand({row, child, fail}) {
+    if (row.name === 'open') {
+      if (failOpen) {fail('OPEN_FAILED'); return true;}
+      child.state.outputHealth = healthEvidence(Number(row.args[0]), child.state.epoch + 1, '0', 'priming');
+    }
+    if (['pause', 'resume', 'seek', 'stop'].includes(row.name)) child.state.outputHealth = null;
+  }});
+  const {service} = await fixture(t, {native});
+  await service.selectOutput(dac.id);
+  assert.equal((await service.audioDetails()).outputHealth, null);
+  const first = await service.play([OTHER]);
+  const [child] = native.children;
+  assert.deepEqual(first.outputHealth, {playbackOccurrence: first.playbackOccurrence, openedOccurrence: first.playbackOccurrence,
+    outputId: dac.id, mode: dac.mode, status: 'playing', stale: false, wasapiMode: 'event', state: 'priming',
+    submittedFrames: '0', unexpectedZeroFillFrames: '0', xrunCount: '0', driverTimeouts: '0'});
+  child.state.outputHealth = healthEvidence(child.state.token, child.state.epoch, '9007199254740993');
+  const live = (await service.getState()).outputHealth;
+  assert.equal(live.submittedFrames, '9007199254740993');
+  assert.deepEqual((await service.pause()).outputHealth, {...live, status: 'paused'});
+  assert.deepEqual((await service.seek(2)).outputHealth, {...live, status: 'paused'});
+  assert.deepEqual((await service.resume()).outputHealth, live);
+  child.state.outputHealth = healthEvidence(child.state.token, child.state.epoch, '1');
+  assert.deepEqual((await service.getState()).outputHealth, live);
+  const stopped = await service.stop();
+  assert.equal(stopped.submittedSignalPath, null);
+  assert.deepEqual(stopped.outputHealth, {...live, status: 'stopped'});
+  assert.deepEqual(mapPlayer({...stopped, source: 'local'}, []).outputHealth, stopped.outputHealth);
+  assert.equal(mapPlayer({...stopped, source: 'other'}, []).outputHealth, null);
+  failOpen = true;
+  await assert.rejects(service.play([AUDIO]), {code: 'OPEN_FAILED'});
+  assert.deepEqual((await service.audioDetails()).outputHealth, stopped.outputHealth);
+  await service.selectOutput(dac.id);
+  assert.equal((await service.getState()).outputHealth.stale, false);
+  await service.selectOutput(defaultOutput.id);
+  assert.deepEqual((await service.audioDetails()).outputHealth, {...stopped.outputHealth, stale: true});
+  await service.selectOutput(dac.id);
+  assert.equal((await service.getState()).outputHealth.stale, true);
+  failOpen = false;
+  const next = await service.play([AUDIO]);
+  assert.notEqual(next.playbackOccurrence, first.playbackOccurrence);
+  assert.equal(next.outputHealth.submittedFrames, '0');
+  assert.equal(next.outputHealth.stale, false);
+  await service.selectOutput(defaultOutput.id);
+  const shared = (await service.play([AUDIO])).outputHealth;
+  assert.equal(shared.mode, 'default');
+  for (const key of ['wasapiMode', 'state', 'submittedFrames', 'unexpectedZeroFillFrames', 'xrunCount', 'driverTimeouts'])
+    assert.equal(shared[key], null);
+});
+
+test('terminal events retain the last release counters and gapless tokens share one open', async t => {
+  const native = ownedChild({capabilities: {...cueCapabilities, outputHealth: 1}});
+  const {service} = await fixture(t, {native, resolveLocation: verifiedCue});
+  await service.selectOutput(dac.id);
+  const first = await service.play(cueLocations);
+  const [child] = native.children;
+  child.state.outputHealth = healthEvidence(child.state.token, child.state.epoch, '48000');
+  await service.getState();
+  child.transition();
+  const second = await service.getState();
+  assert.notEqual(second.playbackOccurrence, first.playbackOccurrence);
+  assert.equal(second.outputHealth.openedOccurrence, first.playbackOccurrence);
+  assert.equal(second.outputHealth.playbackOccurrence, second.playbackOccurrence);
+  assert.equal(second.outputHealth.submittedFrames, '48000');
+  child.transition();
+  for (const event of ['end', 'error']) {
+    if (event === 'error') await service.play([OTHER]);
+    Object.assign(child.state, {epoch: child.state.epoch + 1, state: 'stopped', released: true, outputHealth: null});
+    const {token, epoch} = child.state;
+    child.send({event, token, epoch, released: true, code: 'PLAYBACK_FAILED', message: 'error',
+      outputHealth: {...healthEvidence(token, epoch, '96000', 'stopped'), driverTimeouts: event === 'error' ? '2' : '0'}});
+    const stopped = await service.getState();
+    assert.equal(stopped.outputHealth.status, 'stopped');
+    assert.equal(stopped.outputHealth.submittedFrames, '96000');
+    assert.equal(stopped.outputHealth.driverTimeouts, event === 'error' ? '2' : '0');
+    assert.deepEqual((await service.audioDetails()).outputHealth, stopped.outputHealth);
+    assert.deepEqual(mapPlayer({...stopped, source: 'local'}, []).outputHealth, stopped.outputHealth);
+  }
+});
+
+test('a legacy helper cannot claim WASAPI health by attaching unsolicited zeroes', async t => {
+  const native = ownedChild({onCommand({row, child}) {
+    if (row.name === 'open') child.state.outputHealth = healthEvidence(Number(row.args[0]), child.state.epoch + 1, '0');
+  }});
+  const {service} = await fixture(t, {native});
+  await service.selectOutput(dac.id);
+  const {outputHealth} = await service.play([OTHER]);
+  assert.equal(service.capabilities().outputHealth, 0);
+  assert.equal(outputHealth.submittedFrames, null);
+  assert.equal(outputHealth.driverTimeouts, null);
+});
+
+test('ALSA output does not acquire WASAPI evidence', async t => {
+  const alsa = {id: 'alsa:hw:1', mode: 'alsa-hw', name: 'hw:1', device: 'hw:1', exclusive: true};
+  const native = ownedChild({deviceRows: [alsa], capabilities: {outputHealth: 1}});
+  const {service} = await fixture(t, {native});
+  await service.selectOutput(alsa.id);
+  const {outputHealth} = await service.play([OTHER]);
+  assert.equal(outputHealth.mode, 'alsa-hw');
+  assert.equal(outputHealth.submittedFrames, null);
+  assert.equal(outputHealth.driverTimeouts, null);
+});
 
 test('extends a compatible album with a bounded tail and clears it before a queue edit', async t => {
   const native = ownedChild({capabilities: {gapless: true, gaplessRefill: true}});
@@ -1124,6 +1236,294 @@ test('a verified natural end racing continuation cancellation still honors a new
   await until(() => service.queueList().items.length === 0);
   assert.equal((await service.getState()).currentTrack.title, '待播优先');
   assert.equal(native.opens().length, 2);
+});
+
+test('a DAC change drains the old gain, checks online after release and opens at the new capped gain', async t => {
+  const gain = delayed(), deviceRows = [defaultOutput, dac];
+  const native = ownedChild({deviceRows, capabilities: {precisionPolicy: 1, submittedSignalPath: 1, hifiAnalysis: 1},
+    onCommand({row, normal}) {
+      if (row.name === 'volume') {gain.resolve(normal); return true;}
+      return false;
+    }});
+  const {dataDir, service} = await fixture(t, {native});
+  await fs.writeFile(path.join(dataDir, 'gstreamer-volume.json'), JSON.stringify({version: 2,
+    default: {volume: 1, limit: 1}, devices: [{id: dac.id, volume: 0.99, limit: 0.25}]}));
+  const old = await service.play([AUDIO]);
+  const updating = assert.rejects(service.setVolume(0.87), {code: 'STILL_CANCELLED'});
+  const acknowledge = await gain.promise;
+  const switching = service.selectOutput(dac.id);
+  await turn();
+  assert.equal(native.commands.some(row => row.name === 'stop'), false);
+  acknowledge(); await updating;
+  const result = await switching;
+  assert.ok(result.outputRevision > old.outputRevision);
+  assert.equal(result.volumeClamped, true);
+  assert.equal((await service.previewRoute()).volume, 0.25);
+  assert.equal((await service.audioDetails()).limit, 0.25);
+  await assert.rejects(service.setVolume({volume: 1, outputRevision: old.outputRevision}), {code: 'STILL_OUTPUT_CHANGED'});
+  await service.play([OTHER]);
+  assert.equal(native.opens().at(-1).args[5], '0.25');
+  const commands = native.commands.map(row => row.name);
+  const discovery = commands.indexOf('outputs', commands.indexOf('stop'));
+  assert.ok(discovery > commands.indexOf('stop') && discovery < commands.lastIndexOf('open'));
+  assert.equal((await service.selectOutput('default')).volume, 0.87);
+});
+
+test('a target that goes offline during release cannot replace the committed profile', async t => {
+  const deviceRows = [defaultOutput, dac];
+  const native = ownedChild({deviceRows, onCommand({row}) {
+    if (row.name === 'stop') deviceRows.pop();
+  }});
+  const {service} = await fixture(t, {native});
+  await service.setVolume(0.66);
+  const before = await service.play([AUDIO]);
+  await assert.rejects(service.selectOutput(dac.id), {code: 'STILL_OUTPUT_DISCONNECTED'});
+  const state = await service.getState();
+  assert.deepEqual([state.outputId, state.volume, state.outputRevision, state.state], ['default', 0.66, before.outputRevision, 'stopped']);
+});
+
+test('lowering a ceiling waits for matching attenuation before persistence; missing proof stops output', async t => {
+  const gate = delayed(); let verify = true;
+  const native = ownedChild({onCommand({row, child, reply}) {
+    if (row.name !== 'volume') return false;
+    if (verify) gate.resolve(() => reply({...child.state, volume: Number(row.args[0])}));
+    else reply(child.state);
+    return true;
+  }});
+  const {service, dataDir} = await fixture(t, {native});
+  const file = path.join(dataDir, 'gstreamer-volume.json');
+  const read = async () => JSON.parse(await fs.readFile(file, 'utf8')).default;
+  await service.setVolume(0.9); await service.play([AUDIO]);
+  const lower = limit => service.setAudioPreferences({volumeLimit: {deviceId: 'default', limit}});
+  const work = lower(0.3), confirm = await gate.promise;
+  assert.deepEqual(await read(), {volume: 0.9, limit: 1});
+  confirm(); assert.equal((await work).volume, 0.3);
+  assert.deepEqual(await read(), {volume: 0.3, limit: 0.3});
+  verify = false;
+  await assert.rejects(lower(0.1), {code: 'STILL_VOLUME_UNVERIFIED'});
+  assert.equal(native.children[0].state.released, true);
+  assert.equal((await service.setVolume(1)).volumeClamped, true);
+  assert.deepEqual(await read(), {volume: 0.3, limit: 0.3});
+});
+
+test('confirmed gain is retained if writing a new ceiling fails', async t => {
+  const native = ownedChild({onCommand({row, child}) {
+    if (row.name === 'volume') child.state.volume = Number(row.args[0]);
+  }});
+  const {dataDir, service} = await fixture(t, {native});
+  await service.play([AUDIO]);
+  await fs.mkdir(path.join(dataDir, 'gstreamer-volume.json'));
+  await assert.rejects(service.setAudioPreferences({volumeLimit: {deviceId: 'default', limit: 0.1}}),
+    {code: 'STILL_VOLUME_PREFERENCE_WRITE_FAILED'});
+  assert.equal((await service.getState()).volume, 0.1);
+  await service.play([OTHER]);
+  assert.equal(native.opens().at(-1).args[5], '0.1');
+});
+
+for (const route of ['pcm', 'dsp', 'dop', 'asio-native']) test(`resume ${route} opens once at the witnessed offset without a zero-start seek`, async t => {
+  const native = ownedChild({capabilities: {gapless: true, pcmProcessing: 1, dsdTransport: 1, precisionPolicy: 1, outputHealth: 1},
+    onCommand({row, child}) {
+      if (row.name === 'open') child.state.outputHealth = {...healthEvidence(Number(row.args[0]), child.state.epoch + 1, '512'),
+        wasapiMode: 'push', driverTimeouts: null};
+    }});
+  const {dataDir, create} = await fixture(t, {native});
+  const isDsd = ['dop', 'asio-native'].includes(route);
+  const track = {path: isDsd ? path.join(DIR, 'track.dsf') : AUDIO, id: 't1', subsong: 0, duration: 80};
+  const segment = {path: track.path, startNs: isDsd ? 0 : 10 * NS, stopNs: isDsd ? -1 : 90 * NS, witness: verifiedWitness};
+  const library = {getTrack: () => track, list: () => ({tracks: [track]}), resolveGStreamerLocation: () => segment};
+  const bookmark = createResumeBookmark({dataDir, persistUIState: true});
+  const engine = create({resumeBookmark: bookmark, resolveLocation: () => segment, analysis: {probe: () => ({source: {rate: 44100}})}});
+  await bookmark.observe({source: 'local', state: 'paused', position: 21.125, duration: 80, track, segment}, 'pause');
+  if (isDsd) {
+    const proof = route === 'dop' ? {bitRate: 2822400, wasapiMode: 'event', containerBits: 24} :
+      {driver: 'USB DAC', clsid: '{12345678-1234-1234-1234-123456789abc}'};
+    await fs.writeFile(path.join(dataDir, 'gstreamer-dsd-endpoints.json'), JSON.stringify({version: 1,
+      routes: [{deviceId: dac.id, mode: route, ...proof}]}));
+  }
+  const ipc = createHandlers({localEngine: engine, library, resumeBookmark: bookmark, settings: {get: () => ({})}});
+  await ipc['audio:select']({id: dac.id});
+  if (route === 'dsp') await ipc['audio:preferences']({rateRule: {deviceId: dac.id, sourceRate: 44100, targetRate: 48000, mode: 'fixed'}});
+  if (isDsd) {
+    await assert.rejects(ipc['audio:preferences']({dsdMode: route}), {code: 'DSD_FULL_SCALE_CONFIRMATION_REQUIRED'});
+    assert.equal((await ipc['audio:outputs']()).dsdMode, 'off');
+    await ipc['audio:preferences']({dsdMode: route, confirmFullScaleDsd: true});
+  }
+  const boot = await ipc['app:bootstrap']();
+  assert.equal(boot.player.source, null);
+  assert.equal(boot.player.state, 'stopped');
+  assert.equal(native.opens().length, 0);
+  const playing = await ipc['player:resumeBookmark']({bookmarkRevision: boot.resumeBookmark.revision});
+  assert.equal(playing.position, 21.125);
+  assert.equal(playing.source, 'local');
+  assert.deepEqual(native.commands.filter(row => ['open', 'resume', 'seek'].includes(row.name)).map(row => row.name), ['open']);
+  const {args} = native.opens()[0];
+  assert.equal(Number(args[2]), segment.startNs + 21125000000);
+  assert.equal(args.some(arg => arg === 'paused=1' || arg.startsWith('files,')), false);
+  assert.equal(args.some(arg => arg.startsWith('pcm=')), route === 'dsp');
+  assert.equal(args.some(arg => arg.startsWith('dsd=')), isDsd);
+  assert.equal(playing.outputHealth.submittedFrames, isDsd ? null : '512');
+  assert.equal(playing.outputHealth.driverTimeouts, null);
+  const stopped = await ipc['player:stop']();
+  assert.equal(stopped.source, null);
+  assert.deepEqual(stopped.outputHealth, {...playing.outputHealth, status: 'stopped'});
+  assert.deepEqual((await ipc['player:state']()).outputHealth, stopped.outputHealth);
+  assert.deepEqual((await ipc['audio:details']()).outputHealth, stopped.outputHealth);
+});
+
+test('pause, stop, sleep and quit capture pre-release position; EOS and new selections clear bookmarks', async t => {
+  const {native, dataDir, create} = await fixture(t);
+  const resumeBookmark = createResumeBookmark({dataDir, persistUIState: true});
+  const engine = create({resumeBookmark, resolveLocation: verifiedCue});
+  const coordinator = createPlaybackCoordinator({engines: {local: engine}});
+  const track = {...select(AUDIO), id: 'a'}, other = {...select(OTHER), id: 'b'};
+  const play = (item = track) => coordinator.play({input: [item]});
+  const read = async () => {await resumeBookmark.drain(); return JSON.parse(await fs.readFile(path.join(dataDir, 'resume-bookmark.json'), 'utf8'));};
+  const check = async (reason, positionMs) => {
+    const saved = await read(); assert.deepEqual([saved.reason, saved.positionMs], [reason, positionMs]);
+  };
+  await play(); const [child] = native.children;
+  child.state.positionNs = 12 * NS;
+  await coordinator.command('pause'); await check('pause', 12000);
+  await coordinator.command('resume'); child.state.positionNs = 13 * NS;
+  await coordinator.command('stop'); await check('stop', 13000);
+  await play(); child.state.positionNs = 22 * NS;
+  await coordinator.setEndLatch({mode: 'track'});
+  await coordinator.stopAndReleaseForCurrentSource({generation: coordinator.currentGeneration(), origin: 'sleep-timer', source: 'local'});
+  await check('sleep-timer', 22000);
+  assert.equal((await engine.getState()).endLatch.mode, 'off');
+  await play(other); await assert.rejects(read(), {code: 'ENOENT'});
+  child.state.positionNs = 16 * NS; await coordinator.command('pause'); await coordinator.command('resume');
+  child.endTrack(); await assert.rejects(read(), {code: 'ENOENT'});
+  await play(); child.state.positionNs = 45 * NS;
+  await coordinator.close(); await engine.close(); await check('quit', 45000);
+});
+
+test('track latch cuts buffered CUE, survives pause, resume and seek; EOS proof beats repeat and queued items', async t => {
+  let completed = 0;
+  const native = ownedChild({capabilities: cueCapabilities});
+  const {service} = await fixture(t, {native, resolveLocation: verifiedCue, onEndLatchReleased: () => completed++});
+  const first = await service.play(cueLocations);
+  const child = native.children[0];
+  assert.equal(child.continuation.length, 2);
+  await service.setEndLatch({mode: 'track', playbackOccurrence: first.playbackOccurrence});
+  assert.equal(child.continuation.length, 0);
+  assert.equal(native.commands.at(-1).name, 'clear-next');
+  await service.pause(); await service.seek(2); await service.resume();
+  assert.equal((await service.getState()).endLatch.state, 'armed');
+  await service.queueAdd([OTHER]);
+  assert.equal((await service.getState()).endLatch.mode, 'off');
+  await service.setOrder(2); await service.setEndLatch({mode: 'track'});
+  child.endTrack(); await turn();
+  assert.equal((await service.getState()).endLatch.state, 'completed');
+  assert.equal(service.queueList().items.length, 1);
+  assert.equal(native.opens().length, 1);
+  assert.equal(native.commands.some(row => row.name === 'stop'), false);
+  assert.equal(completed, 1);
+});
+
+test('album latch rejects order changes and stops before another edition, leaving existing queued tracks alone', async t => {
+  const native = ownedChild({capabilities: cueCapabilities});
+  const {service} = await fixture(t, {native, resolveLocation: verifiedCue});
+  const tracks = cueLocations.map((track, index) => ({...track, id: String(index), editionKey: index < 2 ? 'a' : 'b'}));
+  await service.play(tracks);
+  const child = native.children[0];
+  const armed = await service.setEndLatch({mode: 'album'});
+  assert.equal(armed.endLatch.terminalTrackId, '1');
+  assert.equal(child.continuation.length, 0);
+  for (const order of [2, 3]) {
+    assert.equal((await service.setOrder(order)).endLatch.mode, 'off');
+    await assert.rejects(service.setEndLatch({mode: 'album'}), {code: 'STILL_ALBUM_BOUNDARY_UNAVAILABLE'});
+    await service.setOrder(1); await service.setEndLatch({mode: 'album'});
+  }
+  assert.equal((await service.next()).endLatch.state, 'idle');
+  await service.previous();
+  await service.queueAdd([OTHER]); await service.setEndLatch({mode: 'album'});
+  child.endTrack(); await until(() => service.playbackContext().currentIndex === 1);
+  assert.equal(child.continuation.length, 0);
+  child.endTrack(); await turn();
+  assert.equal((await service.getState()).endLatch.state, 'completed');
+  assert.equal(service.queueList().items.length, 1);
+});
+
+test('manual playback, output changes and ABX invalidate boundaries; late EOS cannot complete a new occurrence', async t => {
+  const {service, native} = await fixture(t);
+  const coordinator = createPlaybackCoordinator({engines: {local: service}});
+  const play = () => coordinator.play({input: [AUDIO, OTHER]});
+  await play(); const [child] = native.children, old = child.state.token;
+  await coordinator.setEndLatch({mode: 'track'});
+  assert.equal((await play()).endLatch.state, 'idle');
+  await coordinator.setEndLatch({mode: 'track'});
+  child.send({event: 'end', released: true, token: old, epoch: child.state.epoch + 1});
+  assert.equal((await coordinator.getState()).endLatch.state, 'armed');
+  await service.selectOutput(dac.id);
+  assert.equal((await coordinator.getState()).endLatch.state, 'idle');
+  await play(); await coordinator.setEndLatch({mode: 'track'});
+  const release = await coordinator.acquirePreview({leaseId: 'test'});
+  assert.equal((await coordinator.getState()).endLatch.state, 'idle');
+  release(); await coordinator.close();
+});
+
+test('an in-flight FLAC refill is drained before arming and cleared before any further transition', async t => {
+  const gate = delayed();
+  const native = ownedChild({capabilities: {gapless: true, gaplessRefill: true}, onCommand({row, normal}) {
+    if (row.name === 'append-files') {gate.resolve(normal); return true;}
+  }});
+  const {service} = await fixture(t, {native, resolveLocation: verifiedCue});
+  await service.play(Array.from({length: 24}, (_, i) => select(path.join(DIR, `${i}.flac`))));
+  const child = native.children[0]; child.transition(); child.transition();
+  const confirm = await gate.promise;
+  const arm = service.setEndLatch({mode: 'track'}); confirm(); await arm;
+  assert.deepEqual(native.commands.slice(-2).map(row => row.name), ['append-files', 'clear-next']);
+  assert.equal(child.continuation.length, 0);
+  child.endTrack(); await turn(); assert.equal(native.opens().length, 1);
+});
+
+test('CONTINUATION_TOO_LATE never transfers a latch or clear-next to a newer token', async t => {
+  const native = ownedChild({capabilities: cueCapabilities, onCommand({row, child, fail}) {
+    if (row.name !== 'clear-next') return false;
+    child.transition();
+    const {token, epoch, positionNs} = child.state;
+    fail('CONTINUATION_TOO_LATE', false, {token, epoch, positionNs}); return true;
+  }});
+  const {service} = await fixture(t, {native, resolveLocation: verifiedCue});
+  const first = await service.play(cueLocations);
+  await assert.rejects(service.setEndLatch({mode: 'track', playbackOccurrence: first.playbackOccurrence}), {code: 'STILL_CONTEXT_CHANGED'});
+  assert.equal(native.commands.filter(row => row.name === 'clear-next').length, 1);
+  assert.equal((await service.getState()).endLatch.mode, 'off');
+  native.children[0].transition();
+  assert.equal((await service.getState()).currentTrack.subsong, 3);
+});
+
+test('end without proof delegates to the coordinator; a fresh safe read and stop proof complete exactly once', async t => {
+  const released = delayed();
+  const {native, service} = await fixture(t, {onEndLatchReleased: () => released.resolve()});
+  const coordinator = createPlaybackCoordinator({engines: {local: service}});
+  await coordinator.play({input: [AUDIO, OTHER]});
+  await coordinator.setEndLatch({mode: 'track'});
+  const child = native.children[0];
+  child.state.epoch++;
+  child.send({event: 'end', token: child.state.token, epoch: child.state.epoch, released: false});
+  await released.promise;
+  assert.equal((await coordinator.getState()).endLatch.state, 'completed');
+  assert.equal(child.state.released, true);
+  assert.equal(native.opens().length, 1);
+  await coordinator.close();
+});
+
+test('unreleased terminal event cannot auto-advance or report completed without a verified coordinator stop', async t => {
+  const {native, service} = await fixture(t);
+  const coordinator = createPlaybackCoordinator({engines: {local: service}});
+  await coordinator.play({input: [AUDIO, OTHER]});
+  await coordinator.setEndLatch({mode: 'track'});
+  const child = native.children[0];
+  Object.assign(child.state, {state: 'stopped', epoch: child.state.epoch + 1, released: false});
+  child.send({event: 'error', token: child.state.token, epoch: child.state.epoch, released: false, code: 'RELEASE_FAILED', message: 'error'});
+  await turn(); await turn();
+  const result = await coordinator.getState();
+  assert.equal(result.endLatch.state, 'error');
+  assert.equal(result.endLatch.error, '已停播，独占释放未确认');
+  assert.equal(native.opens().length, 1);
+  await coordinator.close();
 });
 
 test('an unsolicited successor cannot change the published occurrence or inherit its signal path', async t => {

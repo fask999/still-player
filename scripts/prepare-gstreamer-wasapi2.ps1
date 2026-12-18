@@ -64,6 +64,7 @@ bool still_wasapi_rbuf_get_precision (GstWasapi2Rbuf *rbuf);
 void still_wasapi_rbuf_set_source_bits (GstWasapi2Rbuf *rbuf, guint bits);
 guint still_wasapi_rbuf_get_source_bits (GstWasapi2Rbuf *rbuf);
 GstStructure *still_wasapi_rbuf_get_submission (GstWasapi2Rbuf *rbuf);
+StillWasapiHealth &still_wasapi_rbuf_health (GstWasapi2Rbuf *rbuf);
 '@
 $sink = Update-WasapiSource $sink @'
   PROP_EXCLUSIVE,
@@ -77,6 +78,7 @@ $sink = Update-WasapiSource $sink @'
   PROP_STILL_SOURCE_BITS,
   PROP_STILL_SUBMISSION_VERSION,
   PROP_STILL_SUBMISSION,
+  PROP_STILL_OUTPUT_HEALTH,
 };
 '@
 $sink = Update-WasapiSource $sink @'
@@ -106,6 +108,20 @@ $sink = Update-WasapiSource $sink @'
       g_param_spec_uint ("still-submission-version", "Submission ABI version",
           "Version of the exclusive PCM submission snapshot", 1, 1, 1,
           (GParamFlags) (G_PARAM_READABLE | G_PARAM_STATIC_STRINGS)));
+  g_object_class_install_property (gobject_class, PROP_STILL_OUTPUT_HEALTH,
+      g_param_spec_boxed ("still-output-health-v1", "PCM output health",
+          "Exclusive PCM counters for this sink lifetime", GST_TYPE_STRUCTURE,
+          (GParamFlags) (G_PARAM_READABLE | G_PARAM_STATIC_STRINGS)));
+  // The parent's EOS handler may block until the device drains. The bus EOS
+  // arrives too late to distinguish normal final-period padding from loss.
+  basesink_class->event = [] (GstBaseSink *sink, GstEvent *event) -> gboolean {
+    auto &health = still_wasapi_rbuf_health (GST_WASAPI2_SINK (sink)->priv->rbuf);
+    if (GST_EVENT_TYPE (event) == GST_EVENT_EOS)
+      health.Drain ();
+    else if (GST_EVENT_TYPE (event) == GST_EVENT_FLUSH_START)
+      health.Flush ();
+    return GST_BASE_SINK_CLASS (parent_class)->event (sink, event);
+  };
   g_object_class_install_property (gobject_class, PROP_STILL_SUBMISSION,
       g_param_spec_boxed ("still-submission", "PCM submission",
           "Most recent successful source PCM submission for the current stream",
@@ -138,6 +154,9 @@ $sink = Update-WasapiSource $sink @'
       break;
     case PROP_STILL_SUBMISSION_VERSION:
       g_value_set_uint (value, 1);
+      break;
+    case PROP_STILL_OUTPUT_HEALTH:
+      g_value_take_boxed (value, still_wasapi_rbuf_health (priv->rbuf).Read ());
       break;
     case PROP_STILL_SUBMISSION:
       g_value_take_boxed (value, still_wasapi_rbuf_get_submission (priv->rbuf));
@@ -1230,8 +1249,8 @@ gst_wasapi2_rbuf_process_write (GstWasapi2Rbuf * self)
 }
 
 static HRESULT
-gst_wasapi2_rbuf_submit_exclusive (RbufCtx &ctx, UINT32 frames,
-    bool settled_silent, bool prefill)
+gst_wasapi2_rbuf_submit_exclusive (GstWasapi2Rbuf *self, RbufCtx &ctx,
+    UINT32 frames, bool settled_silent, bool prefill)
 {
   const auto &pack = ctx.exact_format.packing;
   const BYTE silence = pack.endpoint_bytes == 1 ? 0x80 : 0;
@@ -1245,6 +1264,12 @@ gst_wasapi2_rbuf_submit_exclusive (RbufCtx &ctx, UINT32 frames,
     log_render_submission (ctx, frames, result, hr);
   const StillWasapiPacket empty;
   const auto &packet = prefill ? empty : ctx.staged_packet;
+  if (hr == S_OK && !prefill && !force_silent) {
+    auto rb = GST_AUDIO_RING_BUFFER_CAST (self);
+    const bool started = ctx.staged_ring_frames && ctx.staged_revision == self->priv->observation.Revision () &&
+        g_atomic_int_get (&rb->state) == GST_AUDIO_RING_BUFFER_STATE_STARTED;
+    self->priv->health.Submitted (frames, packet, result, started, ctx.staged_ramp.target == 0.0);
+  }
   if (ctx.capture)
     ctx.capture->Record (prefill, frames, ctx.exclusive_staging.data (), packet, result);
   if (!force_silent && ctx.observation)
@@ -1397,7 +1422,7 @@ gst_wasapi2_rbuf_process_write_exclusive (GstWasapi2Rbuf * self)
     update_delay_clock (self, true, &padding);
     return S_OK;
   }
-  hr = gst_wasapi2_rbuf_submit_exclusive (ctx, frames, ctx.exclusive_staging_silent, false);
+  hr = gst_wasapi2_rbuf_submit_exclusive (self, ctx, frames, ctx.exclusive_staging_silent, false);
   if (hr == S_FALSE)
     return S_OK;
   if (hr != S_OK)
@@ -1420,6 +1445,7 @@ $rbuf = Update-WasapiSource $rbuf @'
   std::mutex delay_lock;
   DelayClock delay_clock;
   StillWasapiObservation observation;
+  StillWasapiHealth health;
   std::atomic<bool> compatible {false};
   std::atomic<guint> source_bits {0};
   // Tags distinguish actual producer writes from untouched ring silence or
@@ -1460,6 +1486,7 @@ static void
 gst_wasapi2_rbuf_clear_all (GstAudioRingBuffer * buf)
 {
   auto priv = GST_WASAPI2_RBUF (buf)->priv;
+  priv->health.Flush ();
   priv->observation.Invalidate ();
   GST_AUDIO_RING_BUFFER_CLASS (parent_class)->clear_all (buf);
   for (gsize i = 0; i < priv->committed_size; ++i)
@@ -1493,6 +1520,12 @@ still_wasapi_rbuf_get_source_bits (GstWasapi2Rbuf *rbuf)
   return rbuf->priv->source_bits.load ();
 }
 
+StillWasapiHealth &
+still_wasapi_rbuf_health (GstWasapi2Rbuf *rbuf)
+{
+  return rbuf->priv->health;
+}
+
 GstStructure *
 still_wasapi_rbuf_get_submission (GstWasapi2Rbuf *rbuf)
 {
@@ -1512,6 +1545,7 @@ gst_wasapi2_rbuf_commit (GstAudioRingBuffer *buf, guint64 *sample, guint8 *data,
     // Keep upstream trick-play/resampling behavior. Such frames do not have
     // the 1:1 timeline provenance advertised by the ordinary exact path.
     priv->tracked_commit = false;
+    priv->health.Invalidate ();
     priv->observation.Invalidate ();
     return commit (buf, sample, data, in_samples, out_samples, accum);
   }
@@ -1621,6 +1655,8 @@ $rbuf = Update-WasapiSource $rbuf @'
     for (gsize i = 0; i < priv->committed_size; ++i)
       priv->committed[i].store (0, std::memory_order_relaxed);
     priv->tracked_commit = true;
+    if (!priv->ctx->capture || !priv->ctx->capture->Silent ())
+      priv->health.Configure (priv->ctx->push_timer != nullptr);
     gst_wasapi2_rbuf_publish_endpoint_pcm (self, priv->ctx.get ());
   }
   return TRUE;
@@ -1722,6 +1758,7 @@ static gboolean
 gst_wasapi2_rbuf_stop_internal (GstAudioRingBuffer * buf, bool pause)
 {
   auto self = GST_WASAPI2_RBUF (buf);
+  self->priv->health.Pause ();
   auto cmd = std::make_shared < CommandData > (
       pause ? CommandType::Pause : CommandType::Stop);
   gst_wasapi2_rbuf_push_command (self, cmd);
@@ -1790,7 +1827,7 @@ prefill_exclusive (GstWasapi2Rbuf *self, RbufCtx &ctx)
     return hr;
   const auto frames = push ? ctx.client_buf_size - padding : ctx.client_buf_size;
   if (frames) {
-    hr = gst_wasapi2_rbuf_submit_exclusive (ctx, frames, true, true);
+    hr = gst_wasapi2_rbuf_submit_exclusive (self, ctx, frames, true, true);
     if (hr != S_OK)
       return hr;
     ctx.client_dirty = true;
@@ -1846,6 +1883,7 @@ gst_wasapi2_rbuf_process_start (GstWasapi2Rbuf * self, gboolean reset_offset)
     const bool exact_render = ctx.is_exclusive &&
         ctx.endpoint_class == GST_WASAPI2_ENDPOINT_CLASS_RENDER;
     if (exact_render) {
+      priv->health.Start ();
       ctx.observation = &priv->observation;
       ctx.exclusive_buffer_misses = 0;
       const double initial_gain = priv->mute.load (std::memory_order_acquire) ? 0.0 :
@@ -1957,6 +1995,10 @@ gst_wasapi2_rbuf_process_stop (GstWasapi2Rbuf * self, bool pause = false)
 {
   auto priv = self->priv;
   HRESULT hr = S_OK;
+  if (pause)
+    priv->health.Pause ();
+  else
+    priv->health.Stop ();
   const bool pause_exclusive_render = pause && priv->ctx && priv->ctx->is_exclusive &&
       priv->endpoint_class == GST_WASAPI2_ENDPOINT_CLASS_RENDER;
   if (priv->ctx) {
@@ -2018,6 +2060,8 @@ $rbuf = Update-WasapiSource $rbuf @'
     const DWORD wait_timeout = exclusive_event_running ? 2000 : INFINITE;
     auto wait_ret = WaitForMultipleObjects (G_N_ELEMENTS (waitables),
         waitables, FALSE, wait_timeout);
+    if (exclusive_event_running)
+      priv->health.WaitResult (wait_ret);
 
     switch (wait_ret) {
 '@

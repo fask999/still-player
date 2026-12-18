@@ -414,7 +414,8 @@ test('invalid and replaced binary cues cannot turn saved subsongs into whole-fil
   const refreshed = await library.refresh();
   assert.equal(library.getTrack(id).supported, false);
   assert.equal(library.getTrack(trackId(file, 0)), null);
-  assert.deepEqual(refreshed.playlists[0].trackIds, original.playlists[0].trackIds);
+  assert.deepEqual(refreshed.playlists[0].items, original.playlists[0].items);
+  assert.deepEqual(refreshed.playlists[0].trackIds, [], 'invalid CUE occurrences stay ordered but cannot enter the playable projection');
   await assert.rejects(library.resolveGStreamerLocation(loc(file, 3)), receipt('unverified-cue'));
 
   const duplicate = path.join(folder, 'duplicate.flac');

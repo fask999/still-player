@@ -2,7 +2,7 @@
 
 (() => {
   (window.StillModules ||= []).push({name: 'features', create({app, timeline, glass, extensions = {}}) {
-  const {state, $, node, icon, button, clean, time, invoke, notify, openDialog, closeDialog} = app;
+  const {state, $, node, icon, button, titled, clean, time, invoke, notify, openDialog, closeDialog} = app;
   let lyricDocument = null, lyricTrackId = null, lyricDialogTrack = null, lyricRevision = 0, searchRevision = 0, dialogRevision = 0;
   let follow = true, activeLine = -1, renderedLines = [], visibleRenderedLines = [], markedProximity = [], frame = null, lyricTimer = null, anchorTime = 0, anchorPosition = 0;
   let lastArt = null, lastArtTrack = null, lastImmersiveTextIdentity = null, savedBrowseScroll = 0, coverMotion = null, textMotions = [];
@@ -11,6 +11,7 @@
   const offsetWrites = new Map(), settingsSections = new Map();
   let cachedLocalOutputLabel = '';
   let lastSourceOutputName = '';
+  let volumeLimitHintTimer = null, resumePending = false, bookmarkRendered = false;
   const lifecycleController = typeof AbortController === 'function' ? new AbortController() : null;
   const listenerOptions = lifecycleController ? {signal: lifecycleController.signal} : undefined;
   const passiveListenerOptions = lifecycleController ? {passive: true, signal: lifecycleController.signal} : {passive: true};
@@ -69,10 +70,17 @@
     menu.title = '列表操作'; parent.append(menu);
   }
   function openTrackMenu(track, originalIndex, detail, anchor = null) {
-    const originalOrder = detail?.type === 'playlist' ? [...(app.playlists().find(item => item.id === detail.id)?.trackIds || [])] : null;
+    const getPlaylistSig = id => {
+      const list = app.playlists().find(item => item.id === id);
+      if (!list) return [];
+      if (typeof app.playlistOrderSignature === 'function') return app.playlistOrderSignature(list) || [];
+      return Array.isArray(list.trackIds) ? list.trackIds : [];
+    };
+    const originalOrder = detail?.type === 'playlist' ? [...getPlaylistSig(detail.id)] : null;
     const writable = app.libraryWritable();
+    const hasTrackId = typeof track?.id === 'string' && track.id.length > 0;
     function orderStillCurrent() {
-      const current = app.playlists().find(item => item.id === detail?.id)?.trackIds || [];
+      const current = getPlaylistSig(detail?.id);
       if (originalOrder && current.length === originalOrder.length && current.every((id, index) => id === originalOrder[index])) return true;
       notify('播放列表已改变，请重新选择曲目。');
       return false;
@@ -80,7 +88,7 @@
     const items = [
       {
         label: '加入本地临时队列', icon: 'queue',
-        disabled: !app.localAvailable() || track.valid === false || track.supported === false,
+        disabled: !app.localAvailable() || !hasTrackId || track.valid === false || track.supported === false,
         run: async () => {
           const result = await invoke('queue:add', {trackIds: [track.id]});
           if (result) {
@@ -91,12 +99,13 @@
       },
       {
         label: '添加到播放列表', icon: 'playlist',
-        disabled: !writable || track.valid === false,
+        disabled: !writable || !hasTrackId || track.valid === false,
         run: () => choosePlaylist(track)
       }
     ];
     if (detail?.type === 'playlist') {
-      const list = app.playlists().find(item => item.id === detail.id), length = list?.trackIds?.length || 0;
+      const list = app.playlists().find(item => item.id === detail.id);
+      const length = Array.isArray(list?.items) ? list.items.length : (list?.trackIds?.length || 0);
       items.push(
         {
           label: '在原列表中上移', icon: 'up',
@@ -130,12 +139,13 @@
     items.push(
       {
         label: '查看技术规格', icon: 'status',
+        disabled: !hasTrackId,
         dividerBefore: detail?.type === 'playlist',
         run: () => extensions.drawer?.inspectTrack?.(track, anchor)
       },
       {
         label: '在音频实验室分析', icon: 'lab',
-        disabled: track.valid === false || track.supported === false,
+        disabled: !hasTrackId || track.valid === false || track.supported === false,
         run: () => {
           app.setView?.('lab');
           extensions.hifiLab?.analyzeTrack?.(track);
@@ -143,7 +153,7 @@
       },
       {
         label: '设为对比样本 A', icon: 'signal',
-        disabled: track.valid === false || track.supported === false,
+        disabled: !hasTrackId || track.valid === false || track.supported === false,
         run: () => {
           app.setView?.('lab');
           extensions.hifiLab?.assignTrackSample?.('a', track);
@@ -151,7 +161,7 @@
       },
       {
         label: '设为对比样本 B', icon: 'signal',
-        disabled: track.valid === false || track.supported === false,
+        disabled: !hasTrackId || track.valid === false || track.supported === false,
         run: () => {
           app.setView?.('lab');
           extensions.hifiLab?.assignTrackSample?.('b', track);
@@ -159,12 +169,12 @@
       },
       {
         label: '在文件夹中显示', icon: 'folder',
-        disabled: track.valid === false, dividerBefore: true,
+        disabled: !hasTrackId || track.valid === false, dividerBefore: true,
         run: async () => { await invoke('library:reveal', {id: track.id}); }
       },
       {
         label: '从曲目库移除', icon: 'trash', danger: true,
-        disabled: !writable,
+        disabled: !writable || !hasTrackId,
         run: () => confirmRemoveTrack(track)
       }
     );
@@ -259,6 +269,140 @@
     }));
     confirmation.append(actions); owner = setDialog('删除列表', confirmation);
   }
+  function formatEditionDisplay(tracksOrTrack) {
+    const list = Array.isArray(tracksOrTrack) ? tracksOrTrack : [tracksOrTrack];
+    for (const item of list) {
+      const ed = item?.editionDisplay;
+      if (!ed || typeof ed !== 'object') continue;
+      const parts = [ed.label, ed.country, ed.catalogNumber].map(v => clean(v, '')).filter(Boolean);
+      if (parts.length) return parts.join(' · ');
+    }
+    return '';
+  }
+  function formatDetailQualityNote(group) {
+    if (!Array.isArray(group) || !group.length) return '';
+    const issues = [];
+    if (!group.some(t => Boolean(app.coverUrl(t, 'large') || app.coverUrl(t)))) {
+      issues.push('缺封面');
+    } else {
+      let bestMinSide = null, bestPair = null;
+      for (const t of group) {
+        const w = Number(t?.coverWidth), h = Number(t?.coverHeight);
+        if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) {
+          const minSide = Math.min(w, h);
+          if (bestMinSide === null || minSide > bestMinSide) { bestMinSide = minSide; bestPair = `${w}×${h}`; }
+        }
+      }
+      if (bestMinSide !== null && bestMinSide < 500) issues.push(`封面偏小 (${bestPair})`);
+    }
+    if (!group.some(t => { const y = Number(t?.year); return Number.isFinite(y) && y > 1900 && y < 2200; })) issues.push('缺年份');
+    return issues.join(' · ');
+  }
+  function appendAlbumDetailMeta(copy, detailTracks) {
+    const editionText = formatEditionDisplay(detailTracks);
+    if (editionText) copy.append(titled(node('p', 'detail-edition', editionText), editionText));
+    const qualityNote = formatDetailQualityNote(detailTracks);
+    if (qualityNote) copy.append(node('p', 'detail-quality-note', qualityNote));
+  }
+  let m3u8ImportPending = false;
+  async function importM3U8() {
+    if (m3u8ImportPending) return null;
+    if (!app.libraryWritable()) { notify('当前为只读状态，不能更改。'); return null; }
+    m3u8ImportPending = true;
+    try {
+      const result = await invoke('playlist:importM3U8', {});
+      if (!result) return null;
+      if (result.library) updateLibrary(result.library);
+      const summary = result.summary || {};
+      const matched = Number(summary.matched) || 0;
+      const missing = Number(summary.missing) || 0;
+      const skipped = Number(summary.skipped) || 0;
+      const playlist = result.playlist;
+      const body = node('div');
+      const nameText = playlist?.name ? `「${clean(playlist.name, '未命名播放列表')}」` : '';
+      body.append(paragraph(`已导入播放列表${nameText}：已对应 ${matched} 首，失联 ${missing} 首${skipped ? `，忽略 ${skipped} 行` : ''}。`));
+      if (missing > 0) body.append(paragraph('失联条目保留原路径，不会修改音频文件；后续入库同路径曲目后可自动接回。'));
+      if (playlist?.id) {
+        body.append(button('打开播放列表', 'button primary', () => {
+          resetDialog();
+          app.setView('playlists');
+          app.openDetail({type: 'playlist', id: playlist.id, title: clean(playlist.name, '未命名播放列表'), subtitle: ''});
+        }));
+      }
+      setDialog('导入 M3U8 结果', body);
+      return result;
+    } finally { m3u8ImportPending = false; }
+  }
+  function renderQualityView(content, qv, {onBack, onFilter, onOpenAlbum, onRegisterRoving}) {
+    content.append(button('返回', 'back-button', onBack, 'back'));
+    const filterRow = node('div', 'quality-filter-bar');
+    filterRow.setAttribute('role', 'group');
+    filterRow.setAttribute('aria-label', '成色筛选');
+    const s = qv.summary || {missingCover: 0, smallCover: 0, missingYear: 0, measured: 0};
+    const filters = [
+      ['issues', '待整理'],
+      ['missing-cover', `缺封面${s.missingCover ? ` (${s.missingCover})` : ''}`],
+      ['small-cover', `封面偏小${s.smallCover ? ` (${s.smallCover})` : ''}`],
+      ['missing-year', `缺年份${s.missingYear ? ` (${s.missingYear})` : ''}`],
+      ['measured', `已有测量${s.measured ? ` (${s.measured})` : ''}`],
+      ['all', '全部']
+    ];
+    for (const [key, label] of filters) {
+      const pill = node('button', `facet-pill${qv.filter === key ? ' active' : ''}`, label);
+      pill.type = 'button';
+      pill.setAttribute('aria-pressed', String(qv.filter === key));
+      pill.addEventListener('click', () => { if (qv.filter !== key) onFilter(key); });
+      filterRow.append(pill);
+    }
+    content.append(filterRow);
+    if (qv.loading) { content.append(app.empty('正在读取成色信息', '仅读取已有曲库与本地缓存，不扫描音频。', 'status')); return; }
+    if (qv.error) { content.append(app.empty('无法读取成色信息', qv.error, 'status')); return; }
+    if (!qv.items.length) { content.append(app.empty('还没有可筛的问题', '', 'status')); return; }
+    const listEl = node('div', 'quality-list');
+    const issueLabel = {'missing-cover': '缺封面', 'small-cover': '封面偏小', 'missing-year': '缺年份'};
+    for (const item of qv.items) {
+      const row = node('div', 'list-row quality-row');
+      const name = clean(item.album || item.title, '未知专辑');
+      const artist = clean(item.artist, '未知艺术家');
+      const open = titled(node('button', 'list-open'), `${name} · ${artist}`);
+      open.type = 'button';
+      const art = node('span', 'list-icon');
+      const ref = item.sampleTrackId ? app.coverReference([item.sampleTrackId]) : {};
+      app.cover(art, ref.resolve?.() || item.coverThumbnailUrl || item.coverUrl || '', 'album', ref);
+      const copy = node('span', 'list-copy');
+      const reasons = (Array.isArray(item.issues) ? item.issues : []).map(code => (
+        code === 'small-cover' && Number(item.coverWidth) > 0 && Number(item.coverHeight) > 0
+          ? `封面偏小 (${item.coverWidth}×${item.coverHeight})`
+          : (issueLabel[code] || code)
+      ));
+      if (Number.isFinite(Number(item.lufs))) {
+        const tpPart = Number.isFinite(Number(item.truePeak)) ? ` / ${Number(item.truePeak).toFixed(1)} dBTP` : '';
+        reasons.push(`${Number(item.lufs).toFixed(1)} LUFS${tpPart}${item.stale ? '（已过期）' : ''}`);
+      } else if (item.isDsd) {
+        reasons.push('DSD · 未做 PCM 测量');
+      }
+      copy.append(node('strong', '', name), node('small', '', [artist, reasons.join(' · ') || '完整'].filter(Boolean).join(' · ')));
+      const chevron = icon('chevron');
+      chevron.setAttribute('class', 'icon list-chevron');
+      open.append(art, copy, chevron);
+      const targetKey = item.editionKey || `${item.album || ''}\u0000${item.artist || ''}`;
+      open.addEventListener('click', () => onOpenAlbum({type: 'album', key: targetKey, title: name, subtitle: artist}));
+      row.append(open);
+      listEl.append(row);
+      onRegisterRoving?.({key: `quality:${targetKey}`, controls: [open]});
+    }
+    content.append(listEl);
+  }
+  async function exportPlaylistM3U8(list) {
+    if (!list?.id) return null;
+    if (!app.libraryWritable()) { notify('当前为只读状态，不能更改。'); return null; }
+    const result = await invoke('playlist:exportM3U8', {playlistId: list.id});
+    if (!result || result.saved !== true) return result;
+    const total = Number(result.exportedCount) || 0;
+    const missing = Number(result.missingCount) || 0;
+    notify(`已导出 M3U8（共 ${total} 首${missing ? `，含 ${missing} 首失联` : ''}）。`);
+    return result;
+  }
   function openPlaylistMenu(id, anchor = null) {
     const list = app.playlists().find(item => item.id === id);
     if (!list) return;
@@ -266,7 +410,8 @@
     app.openContextMenu({
       title: clean(list.name, '未命名播放列表'),
       actions: [
-        {label: '重命名', icon: 'edit', disabled: !writable, run: () => playlistNameDialog(list)},
+        {label: '导出 M3U8…', icon: 'external', disabled: !writable, run: () => exportPlaylistM3U8(list)},
+        {label: '重命名', icon: 'edit', dividerBefore: true, disabled: !writable, run: () => playlistNameDialog(list)},
         {label: '删除列表', icon: 'trash', danger: true, disabled: !writable, run: () => confirmDeletePlaylist(list)}
       ],
       anchor
@@ -287,7 +432,8 @@
       const list = app.playlists().find(item => item.id === detail.id);
       if (list) {
         actions.push(
-          {label: '重命名', icon: 'edit', dividerBefore: true, disabled: !writable, run: () => playlistNameDialog(list)},
+          {label: '导出 M3U8…', icon: 'external', dividerBefore: true, disabled: !writable, run: () => exportPlaylistM3U8(list)},
+          {label: '重命名', icon: 'edit', disabled: !writable, run: () => playlistNameDialog(list)},
           {label: '删除列表', icon: 'trash', danger: true, disabled: !writable, run: () => confirmDeletePlaylist(list)}
         );
       }
@@ -853,13 +999,38 @@
   function createHifiPreferences(outputs, current) {
     const controls = [];
     const selected = outputs.selected, pcm = outputs.pcmPreferences;
+    function confirmFullScaleDsdDialog(mode) {
+      const body = node('div');
+      body.append(paragraph('当前设备音量或上限低于 100%。开启 DSD（DoP / 原生 ASIO）将绕过 PCM 数字音量与上限，以 100% 满幅直通输出到 DAC。请先调低功放或耳放音量。'));
+      const actions = node('div', 'dialog-actions');
+      actions.append(
+        button('取消（保留 PCM）', 'button', () => { void showAudioSettings('audio'); }),
+        button('确认满幅直通', 'button primary', async () => {
+          const ok = await invoke('audio:preferences', {dsdMode: mode, confirmFullScaleDsd: true});
+          if (ok) {
+            notify('已启用 DSD 直通。');
+            void showAudioSettings('audio');
+          }
+        })
+      );
+      body.append(actions);
+      setDialog('确认满幅 DSD 直通', body, {onBack: () => showAudioSettings('audio')});
+    }
     async function save(payload, target) {
       target.disabled = true;
       try {
-        if (await invoke('audio:preferences', payload, {isCurrent: current}) && current()) {
+        const res = await app.tryInvoke('audio:preferences', payload, {isCurrent: current, quiet: true});
+        if (!current()) return;
+        if (res.ok) {
           notify('已保存音频设置。');
           void showAudioSettings('audio');
+          return;
         }
+        if (res.code === 'DSD_FULL_SCALE_CONFIRMATION_REQUIRED' && payload?.dsdMode) {
+          confirmFullScaleDsdDialog(payload.dsdMode);
+          return;
+        }
+        if (!res.canceled) notify(res.error || '操作未完成，请稍后重试。', {tone: 'error'});
       } finally {if (current()) target.disabled = false;}
     }
     if (selected?.mode === 'wasapi-exclusive' && pcm && outputs.pcmProcessingSupported) {
@@ -1090,6 +1261,7 @@
       select.addEventListener('change', async () => {
         if (!select.value) return;
         select.disabled = true; outputGlass?.sync();
+        $('volume')?.setAttribute('aria-busy', 'true');
         try {
           const selected = await invoke('audio:select', {id: select.value}, {isCurrent: current});
           if (!current()) return;
@@ -1105,12 +1277,36 @@
           }
           select.value = confirmedId;
         } finally {
+          $('volume')?.removeAttribute('aria-busy');
           if (current()) { select.disabled = false; outputGlass?.sync(); }
         }
       });
       row.append(label, select);
       outputGlass = app.createGlassSelect?.(select, {align: 'right'});
       outputSection.append(row);
+      const limitValue = Number(outputs.volumeLimit ?? outputs.limit);
+      if (confirmedId && Number.isFinite(limitValue)) {
+        const canWrite = state.capabilities.persistUIState === true;
+        const limitRow = node('div', 'dialog-row'), limitLabel = node('label', '', '这台设备音量上限 (%)');
+        const limitInput = node('input');
+        limitLabel.htmlFor = 'outputVolumeLimit'; limitInput.id = limitLabel.htmlFor;
+        limitInput.type = 'number'; limitInput.min = '5'; limitInput.max = '100'; limitInput.step = '1';
+        limitInput.value = String(Math.round(Math.max(0.05, Math.min(1, limitValue)) * 100));
+        limitInput.disabled = !canWrite;
+        const saveLimit = button('保存上限', 'button', async () => {
+          const pct = Math.round(Number(limitInput.value));
+          if (!Number.isFinite(pct) || pct < 5 || pct > 100) { notify('请输入 5 到 100 之间的音量上限百分比。'); return; }
+          const rev = outputs.outputRevision;
+          const payload = {volumeLimit: {deviceId: confirmedId, limit: pct / 100, ...(Number.isSafeInteger(rev) ? {outputRevision: rev} : {})}};
+          if (await invoke('audio:preferences', payload, {isCurrent: current}) && current()) {
+            notify(`已保存设备音量上限（${pct}%）。`);
+            void showAudioSettings('audio');
+          }
+        });
+        saveLimit.disabled = !canWrite;
+        limitRow.append(limitLabel, limitInput, saveLimit);
+        outputSection.append(limitRow, paragraph('新设备默认音量 20%，上限 100%；设低于 100% 将熄灭 Bit-Perfect。'));
+      }
     } else outputSection.append(paragraph('无法读取输出设备'));
     if (outputs?.selected?.mode === 'wasapi-exclusive')
       outputSection.append(...createPrecisionPolicySetting(outputs, current));
@@ -1216,7 +1412,186 @@
     $('lyricsBody').style.setProperty('--lyric-line-height', String(clampNumber(lyric.lineHeight, 1, 3, 1.75)));
     if (state.immersive) { updateImmersiveTrack(); renderLyrics(); }
   }
+  function flashVolumeLimit(limit) {
+    const pct = Math.round(Math.max(0.05, Math.min(1, Number(limit) || 1)) * 100);
+    const control = $('volumeControl'), readout = $('volumeReadout'), hintText = `这台设备上限 ${pct}%`;
+    if (readout) readout.textContent = hintText;
+    if (control && !$('volume')?.disabled) {
+      control.classList.add('is-dragging');
+      if (volumeLimitHintTimer) clearTimeout(volumeLimitHintTimer);
+      volumeLimitHintTimer = setTimeout(() => {
+        volumeLimitHintTimer = null;
+        if (!readout || readout.textContent === hintText) app.syncVolumeReadout?.(false);
+      }, 1200);
+    }
+    notify(`这台设备音量上限 ${pct}%`);
+  }
+  async function setEndLatch(mode) {
+    if (state.capabilities.persistUIState !== true || state.player.readOnly === true) return null;
+    const p = state.player;
+    const payload = {
+      mode,
+      ...(Number.isSafeInteger(p.generation) && p.generation >= 0 ? {generation: p.generation} : {}),
+      ...(typeof p.playbackOccurrence === 'string' && /^[a-f0-9]{64}$/.test(p.playbackOccurrence) ? {playbackOccurrence: p.playbackOccurrence} : {})
+    };
+    const res = await app.tryInvoke('player:endLatch', payload, {quiet: true});
+    if (res.ok && res.value) { app.updatePlayer(res.value); return res.value; }
+    if (!res.canceled) notify(res.error || '没能设上播完即停', {tone: 'error'});
+    return null;
+  }
+  function syncOrderLatchMenu(menu, trigger, closeMenu) {
+    if (!menu) return;
+    for (const old of Array.from(menu.querySelectorAll('[data-latch-node="true"]'))) old.remove();
+    const player = state.player, latch = player.endLatch;
+    const armed = player.source === 'local' && latch?.state === 'armed' && (latch.mode === 'track' || latch.mode === 'album');
+    if (trigger && armed) {
+      trigger.classList.add('is-active');
+      const base = trigger.dataset.tooltip || '播放顺序';
+      const suffix = latch.mode === 'album' ? '播完这张' : '播完这首';
+      if (!base.includes(suffix)) {
+        const nextTip = `${base} · ${suffix}`;
+        app.setTooltip?.(trigger, nextTip);
+        trigger.setAttribute('aria-label', nextTip);
+      }
+    }
+    if (state.capabilities.persistUIState !== true || player.readOnly === true) return;
+    const divider = node('div', 'ctx-divider');
+    divider.setAttribute('role', 'separator');
+    divider.dataset.latchNode = 'true';
+    menu.append(divider);
+    const entries = [
+      {mode: 'track', label: '播完这首后停止', iconName: 'pause', disabled: latch?.canArmTrack !== true, selected: armed && latch.mode === 'track'},
+      {mode: 'album', label: '播完这张专辑后停止', iconName: 'album', disabled: latch?.canArmAlbum !== true, selected: armed && latch.mode === 'album'}
+    ];
+    if (armed) entries.push({mode: 'off', label: '取消播完即停', iconName: 'close', disabled: false, selected: false});
+    for (const item of entries) {
+      const opt = node('button', `order-option${item.selected ? ' selected' : ''}`);
+      opt.type = 'button';
+      opt.setAttribute('role', 'option');
+      opt.setAttribute('aria-selected', String(item.selected));
+      opt.dataset.latchNode = 'true';
+      opt.dataset.latchMode = item.mode;
+      opt.disabled = item.disabled;
+      opt.append(icon(item.iconName), node('span', 'order-option-label', item.label), node('span', 'order-option-check'));
+      opt.addEventListener('click', () => {
+        closeMenu?.();
+        void setEndLatch(item.selected ? 'off' : item.mode);
+      });
+      menu.append(opt);
+    }
+  }
+  async function resumeFromBookmark() {
+    const bm = state.resumeBookmark;
+    if (resumePending || !bm || !Number.isSafeInteger(bm.revision) || bm.revision < 1) return null;
+    resumePending = true;
+    try {
+      const res = await app.tryInvoke('player:resumeBookmark', {bookmarkRevision: bm.revision}, {quiet: true});
+      if (res.ok && res.value) {
+        app.actions.clearResumeBookmark?.();
+        app.updatePlayer(res.value);
+        return res.value;
+      }
+      if (res.code === 'STILL_BOOKMARK_CHANGED') {
+        app.actions.clearResumeBookmark?.();
+        notify('续听书签已失效，请重新选择曲目播放。');
+        syncFooterAndListeningExtras(state.player, state.player);
+      } else if (!res.canceled) {
+        notify(res.error || '无法从上次位置续听。', {tone: 'error'});
+      }
+      return null;
+    } finally { resumePending = false; }
+  }
+  function setNowSourceBadge(text) {
+    const el = $('nowSource');
+    if (!el) return;
+    if (text) {
+      if (el.textContent !== text) el.textContent = text;
+      if (el.style.display !== 'block') {
+        el.style.display = 'block';
+        el.style.fontSize = '10px';
+        el.style.lineHeight = '1.2';
+        el.style.color = 'var(--faint)';
+      }
+    } else if (el.style.display) {
+      el.style.display = '';
+      el.style.fontSize = '';
+      el.style.lineHeight = '';
+      el.style.color = '';
+    }
+  }
+  function clearBookmarkGhost(player) {
+    bookmarkRendered = false;
+    $('playerFooter')?.classList.add('is-idle');
+    $('nowTitle').textContent = 'STILL';
+    $('nowTitle').title = '';
+    $('nowTitle').disabled = true;
+    $('nowArtist').textContent = player?.available === true ? '' : '来源未连接';
+    $('nowArtist').title = $('nowArtist').textContent;
+    app.cover($('miniCover'), '', 'music');
+    $('seek').max = '0'; $('seek').value = '0'; $('seek').disabled = true;
+    $('waveSeek')?.classList.add('disabled');
+    $('elapsed').textContent = '0:00';
+    app.paintDuration?.(0, 0);
+    app.paintRange?.($('seek'));
+    if ($('toggle')) $('toggle').disabled = player?.available !== true || !app.localAvailable();
+  }
+  function syncFooterAndListeningExtras(player, previous = {}) {
+    const track = currentTrack(), bm = !track ? state.resumeBookmark : null;
+    const latch = player?.endLatch;
+    const armed = player?.source === 'local' && latch?.state === 'armed' && (latch.mode === 'track' || latch.mode === 'album');
+    const latchText = armed ? (latch.mode === 'album' ? '播完这张' : '播完这首') : '';
+    if (bm) {
+      bookmarkRendered = true;
+      const bmTrack = app.getTrack(bm.trackId);
+      const bmDur = Math.max(0, Number(bm.duration) || Number(bmTrack?.duration) || 0);
+      const bmPos = Math.max(0, Math.min(Number(bm.position) || 0, bmDur || Number(bm.position) || 0));
+      $('playerFooter')?.classList.remove('is-idle');
+      const bmTitle = clean(bm.title || bmTrack?.title, '未知标题');
+      $('nowTitle').textContent = bmTitle;
+      $('nowTitle').title = bmTitle;
+      $('nowTitle').disabled = false;
+      $('nowArtist').textContent = clean(bm.artist || bmTrack?.artist, '');
+      $('nowArtist').title = $('nowArtist').textContent;
+      const artUrl = app.coverUrl(bmTrack) || bm.coverThumbnailUrl || bm.coverUrl || '';
+      app.cover($('miniCover'), artUrl, 'music', bmTrack ? app.coverReference([bmTrack.id]) : {});
+      $('seek').max = String(bmDur);
+      $('seek').value = String(bmPos);
+      $('seek').disabled = true;
+      $('seek').title = '开始播放后才能拖动';
+      $('waveSeek')?.classList.add('disabled');
+      $('elapsed').textContent = time(bmPos);
+      app.paintDuration?.(bmPos, bmDur);
+      app.paintRange?.($('seek'));
+      setNowSourceBadge('上次听到这里');
+      const ls = $('listeningState');
+      if (ls) { ls.textContent = '上次听到这里'; ls.hidden = false; }
+    } else {
+      if (bookmarkRendered && !track) clearBookmarkGhost(player);
+      else if (track) bookmarkRendered = false;
+      if (armed) {
+        setNowSourceBadge(latchText);
+        const ls = $('listeningState');
+        if (ls) { ls.textContent = latchText; ls.hidden = false; }
+      } else {
+        setNowSourceBadge('');
+        const ls = $('listeningState');
+        if (ls && !ls.hidden) ls.hidden = true;
+      }
+    }
+    if (previous?.endLatch?.state !== 'error' && latch?.state === 'error') {
+      notify(latch.error || '已停播，独占释放未确认', {tone: 'error'});
+    }
+    if (Number.isSafeInteger(previous?.outputRevision) && Number.isSafeInteger(player?.outputRevision) &&
+        previous.outputRevision !== player.outputRevision && player.volumeClamped === true &&
+        Number.isFinite(player.volumeLimit) && player.volumeLimit < 1) {
+      flashVolumeLimit(player.volumeLimit);
+    }
+  }
   function libraryChanged() {
+    if (state.resumeBookmark?.trackId && !app.getTrack(state.resumeBookmark.trackId)) {
+      app.actions.clearResumeBookmark?.();
+      syncFooterAndListeningExtras(state.player, state.player);
+    }
     if (state.immersive) updateImmersiveTrack();
   }
   function updateTimingControls() {
@@ -1279,6 +1654,7 @@
   function playerChanged(player, previous = {}) {
     refreshAudioSettings?.();
     updateLyricActionAvailability();
+    syncFooterAndListeningExtras(player, previous);
     anchorPosition = Math.max(0, Number(player.position) || 0); anchorTime = now();
     const id = currentTrackId();
     const identityChanged = app.browseTrackKey(previous) !== app.browseTrackKey(player) || previous.generation !== player.generation;
@@ -1327,10 +1703,11 @@
     return [codec, pcm].filter(Boolean).join(' · ');
   }
   function updateImmersiveTrack() {
-    const track = currentTrack();
-    $('immersiveTitle').textContent = track ? clean(track.title, '未知标题') : '没有正在播放的音乐';
+    const track = currentTrack(), bm = !track ? state.resumeBookmark : null;
+    const displayTrack = track || (bm ? (app.getTrack(bm.trackId) || bm) : null);
+    $('immersiveTitle').textContent = displayTrack ? clean(displayTrack.title, '未知标题') : '没有正在播放的音乐';
     $('immersiveTitle').title = $('immersiveTitle').textContent;
-    $('immersiveArtist').textContent = track ? clean(track.artist, '未知艺术家') : '选择一首曲目开始聆听';
+    $('immersiveArtist').textContent = displayTrack ? clean(displayTrack.artist, '未知艺术家') : '选择一首曲目开始聆听';
     $('immersiveArtist').title = $('immersiveArtist').textContent;
     const specsNode = $('immersiveSpecs');
     if (specsNode) {
@@ -1340,7 +1717,7 @@
     }
     $('lyricsFixture').hidden = state.player.simulatedUIFixture !== true;
     $('lyricsFixture').textContent = state.player.simulatedUIFixture === true ? clean(state.player.fixtureLabel, '测试歌词 / 非真实匹配') : '';
-    const identity = `${state.player.source || state.player.lastSource || ''}:${state.player.currentTrackId || track?.id || ''}`;
+    const identity = `${state.player.source || state.player.lastSource || ''}:${state.player.currentTrackId || displayTrack?.id || bm?.trackId || ''}`;
     if (lastImmersiveTextIdentity !== null && identity !== lastImmersiveTextIdentity && state.immersive && !motionReduced()) {
       cancelTextMotion();
       for (const el of [$('immersiveTitle'), $('immersiveArtist')]) {
@@ -1356,7 +1733,7 @@
       }
     }
     lastImmersiveTextIdentity = identity;
-    const art = app.coverUrl(track, 'large');
+    const art = app.coverUrl(displayTrack, 'large') || bm?.coverUrl || bm?.coverThumbnailUrl || '';
     if (art !== lastArt || identity !== lastArtTrack) {
       const turn = lastArtTrack !== null && identity !== lastArtTrack;
       const direction = turn ? (app.consumeTrackDirection?.() || 1) : 1;
@@ -1847,6 +2224,7 @@
     refreshAudioSettings = null;
     cachedLocalOutputLabel = '';
     lastSourceOutputName = '';
+    if (volumeLimitHintTimer) { clearTimeout(volumeLimitHintTimer); volumeLimitHintTimer = null; }
     lifecycleController?.abort();
     stopLyricSchedule();
     clearContextTimer();
@@ -1856,6 +2234,6 @@
     reducedMotionMedia?.removeEventListener?.('change', motionPreferenceChanged);
     document.removeEventListener?.('visibilitychange', onVisibilityChange);
   }
-  return Object.freeze({trackActions, playlistActions, openTrackMenu, openPlaylistMenu, openCollectionMenu, openMultiTrackMenu, choosePlaylistForTracks, confirmRemoveTracks, addTracksToQueue, showQueue, showAudioSettings, getAudioOutputLabel, playerChanged, settingsChanged, libraryChanged, enterImmersive, leaveImmersive, openLyrics, layoutChanged, stashSettingsControls, registerSettingsSection, dispose});
+  return Object.freeze({trackActions, playlistActions, openTrackMenu, openPlaylistMenu, openCollectionMenu, openMultiTrackMenu, choosePlaylistForTracks, confirmRemoveTracks, addTracksToQueue, importM3U8, renderQualityView, appendAlbumDetailMeta, formatEditionDisplay, flashVolumeLimit, setEndLatch, syncOrderLatchMenu, resumeFromBookmark, showQueue, showAudioSettings, getAudioOutputLabel, playerChanged, settingsChanged, libraryChanged, enterImmersive, leaveImmersive, openLyrics, layoutChanged, stashSettingsControls, registerSettingsSection, dispose});
   }});
 })();

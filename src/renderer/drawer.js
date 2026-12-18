@@ -76,7 +76,8 @@
       };
     }
 
-    const unmodifiedSamples = Boolean(submitted && unityGain && noDither && !srcApplied && !loudnessApplied);
+    const limitCapped = Number.isFinite(player.volumeLimit) && player.volumeLimit < 1;
+    const unmodifiedSamples = Boolean(submitted && unityGain && noDither && !srcApplied && !loudnessApplied && !limitCapped);
 
     if (isExclusive && unmodifiedSamples) {
       const shortMode = mode === 'wasapi-exclusive' ? '独占' : modeLabel;
@@ -101,6 +102,8 @@
               ? `${pctFmt.format(submission.gainFirst)} → ${pctFmt.format(submission.gainLast)}`
               : pctFmt.format(submission.gainLast)
         );
+      } else if (limitCapped) {
+        dspTags.push(`上限 ${Math.round(player.volumeLimit * 100)}%`);
       }
       if (submission && !noDither) dspTags.push('TPDF');
       return {
@@ -132,6 +135,7 @@
     let refreshToken = 0;
     let returnFocus = null;
     let liveLyricText = '';
+    let healthDetailsOpen = false;
 
     function drawerEl() { return $('stillDrawer'); }
     function bodyEl() { return $('drawerBody'); }
@@ -151,6 +155,7 @@
     function close(restore = false) {
       if (!open) return;
       open = false;
+      healthDetailsOpen = false;
       refreshToken++;
       const el = drawerEl();
       if (el) el.hidden = true;
@@ -186,6 +191,42 @@
       const stored = app.getTrack(player.currentTrackId);
       if (stored && player.currentTrack) return {...player.currentTrack, ...stored};
       return stored || player.currentTrack || null;
+    }
+
+    function renderOutputHealthSection(health) {
+      if (!health || typeof health !== 'object') return null;
+      const isCounter = v => typeof v === 'string' && /^\d+$/.test(v);
+      const isNonZero = v => isCounter(v) && v !== '0';
+      const fmtCounter = v => (isCounter(v) ? v : '未报告');
+      const statusMap = {playing: '播放中', paused: '已暂停', stopped: '上次播放（已停播）', unavailable: '不可用'};
+      const stateMap = {priming: '预填中', running: '运行中', draining: '排空中', stopped: '已停止'};
+      const wasapiMap = {event: 'Event', push: 'Push'};
+      let summaryText = '输出健康';
+      if (isNonZero(health.xrunCount)) summaryText = `输出健康 · 欠载 ${health.xrunCount}`;
+      else if (isNonZero(health.driverTimeouts)) summaryText = `输出健康 · 超时 ${health.driverTimeouts}`;
+      else if (isNonZero(health.unexpectedZeroFillFrames)) summaryText = '输出健康 · 异常补零';
+      else if (health.stale === true) summaryText = '输出健康 · 已切换设备';
+
+      const details = node('details', 'diagnostics');
+      details.dataset.outputHealth = 'true';
+      details.open = healthDetailsOpen;
+      details.addEventListener('toggle', () => { healthDetailsOpen = Boolean(details.open); });
+      details.append(node('summary', '', summaryText));
+
+      const dl = node('dl', 'detail-grid');
+      const addRow = (k, v) => { dl.append(node('dt', '', k), node('dd', '', v)); };
+      const statusText = `${statusMap[health.status] || '未报告'}${health.stale === true ? ' · 设备已切换（历史快照）' : ''}`;
+      const modeBase = MODE_LABELS[health.mode] || health.mode || '未报告';
+      const modeText = health.wasapiMode && wasapiMap[health.wasapiMode] ? `${modeBase} · ${wasapiMap[health.wasapiMode]}` : modeBase;
+      addRow('状态', statusText);
+      addRow('输出模式', modeText);
+      addRow('供给状态', stateMap[health.state] || '未报告');
+      addRow('已提交帧', fmtCounter(health.submittedFrames));
+      addRow('非预期补零帧', fmtCounter(health.unexpectedZeroFillFrames));
+      addRow('欠载次数 (xrun)', fmtCounter(health.xrunCount));
+      addRow('驱动超时', fmtCounter(health.driverTimeouts));
+      details.append(dl);
+      return details;
     }
 
     function renderSignalNode(title, value, sub, tag = '', stateName = 'default') {
@@ -297,6 +338,11 @@
       } else if (isPlayingLocal) {
         volText = Number.isFinite(player.volume) ? `${Math.round(player.volume * 100)}%` : '系统';
       }
+      if (!transport && Number.isFinite(player.volumeLimit) && player.volumeLimit < 1) {
+        const limitNote = `设备上限 ${Math.round(player.volumeLimit * 100)}%（Bit-Perfect 熄灭）`;
+        volSub = volSub ? `${volSub} · ${limitNote}` : limitNote;
+        if (volState === 'bitperfect') volState = 'src';
+      }
       chain.append(renderSignalNode('音量', volText, volSub, volTag, volState));
 
       // 5. Driver Endpoint Submission
@@ -326,6 +372,9 @@
       }
       chain.append(renderSignalNode('端点', endText, endSub, endTag, endState));
       body.append(chain);
+
+      const healthSection = renderOutputHealthSection(player.outputHealth);
+      if (healthSection) body.append(healthSection);
 
       const actions = node('div', 'drawer-footer-actions');
       actions.append(

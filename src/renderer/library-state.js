@@ -5,7 +5,7 @@
   const integer = value => Number.isSafeInteger(value) && value >= 0;
   const validId = value => typeof value === 'string' && value.length > 0;
   const record = value => value && typeof value === 'object' && !Array.isArray(value);
-  const visibleFields = ['title', 'artist', 'album', 'albumArtist', 'duration', 'discNumber', 'trackNumber', 'year', 'valid', 'supported', 'path', 'subsong'];
+  const visibleFields = ['title', 'artist', 'album', 'albumArtist', 'duration', 'discNumber', 'trackNumber', 'year', 'valid', 'supported', 'path', 'subsong', 'editionKey', 'editionAmbiguous', 'coverWidth', 'coverHeight'];
   function cursor(value) { return record(value) && validId(value.streamId) && value.streamId.length <= 128 && integer(value.sequence) ? {streamId: value.streamId, sequence: value.sequence} : null; }
   function eventIdentity(value) {
     if (typeof value !== 'string') return null;
@@ -17,7 +17,11 @@
     let value = {tracks: [], playlists: [], folders: []}, initialized = false, byId = new Map(), positions = new Map();
     let cursors = {library: null, metadata: null}, rejected = {library: null, metadata: null}, pending = [], syncing = null, needsSync = false, disposed = false, installFailure = null;
     const revision = () => integer(value.revision) ? value.revision : null;
-    const copyLists = lists => lists.map(list => ({...list, ...(Array.isArray(list.trackIds) ? {trackIds: [...list.trackIds]} : {})}));
+    const copyLists = lists => lists.map(list => ({
+      ...list,
+      ...(Array.isArray(list.trackIds) ? {trackIds: [...list.trackIds]} : {}),
+      ...(Array.isArray(list.items) ? {items: list.items.map(item => (record(item) ? {...item} : item))} : {})
+    }));
     function publish(change) { onChange(value, change); }
     function install(snapshot, authoritative = false) {
       installFailure = 'invalid';

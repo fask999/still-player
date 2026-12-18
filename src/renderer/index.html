@@ -90,7 +90,6 @@
           <button class="nav-item" data-view="library" title="曲目"><span>曲目</span></button>
           <button class="nav-item" data-view="artists" title="艺术家"><svg class="icon"><use href="#i-artist"/></svg><span>艺术家</span></button>
           <button class="nav-item" data-view="playlists" title="列表"><svg class="icon"><use href="#i-playlist"/></svg><span>列表</span></button>
-          <button class="nav-item" data-view="lab" title="音频实验室"><svg class="icon"><use href="#i-lab"/></svg><span>实验室</span></button>
         </nav>
         <div class="breadcrumb" hidden><span id="breadcrumbSource">本地音乐</span><span class="crumb-divider">/</span><span id="breadcrumbCurrent">专辑</span></div>
         <div class="top-actions" id="localTopActions">
@@ -101,9 +100,8 @@
             <button type="button" class="search-kbd" id="commandTrigger" aria-label="打开命令面板" hidden></button>
           </div>
           <div class="import-menu-wrap">
-            <button type="button" class="icon-button top-import-btn" id="topImportButton" aria-label="导入音乐" data-tooltip="导入音乐" data-tooltip-pos="bottom" data-tooltip-align="right"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+            <button type="button" class="icon-button top-import-btn" id="topImportButton" aria-label="导入与曲库" data-tooltip="导入与曲库" data-tooltip-pos="bottom" data-tooltip-align="right"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
           </div>
-          <button type="button" class="icon-button" id="refreshButton" aria-label="刷新音乐库" data-tooltip="刷新音乐库" data-tooltip-pos="bottom" data-tooltip-align="right"><svg class="icon"><use href="#i-refresh"/></svg></button>
           <button type="button" class="icon-button settings-trigger" id="audioButton" aria-label="音频与设置" data-tooltip="音频与设置" data-tooltip-pos="bottom" data-tooltip-align="right"><svg class="icon"><use href="#i-settings"/></svg><span class="rail-badge" id="sleepTimerBadge" hidden aria-hidden="true"></span></button>
         </div>
       </header>
@@ -221,7 +219,6 @@
         <button type="button" id="signalPathPill" class="icon-button footer-tool signal-led-btn" data-quality="idle" aria-label="查看实时音频信号路径" data-tooltip-pos="top" data-tooltip-align="right" hidden><span class="signal-led" id="signalPathLed" aria-hidden="true"></span><span class="signal-pill-label" id="signalPathLabel" hidden></span></button>
         <div class="playback-order" id="playbackOrderWrap"><button type="button" class="order-trigger" id="orderTrigger" aria-haspopup="listbox" aria-expanded="false" aria-controls="orderMenu" aria-label="播放顺序" data-tooltip="播放顺序" data-tooltip-pos="top" data-tooltip-align="right" disabled><svg class="icon" aria-hidden="true"><use id="orderIcon" href="#i-order-default"/></svg><span class="order-dot" aria-hidden="true"></span></button><div class="order-menu" id="orderMenu" role="listbox" aria-label="选择播放顺序" hidden></div><select id="playbackOrder" class="order-native-select" aria-label="播放顺序" aria-hidden="true" title="播放顺序" tabindex="-1" disabled><option>播放顺序</option></select></div>
         <button type="button" class="icon-button footer-tool" id="footerQueueButton" aria-label="播放队列" data-tooltip="播放队列" data-tooltip-pos="top" data-tooltip-align="right"><svg class="icon" aria-hidden="true"><use href="#i-queue"/></svg></button>
-        <button type="button" class="icon-button footer-tool" id="footerAudioOutput" aria-label="音频输出与设置" data-tooltip="音频输出" data-tooltip-pos="top" data-tooltip-align="right"><svg class="icon" aria-hidden="true"><use href="#i-output"/></svg></button>
         <div class="volume-control" id="volumeControl"><button type="button" class="icon-button volume-mute" id="volumeMute" aria-label="静音" data-tooltip="静音" data-tooltip-pos="top" data-tooltip-align="right" disabled><svg class="icon volume-icon" aria-hidden="true"><use id="volumeIcon" href="#i-volume"/></svg></button><input id="volume" type="range" min="0" max="1" step="0.01" value="0" aria-label="音量" disabled><span class="volume-bitperfect-dot" id="volumeBitPerfectDot" hidden title="100% 比特精确数字直通"></span><span class="volume-readout" id="volumeReadout" aria-hidden="true"></span></div>
       </div>
     </footer>

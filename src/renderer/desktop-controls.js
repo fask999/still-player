@@ -1,6 +1,6 @@
 'use strict';
 (() => {
-  const defaults = {preventSleep: true, systemMediaControls: true, globalShortcutsEnabled: false,
+  const defaults = {preventSleep: true, systemMediaControls: true, closeToTray: false, globalShortcutsEnabled: false,
     hotkeyToggle: '', hotkeyPrevious: '', hotkeyNext: '', hotkeyShowWindow: ''};
   const actions = [
     ['toggle', 'hotkeyToggle', '播放／暂停'], ['previous', 'hotkeyPrevious', '上一首'],
@@ -10,6 +10,7 @@
     completed: '定时停止已完成。', cancelled: '定时停止已取消。', error: '定时停止未完成。'};
   const powerMessages = {active: '播放时防止系统睡眠已生效。', idle: '等待播放。', disabled: '已关闭。', unavailable: '当前不可用。'};
   const mediaMessages = {disabled: '已关闭。', idle: '等待播放。', starting: '正在准备。', ready: '已就绪。', unavailable: '当前不可用。', failed: '未能启用。'};
+  const trayMessages = {active: '托盘图标已驻留。', enabled: '关闭窗口时将最小化到系统托盘。', disabled: '关闭窗口将直接退出。', unavailable: '仅 Windows 可用。'};
   function element(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -196,6 +197,9 @@
       const powerStatus = element('p', 'desktop-controls__status'); power.wrap.append(powerStatus); content.append(power.wrap);
       const media = switchControl('Windows 媒体卡片和媒体键', '', 'systemMediaControls');
       const mediaStatus = element('p', 'desktop-controls__status'); media.wrap.append(mediaStatus); content.append(media.wrap);
+      const trayHost = element('div'); content.append(trayHost);
+      const tray = switchControl('关闭窗口时最小化到托盘', '', 'closeToTray');
+      const trayStatus = element('p', 'desktop-controls__status'); tray.wrap.append(trayStatus);
       const timer = element('div', 'desktop-controls__group');
       timer.append(element('h4', '', '定时停止'));
       const timerRow = element('div', 'desktop-controls__timer-row');
@@ -255,7 +259,7 @@
       }
       content.append(shortcuts);
       const feedbackNode = element('p', 'desktop-controls__feedback'); feedbackNode.setAttribute('role', 'alert'); panel.append(feedbackNode);
-      return {panel, content, availability, power, powerStatus, media, mediaStatus, preset, presetGlass, minutes, start, cancel, timerStatus, enable, shortcutRows, feedbackNode};
+      return {panel, content, availability, power, powerStatus, media, mediaStatus, trayHost, tray, trayStatus, preset, presetGlass, minutes, start, cancel, timerStatus, enable, shortcutRows, feedbackNode};
     }
     function renderTimer() {
       if (!current(generation) || !view || !state) return;
@@ -273,7 +277,16 @@
       const writable = state?.available === true && state.readOnly !== true && !pending;
       view.availability.textContent = !state ? '正在读取桌面控制状态…' : !state.available ? '桌面控制当前不可用。' : state.readOnly ? '当前为只读状态，不能更改桌面控制。' : '';
       view.content.hidden = !state?.available;
-      view.power.input.checked = !!prefs.preventSleep; view.media.input.checked = !!prefs.systemMediaControls; view.enable.input.checked = !!prefs.globalShortcutsEnabled;
+      view.power.input.checked = !!prefs.preventSleep; view.media.input.checked = !!prefs.systemMediaControls; view.tray.input.checked = !!prefs.closeToTray; view.enable.input.checked = !!prefs.globalShortcutsEnabled;
+      const traySupported = state?.tray?.supported === true || state?.traySupported === true;
+      if (traySupported) {
+        if (view.tray.wrap.parentElement !== view.trayHost) view.trayHost.append(view.tray.wrap);
+        view.tray.input.disabled = !writable;
+        const trayState = state?.tray?.active ? 'active' : state?.tray?.enabled ? 'enabled' : 'disabled';
+        view.trayStatus.textContent = trayMessages[trayState] || '';
+      } else if (view.tray.wrap.parentElement) {
+        view.tray.wrap.remove();
+      }
       for (const input of [view.power.input, view.media.input, view.enable.input, view.preset, view.minutes, view.start]) input.disabled = !writable;
       view.presetGlass?.sync?.();
       view.cancel.disabled = !writable || !['armed', 'firing'].includes(state?.sleepTimer?.status);

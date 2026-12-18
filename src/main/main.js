@@ -11,11 +11,13 @@ const {createRuntimeLog, installRuntimeFailureHandlers, safeRuntimeErrorCode} = 
 const {createRuntimePoll, comparablePlayer, comparableSources} = require('./runtime-poll');
 const {createShutdownCoverGc, retainedPlayerCoverUrls} = require('./shutdown-cover-gc');
 const {createSettingsService} = require('./settings');
+const {createResumeBookmark} = require('./resume-bookmark');
 const {createPlaybackCoordinator} = require('./playback-coordinator');
 const {emptySpectrum} = require('./empty-spectrum');
-const {createMediaFileReader} = require('./media-file-safety');
+const {createMediaFileReader, isWithin} = require('./media-file-safety');
 const {COVER_LIMITS} = require('./local-covers');
 const {createHifiAnalysis} = require('./hifi-analysis');
+const {createAnalysisStore} = require('./analysis-store');
 const {createNativeCoverTransform} = require('./native-cover-transform');
 const {createDesktopIntegration, desktopWindowOptions} = require('./desktop-integration');
 const {createDesktopArtworkReader} = require('./desktop-artwork');
@@ -131,7 +133,7 @@ async function run({runtimeBoundary} = {}) {
     return caughtFailureWork;
   };
   try {
-  const {app, BrowserWindow, ipcMain, protocol, net, session, dialog, shell, Menu, screen, nativeTheme, nativeImage, powerSaveBlocker, globalShortcut} = require('electron');
+  const {app, BrowserWindow, ipcMain, protocol, net, session, dialog, shell, Menu, Tray, screen, nativeTheme, nativeImage, powerSaveBlocker, globalShortcut} = require('electron');
   runtimeApp = app;
   registerApplicationSchemes(protocol);
   const root = path.resolve(__dirname, '../..');
@@ -145,14 +147,21 @@ async function run({runtimeBoundary} = {}) {
       localAppData: process.env.LOCALAPPDATA, dataOverride: process.env.STILL_DATA_DIR}) : null;
   }
   const dataDir = appDataDirectory({publicDataDir: publicPaths?.dataDir, runtimeRoot});
+  const smokeMode = process.env.STILL_SMOKE_TEST === '1';
+  if (smokeMode) {
+    const normalDir = appDataDirectory({runtimeRoot, env: {...process.env, STILL_DATA_DIR: ''},
+      publicDataDir: publicInstallation ? path.join(process.env.LOCALAPPDATA, 'STILL') : undefined});
+    if (!path.isAbsolute(process.env.STILL_DATA_DIR || '') || isWithin(normalDir, dataDir)) {
+      throw new Error('只读检查必须指定独立的绝对 STILL_DATA_DIR。');
+    }
+  }
   if (publicInstallation) {await assertPublicDataPaths(dataDir); assertActive();}
   // Keep Chromium cache and user preferences portable too.
-  await fs.mkdir(path.join(dataDir, 'electron', 'session'), {recursive: true}); assertActive();
+  if (!smokeMode) {await fs.mkdir(path.join(dataDir, 'electron', 'session'), {recursive: true}); assertActive();}
   if (publicInstallation) {await assertPublicDataPaths(dataDir); assertActive();}
-  app.setPath('userData', path.join(dataDir, 'electron'));
-  app.setPath('sessionData', path.join(dataDir, 'electron', 'session'));
+  app.setPath('userData', smokeMode ? dataDir : path.join(dataDir, 'electron'));
+  app.setPath('sessionData', smokeMode ? dataDir : path.join(dataDir, 'electron', 'session'));
   if (!app.requestSingleInstanceLock()) {runtimeLog.record('single-instance', {level: 'error'}); failures.dispose(); app.exit(process.env.STILL_SMOKE_TEST === '1' ? 1 : 0); return;}
-  const smokeMode = process.env.STILL_SMOKE_TEST === '1';
   const metadataStreamUUID = randomUUID(); let metadataSequence = 0;
   let lastState = null, lastSources = null, libraryView = null, invalidatePlaybackContext = () => {};
   let emittedGeneration = -1, emittedRevision = -1, cachedPlayer = null;
@@ -194,8 +203,8 @@ async function run({runtimeBoundary} = {}) {
   const closePublicFetch = publicNetwork.close;
   fatalServices.push(closePublicFetch);
   nativeTheme.themeSource = 'dark';
-  await fs.mkdir(dataDir, {recursive: true}); assertActive();
-  settings = createSettingsService({dataDir});
+  if (!smokeMode) {await fs.mkdir(dataDir, {recursive: true}); assertActive();}
+  settings = createSettingsService({dataDir, persistUIState: !smokeMode});
   await settings.initialize(); assertActive();
   const {createLibraryService} = require('./library');
   const {createGStreamerService} = require('./gstreamer');
@@ -207,20 +216,28 @@ async function run({runtimeBoundary} = {}) {
   const decorateLibrarySnapshot = value => ({...value, tracks: value.tracks.map(decorateLibraryTrack),
     eventCursors: {...value.eventCursors, metadata: {streamId: metadataStreamUUID, sequence: metadataSequence}}});
   libraryView = createLibraryView();
-  const library = createLibraryService({dataDir, coverTransform: createNativeCoverTransform(nativeImage),
+  const resumeBookmark = smokeMode ? null : createResumeBookmark({dataDir, persistUIState: true,
+    onError: code => runtimeLog.record('resume-bookmark', {code, level: 'error'})});
+  const analysisStore = createAnalysisStore({dataDir, persistUIState: !smokeMode, record: (event, details) => runtimeLog.record(event, details)});
+  fatalServices.push(() => analysisStore.close());
+  const library = createLibraryService({dataDir, analysisStore, persistUIState: !smokeMode, coverTransform: createNativeCoverTransform(nativeImage),
     gstreamerCue: true, returnDeltas: true, onDelta: delta => {
     if (!libraryView.apply(delta)) return;
-    if (delta.removedTrackIds?.length) metadataCovers?.forgetTracks(delta.removedTrackIds);
+    if (delta.removedTrackIds?.length) {
+      metadataCovers?.forgetTracks(delta.removedTrackIds);
+      local?.discardRemovedTracks(delta.removedTrackIds);
+    }
     emit('library', {...delta, tracks: delta.tracks.map(decorateLibraryTrack)});
   }, dialog, shell});
   fatalServices.push(() => library.close());
   const shutdownCoverGc = createShutdownCoverGc({library, record: (event, details) => runtimeLog.record(event, details)});
   cancelCoverCollection = shutdownCoverGc.cancel;
   const nativeRuntime = gstreamerRuntime({appRoot: root, dataDir});
-  const hifiAnalysis = createHifiAnalysis(nativeRuntime);
+  const hifiAnalysis = createHifiAnalysis({...nativeRuntime, analysisStore});
   let abxPreview;
-  local = createGStreamerService({dataDir, ...nativeRuntime, analysis: hifiAnalysis,
+  local = createGStreamerService({dataDir, ...nativeRuntime, analysis: hifiAnalysis, resumeBookmark,
     resolveAlbum: track => resolveHifiAlbum(library, track, {libraryView}), enabled: !smokeMode, persistOutputSelection: !smokeMode,
+    onEndLatchReleased: () => desktop?.cancelSleepAfterBoundary(),
     resolveLocation: location => library.resolveGStreamerLocation(location),
     resolveCueBatch: locations => library.resolveGStreamerCueBatch(locations),
     onUpdate: () => {
@@ -237,14 +254,14 @@ async function run({runtimeBoundary} = {}) {
       ...(shutdownFailure ? {available: false, status: 'failed', error: shutdownFailure} : {})};
   };
   let artworkUrlFor = () => '';
-  try {
+  if (!smokeMode) try {
     const {createOnlineArtworkService} = require('./online-artwork');
     const integration = await createOnlineArtworkIntegration({protocol,
       createArtworkService: () => createOnlineArtworkService({cacheDirectory: path.join(dataDir, 'artwork-cache'), fetchImpl: publicFetch})});
     artworkUrlFor = integration.artworkUrlFor; closeOnlineArtwork = integration.closeArtwork;
   } catch {runtimeLog.record('service-unavailable');}
   fatalServices.push(() => closeOnlineArtwork(), () => closeMetadataCovers());
-  try {
+  if (!smokeMode) try {
     const {createMetadataCoverService} = require('./metadata-covers');
     metadataCovers = createMetadataCoverService({cacheDirectory: path.join(dataDir, 'cover-metadata-cache'), artworkUrlFor, fetchImpl: publicFetch,
       contact: settings.get().onlineCovers?.musicBrainzContact || '',
@@ -288,10 +305,13 @@ async function run({runtimeBoundary} = {}) {
         backend: getBackendInfo(), audio: localAudio, build: await getBuildSnapshot(), handoff: coordinator.cachedHandoffStatus?.() ?? null};
     }});
   const getLyricsTrack = createLyricsTrackResolver({library});
-  const lyrics = createLyricsService({dataDir, getTrack: getLyricsTrack, getSettings: () => settings.get(), fetchImpl: publicFetch,
+  const lyrics = createLyricsService({dataDir, getTrack: getLyricsTrack, persistUIState: !smokeMode,
+    getSettings: () => smokeMode ? {lyrics: {onlineEnabled: false, cacheEnabled: false}} : settings.get(), fetchImpl: publicFetch,
     fallbackClient: createQqLyricsClient({fetchImpl: publicFetch})});
   fatalServices.push(() => lyrics.close(), () => diagnosticExport.close?.());
-  const initialLibrary = await library.initialize({reset: process.argv?.includes('--reset-library') === true}); assertActive();
+  const reset = !smokeMode && process.argv?.includes('--reset-library') === true;
+  const initialLibrary = await library.initialize({reset}); assertActive();
+  if (reset) await resumeBookmark.clear();
   if (!Array.isArray(initialLibrary?.tracks) || initialLibrary.kind === 'library-delta' || !libraryView.replace(initialLibrary)) {
     const snapshot = await library.list(); assertActive();
     libraryView.replace(snapshot);
@@ -330,7 +350,14 @@ async function run({runtimeBoundary} = {}) {
     ...(process.platform === 'win32' ? {titleBarStyle: 'hidden', titleBarOverlay: {color: '#0b0c0f00', symbolColor: '#d8dce6', height: 34}} : {}),
     webPreferences: {preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, autoplayPolicy: 'user-gesture-required'}});
   mainWindow.once('ready-to-show', () => {if (!mainWindow.isDestroyed()) mainWindow.show();});
-  mainWindow.on('close', event => {if (!shutdownComplete) {event.preventDefault(); app.quit();}});
+  mainWindow.on('close', event => {
+    if (shutdownComplete) return;
+    event.preventDefault();
+    if (process.platform === 'win32' && !shuttingDown && !smokeMode && desktop?.shouldCloseToTray()) {
+      mainWindow.hide(); return;
+    }
+    if (!shuttingDown) app.quit();
+  });
   const rendererFile = path.join(root, 'src/renderer/index.html');
   const expectedUrl = pathToFileURL(rendererFile).href;
   mainWindow.webContents.setWindowOpenHandler(() => ({action: 'deny'}));
@@ -350,7 +377,7 @@ async function run({runtimeBoundary} = {}) {
     backendError: local.getInfo().error || null, managedBackend: getBackendInfo(), library: libraryView.summary()});
   const observePlayer = (state, options) => {if (rememberPlayer(state, options)) diagnosticExport.observePlayer(state);};
   const observeSources = value => {desktop?.observeSources(value); diagnosticExport.observeSources(value);};
-  let handlers = createHandlers({library, localEngine: local, coordinator, hifiAnalysis, abxPreview, lyrics, settings, dialog, shell, dataDir, emit,
+  let handlers = createHandlers({library, localEngine: local, coordinator, resumeBookmark, hifiAnalysis, analysisStore, abxPreview, lyrics, settings, dialog, shell, dataDir, emit,
     window: () => mainWindow, version: app.getVersion(), getRestoreInfo, libraryView,
     getLibrarySnapshot: async () => {
       if (!libraryView.matchesSnapshotState(library.getSnapshotState?.())) await refreshLibraryView(library, libraryView);
@@ -390,6 +417,7 @@ async function run({runtimeBoundary} = {}) {
     }});
   desktop = createDesktopIntegration({window: mainWindow, screen, settings, powerSaveBlocker, globalShortcut,
     runtimeRoot: root, mediaManifestSha256, enabled: !smokeMode, readOnly: false,
+    trayOptions: smokeMode ? undefined : {Tray, Menu, nativeImage, quit: () => app.quit()},
     getPlayer: () => getActualPlayer({}), getSources: () => handlers['source:status']({}), ...desktopCallbacks,
     getArtwork: createDesktopArtworkReader({net, nativeImage}), emit,
     onError: ({code}) => runtimeLog.record('desktop-integration', {code})});
@@ -438,7 +466,7 @@ async function run({runtimeBoundary} = {}) {
   });
   let shutdownWork = null, normalShutdownResult;
   const closeReadServices = () => waitForShutdownServices(
-    closeMetadataCovers(), closeOnlineArtwork(), library.close(), lyrics.close(), closePublicFetch()
+    closeMetadataCovers(), closeOnlineArtwork(), library.close().finally(() => analysisStore.close()), lyrics.close(), closePublicFetch()
   );
   const beginShutdown = ({forceCloseReadServices = false} = {}) => {
     if (!shutdownWork) {
@@ -515,11 +543,11 @@ async function run({runtimeBoundary} = {}) {
     let report;
     try {
       const plan = process.env.STILL_SMOKE_PLAN ? JSON.parse(await fs.readFile(path.resolve(process.env.STILL_SMOKE_PLAN), 'utf8')) : undefined;
-      report = await runDesktopSmoke({mainWindow, dataDir, version: app.getVersion(), getState: handlers['player:state'], getActualState: getActualPlayer, simulatedUIFixture, getDiagnostics: () => runtimeLog.snapshot().entries, plan});
+      report = await runDesktopSmoke({mainWindow, version: app.getVersion(), getState: handlers['player:state'], getActualState: getActualPlayer, simulatedUIFixture, getDiagnostics: () => runtimeLog.snapshot().entries, plan});
       runtimeLog.record('smoke-complete', {level: report.passed ? 'info' : 'error'});
     } catch (error) {
       report = {passed: false, error: '界面只读检查失败。', diagnostics: runtimeLog.snapshot().entries};
-      await fs.writeFile(path.join(dataDir, 'desktop-smoke.json'), JSON.stringify(report, null, 2));
+      runtimeLog.record('smoke-complete', {level: 'error'});
     } finally {process.exitCode = report?.passed ? 0 : 1; app.quit();}
   }
   } catch (error) {

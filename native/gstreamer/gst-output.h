@@ -14,7 +14,8 @@ const gchar *still_output_mode(const gchar *id);
 GstStructure *still_output_endpoint_pcm(GstElement *sink);
 gboolean still_output_has_precision_policy(GstElement *sink);
 gboolean still_output_has_submissions(GstElement *sink);
-void still_output_wasapi_capabilities(gboolean *precision, gboolean *submission);
+void still_output_wasapi_capabilities(gboolean *precision, gboolean *submission, gboolean *health);
+GstStructure *still_output_health(GstElement *sink);
 GstStructure *still_output_submission(GstElement *sink);
 
 /* Called once the sink has acquired the PCM. Caller owns the returned summary. */

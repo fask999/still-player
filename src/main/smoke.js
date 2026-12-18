@@ -34,7 +34,7 @@ function withSmokeLyricsFixture(handlers, {enabled, smokeMode, track} = {}) {
     'lyrics:resolve': async p => {if (p.trackId !== track.id) throw new Error('测试歌词仅适用于当前测试曲目。'); return structuredClone(document);},
     'lyrics:search': async () => ({results: [], source: 'smoke-fixture', status: 'not-found', simulatedUIFixture: true, fixtureLabel})};
 }
-const SMOKE_READ_CHANNELS = new Set(['app:bootstrap', 'app:restoreInfo', 'source:status', 'library:list', 'player:state', 'player:context', 'player:spectrum', 'queue:list', 'audio:outputs', 'audio:details', 'settings:get', 'desktop:status', 'lyrics:resolve', 'lyrics:search', 'lyrics:preview']);
+const SMOKE_READ_CHANNELS = new Set(['app:bootstrap', 'app:restoreInfo', 'source:status', 'library:list', 'library:quality', 'player:state', 'player:context', 'player:spectrum', 'queue:list', 'audio:outputs', 'audio:details', 'settings:get', 'desktop:status', 'lyrics:resolve', 'lyrics:search', 'lyrics:preview']);
 const DEFAULT_SMOKE_PLAN = [
   {action: 'click', selector: '[data-view="library"]'},
   {action: 'assert', selector: '[data-view="library"][aria-current="page"]', text: '曲目'}, {action: 'screenshot', name: '01-library'},
@@ -91,7 +91,9 @@ async function runDesktopSmoke({mainWindow, dataDir, version, getState, getActua
       return {finiteAnimations:finite.length,timedOut};
     })()`);
     await pause(150);
-    await fs.writeFile(path.join(dataDir, `${name}.png`), (await mainWindow.webContents.capturePage()).toPNG());
+    // Only an explicit external evidence harness may supply an artifact directory.
+    // The read-only application passes none, never its library directory.
+    if (dataDir) await fs.writeFile(path.join(dataDir, `${name}.png`), (await mainWindow.webContents.capturePage()).toPNG());
     report.screenshots.push({name: `${name}.png`, animationSettlement, ...await execute(`(() => {
       const clip = document.getElementById('content')?.getBoundingClientRect();
       const visibleTrackRowRects = [...document.querySelectorAll('.track-row')].map(row => {
@@ -163,7 +165,7 @@ async function runDesktopSmoke({mainWindow, dataDir, version, getState, getActua
     report.passed = !report.diagnostics.some(item => item.level === 'error') && !report.dom.missingImages.length && !report.screenshots.some(item => item.horizontalOverflow);
   } catch (error) {report.diagnostics = readDiagnostics(); report.error = error.message; report.passed = false; await capture('desktop-smoke-failed').catch(() => {});}
   report.completedAt = new Date().toISOString();
-  await fs.writeFile(path.join(dataDir, 'desktop-smoke.json'), JSON.stringify(report, null, 2));
+  if (dataDir) await fs.writeFile(path.join(dataDir, 'desktop-smoke.json'), JSON.stringify(report, null, 2));
   return report;
 }
 

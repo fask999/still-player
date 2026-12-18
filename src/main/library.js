@@ -6,6 +6,9 @@ const crypto = require('node:crypto');
 const { performance } = require('node:perf_hooks');
 const { isDeepStrictEqual } = require('node:util');
 const { createLibraryStorage } = require('./library-storage');
+const {releaseTags, editionAssignments} = require('./edition');
+const {readM3U8, writeM3U8, missingEntry} = require('./playlist-m3u8');
+const METADATA_VERSION = 2;
 const { imageExtension, stripCoverPictures } = require('./library-metadata');
 const { createLocalCoverService, coverUrls, COVER_URL } = require('./local-covers');
 const { createCueReader, validateCueItems } = require('./cue-import');
@@ -137,6 +140,7 @@ function emptyTrack(filePath, subsong = 0) {
   const resolved = path.resolve(filePath);
   return {
     id: trackId(resolved, subsong), path: resolved, subsong: normalizeSubsong(subsong),
+    musicbrainzReleaseId: '', recordLabel: '', catalogNumber: '', releaseCountry: '', coverWidth: null, coverHeight: null,
     title: path.basename(resolved, path.extname(resolved)), artist: '', album: '', albumArtist: '',
     duration: null, trackNumber: null, discNumber: null, year: null, genre: '', codec: '',
     sampleRate: null, bitsPerSample: null, channels: null, coverUrl: '', coverThumbnailUrl: '', coverLargeUrl: '', coverSource: '', valid: false,
@@ -157,14 +161,30 @@ function cleanMetadata(value = {}) {
 }
 
 function publicTrack(record) {
-  const result = { ...record };
+  const result = { ...record, editionDisplay: record.editionDisplay ? {...record.editionDisplay} : null };
   for (const key of Object.keys(result)) if (key.startsWith('_')) delete result[key];
   if ((typeof record._cuePath === 'string' && record._cuePath) || record._embeddedCueWitness) result.cueTrack = true;
   return result;
 }
 
-function publicPlaylist({ _importedTrackIds, ...playlist }) {
-  return { ...playlist, trackIds: [...playlist.trackIds] };
+function trackItem(trackId) {return {kind: 'track', trackId};}
+
+function publicPlaylist({ _importedTrackIds, _items, _m3u8, ...playlist }) {
+  const items = _items.map(item => item.kind === 'track' ? trackItem(item.trackId) : {kind: 'missing', original: item.original});
+  return { ...playlist, items, trackIds: [...playlist.trackIds] };
+}
+
+function playableIds(items, records) {
+  return items.filter(item => {
+    const record = item.kind === 'track' && records.get(item.trackId);
+    return record?.valid && record.supported;
+  }).map(item => item.trackId);
+}
+
+function reconnect(item, records) {
+  if (item.kind !== 'missing') return item;
+  const id = trackId(item._file, item._subsong), record = records.get(id);
+  return record?.valid && record.supported && record.subsong === item._subsong && canonicalPath(record.path) === canonicalPath(item._file) ? trackItem(id) : item;
 }
 
 function selectedAudioPaths(filePaths) {
@@ -186,7 +206,7 @@ function orderedIds(ids, records) {
   return ids.filter(id => typeof id === 'string' && records.has(id));
 }
 
-function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false, shell, supportsSubsongs = true, fileSystem = fs, metadataParser, backupLimit = 5, coverTransform, cueInspector, verifyExistingContextScope, gstreamerCue = false } = {}) {
+function createLibraryService({ dataDir, analysisStore, persistUIState = true, onUpdate, onDelta, returnDeltas = false, shell, supportsSubsongs = true, fileSystem = fs, metadataParser, backupLimit = 5, coverTransform, cueInspector, verifyExistingContextScope, gstreamerCue = false } = {}) {
   if (!dataDir) throw new TypeError('A library dataDir is required.');
   const storage = createLibraryStorage({ dataDir, fileSystem, backupLimit });
   const { coversDir } = storage;
@@ -271,6 +291,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
     publishedPlaylists = playlists;
     publishedFolders = folders;
     publishedSnapshot = undefined;
+    if (persistUIState && !status.readOnly && (!changes || changes.recordUndo.size)) analysisStore?.project(publishedRecords, changes);
   }
 
   function changeCoverReference(url, amount) {
@@ -347,12 +368,19 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
         if (!(error instanceof TypeError)) throw error;
         skipped++; continue;
       }
+      Object.assign(restored, releaseTags({common: item}));
+      if (item._metadataVersion === METADATA_VERSION) restored._metadataVersion = METADATA_VERSION;
       if (restoredRecords.has(base.id) || (typeof item.id === 'string' && aliases.has(item.id))) {skipped++; continue;}
       if (typeof item.id === 'string') aliases.set(item.id, base.id);
       for (const key of ['error', 'metadataError', 'metadataSource', 'source', 'sourceScope', '_sourceSize', '_sourceMtime',
         '_foobarMetadata', '_foobarSupported', '_fileValid', '_cueMetadata', ...CUE_RECORD_FIELDS]) if (item[key] !== undefined) restored[key] = item[key];
       if (typeof item._sourceIdentity === 'string' && /^-?\d{1,20}(?::-?\d{1,20}){4}$/u.test(item._sourceIdentity)) restored._sourceIdentity = item._sourceIdentity;
       for (const key of ['coverUrl', 'coverThumbnailUrl', 'coverLargeUrl', '_embeddedCoverUrl']) if (typeof item[key] === 'string' && COVER_URL.test(item[key])) restored[key] = item[key];
+      if (restored.coverUrl && [item.coverWidth, item.coverHeight].every(n => Number.isInteger(n) && n > 0 && n <= 16384)) {
+        restored.coverWidth = item.coverWidth; restored.coverHeight = item.coverHeight;
+      }
+      const {startNs, stopNs} = item._analysisRange || {};
+      if (Number.isSafeInteger(startNs) && startNs >= 0 && Number.isSafeInteger(stopNs) && (stopNs === -1 || stopNs > startNs)) restored._analysisRange = {startNs, stopNs};
       if (item._embeddedCoverUrl === '') restored._embeddedCoverUrl = '';
       if (['embedded', 'sidecar'].includes(item.coverSource)) restored.coverSource = item.coverSource;
       if (item._coverVariants && typeof item._coverVariants === 'object') {
@@ -367,12 +395,27 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
       applySupport(restored);
       restoredRecords.set(base.id, restored);
     }
+    for (const [id, fields] of editionAssignments(restoredRecords.values())) Object.assign(restoredRecords.get(id), fields);
     const restoredPlaylists = [], playlistIds = new Set();
     for (const item of stored.playlists) {
       if (typeof item?.id !== 'string' || playlistIds.has(item.id) || typeof item.name !== 'string' || !Array.isArray(item.trackIds) || item.trackIds.some(id => typeof id !== 'string')) {skipped++; continue;}
       playlistIds.add(item.id);
+      const items = [];
+      if (item._items !== undefined && !Array.isArray(item._items)) {skipped++; continue;}
+      for (const entry of item._items || item.trackIds.map(trackItem)) {
+        if (entry?.kind === 'track' && typeof entry.trackId === 'string') {
+          const id = aliases.get(entry.trackId) || entry.trackId;
+          // Dangling legacy IDs have no trustworthy path. Keep the exact
+          // occurrence, but never guess a replacement by filename or title.
+          items.push(trackItem(id));
+        } else if (entry?.kind === 'missing') {
+          try {items.push(reconnect(missingEntry(entry.original, entry._base, entry._subsong), restoredRecords));}
+          catch {skipped++;}
+        } else skipped++;
+      }
       restoredPlaylists.push({
-        id: item.id, name: item.name, trackIds: orderedIds(item.trackIds.map(id => aliases.get(id) || id), restoredRecords),
+        id: item.id, name: item.name, _items: items, trackIds: playableIds(items, restoredRecords),
+        ...(item._m3u8 === true ? {_m3u8: true} : {}),
         createdAt: item.createdAt || new Date().toISOString(), updatedAt: item.updatedAt || new Date().toISOString(),
         ...(Array.isArray(item._importedTrackIds) ? { _importedTrackIds: item._importedTrackIds.filter(id => typeof id === 'string').map(id => aliases.get(id) || id) } : {}),
         ...(item.source ? { source: item.source, sourcePlaylistId: item.sourcePlaylistId, sourceScope: item.sourceScope || 'existing-playlists' } : {}),
@@ -393,7 +436,8 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
     initialization = (async () => {
       let stored, restored, backupPath = '', maintenanceError = '';
       try {
-        const bytes = await storage.readDatabase();
+        if (!persistUIState && options.reset === true) throw new Error('只读模式不能重置曲库。');
+        const bytes = persistUIState ? await storage.readDatabase() : await storage.readRegular(storage.databasePath, {missing: true});
         if (bytes !== null) {
           try {stored = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes));}
           catch {
@@ -416,7 +460,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
           if (maintenanceError) status.maintenanceError = maintenanceError;
           stored = null;
         }
-        await storage.assertDirectories(coversDir, { create: true });
+        if (persistUIState) await storage.assertDirectories(coversDir, { create: true });
       } catch (error) {
         records.clear(); playlists = []; folders = [];
         readOnly(error, backupPath);
@@ -629,6 +673,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
   }
 
   function reset() {
+    if (!persistUIState) return Promise.reject(new Error('只读模式不能重置曲库。'));
     if (closed) return Promise.reject(new Error('The music library has been closed.'));
     const task = pending.then(async () => {
       await ensureInitialized();
@@ -663,6 +708,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
   }
 
   function mutate(operation, {skipUnchanged = false} = {}) {
+    if (!persistUIState) return Promise.reject(new Error('只读模式不能修改曲库。'));
     if (closed) return Promise.reject(new Error('The music library has been closed.'));
     const task = pending.then(async () => {
       await ensureInitialized();
@@ -676,6 +722,15 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
         importSelection = await operation();
         if (skipUnchanged && !changes.recordUndo.size && playlists === changes.playlists && folders === changes.folders && !changes.setUndo.length) {
           return returnDeltas ? {...makeDelta(changes, revision), unchanged: true} : list();
+        }
+        // A new conflicting tag can also change previously published peers.
+        if (changes.recordUndo.size) {
+          reconcilePlaylists(changes);
+          for (const [id, fields] of editionAssignments(records.values())) {
+            const record = records.get(id);
+            if (record.editionKey !== fields.editionKey || record.editionAmbiguous !== fields.editionAmbiguous ||
+                !isDeepStrictEqual(record.editionDisplay, fields.editionDisplay)) setRecord({...record, ...fields});
+          }
         }
         saving = true;
         await persist();
@@ -743,7 +798,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
   async function readTrack(filePath, subsong = 0, foobarMetadata, force = false, cueMetadata, backingFile) {
     const base = emptyTrack(filePath, subsong);
     const previous = records.get(base.id);
-    const savedFoobarMetadata = previous?._foobarMetadata || (nativeCue && previous?.source === 'foobar2000' ? cleanMetadata(previous) : undefined);
+    const savedFoobarMetadata = previous?._foobarMetadata || (previous?.source === 'foobar2000' ? cleanMetadata(previous) : undefined);
     const sourceMetadata = foobarMetadata ? cleanMetadata(foobarMetadata) : savedFoobarMetadata || (cueMetadata ? cleanMetadata(cueMetadata) : previous?._cueMetadata);
     const sourceSupported = foobarMetadata ? foobarMetadata.supported !== false && normalizeSubsong(foobarMetadata.subsong) !== null : previous?._foobarSupported;
     const foobarSource = Boolean(foobarMetadata || savedFoobarMetadata);
@@ -761,7 +816,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
     catch (error) { return unavailable(error); }
     transaction.refreshReads?.set(base.id, base.path);
     const identity = audioFileIdentity(stat);
-    if (!force && identity && previous?._fileValid && previous._sourceIdentity === identity) {
+    if (!force && identity && previous?._fileValid && previous._metadataVersion === METADATA_VERSION && previous._sourceIdentity === identity) {
       const reused = {...previous};
       if (foobarMetadata || cueMetadata) {
         Object.assign(reused, sourceFields);
@@ -781,7 +836,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
       const embedded = previous._embeddedCoverUrl || (previous.coverSource !== 'sidecar' ? previous.coverUrl : '');
       return localCovers.decorate(applySupport(reused), embedded);
     }
-    let record = { ...base, ...cueFields, ...(sourceMetadata || {}), ...sourceFields };
+    let record = { ...base, ...cueFields, ...(sourceMetadata || {}), ...sourceFields, _metadataVersion: METADATA_VERSION };
     let embeddedUrl = '';
     try {
       const metadata = await parseTrackFile(metadataPath, identity, Boolean(backingFile));
@@ -796,7 +851,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
       if (base.subsong > 0 || cueMetadata || previous?._cueVerified || ['.cue', '.iso'].includes(path.extname(base.path).toLowerCase())) {
         for (const key of CUE_TAG_FIELDS) delete extracted[key];
       }
-      record = { ...record, ...extracted, metadataSource: sourceMetadata && (base.subsong > 0 || cueMetadata) ? foobarSource ? 'foobar2000' : 'cue' : 'file', _fileValid: true, valid: true, error: '', metadataError: '' };
+      record = { ...record, ...extracted, ...releaseTags(metadata), metadataSource: sourceMetadata && (base.subsong > 0 || cueMetadata) ? foobarSource ? 'foobar2000' : 'cue' : 'file', _fileValid: true, valid: true, error: '', metadataError: '' };
       if (identity) record._sourceIdentity = identity;
       embeddedUrl = metadata.coverUrl;
     } catch (error) {
@@ -870,7 +925,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
       const metadata = nativeCueMetadata(prepared, track, sourceDuration);
       for (const {record, saved} of entries) {
         items.push({...metadata, ...saved, path: record.path, subsong: record.subsong, supported: true,
-          backingFile: track.path, cueOrder: order, cueTrackNumber: track.number, cueAlias: Boolean(primary && record !== primary)});
+          backingFile: track.path, startNs: track.startNs, stopNs: track.stopNs, cueOrder: order, cueTrackNumber: track.number, cueAlias: Boolean(primary && record !== primary)});
       }
     }
     return items;
@@ -937,7 +992,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
         const record = await readTrack(item.path, item.subsong, undefined, false, item, nativeCue ? item.backingFile : undefined);
         setRecord(applySupport({...record, _cueVerified: true, _cuePath: resolved, _cueAuthorizationRoot: authorized || '',
           _cueContentHash: prepared.request.contentHash, _cueSafetyHash: prepared.safetyHash, _cueTrackCount: prepared.request.trackCount,
-          ...(nativeCue ? {_cueTrackNumber: item.cueTrackNumber} : {}),
+          ...(nativeCue ? {_cueTrackNumber: item.cueTrackNumber, _analysisRange: {startNs: item.startNs, stopNs: item.stopNs}} : {}),
           _cueOrder: nativeCue ? item.cueOrder : order, _cueValidationError: ''}));
       }
       await prepared.recheck();
@@ -1023,7 +1078,8 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
         const metadata = descriptions[order];
         const record = await readTrack(file, entry.subsong, undefined, false, metadata, file);
         const updated = applySupport({...record, trackNumber: track.number, duration: track.duration,
-          _embeddedCueWitness: sheet.witness, _cueTrackNumber: track.number, _cueValidationError: ''});
+          _embeddedCueWitness: sheet.witness, _cueTrackNumber: track.number, _cueValidationError: '',
+          _analysisRange: {startNs: track.startNs, stopNs: track.stopNs}});
         staged.push(updated);
         candidates.push(updated);
       }
@@ -1093,6 +1149,24 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
     return playlist;
   }
 
+  function reconcilePlaylists(changes) {
+    for (const current of playlists) {
+      const items = [];
+      for (const entry of current._items) {
+        if (entry.kind === 'track' && changes.recordUndo.has(entry.trackId) && !records.has(entry.trackId)) {
+          const removed = changes.recordUndo.get(entry.trackId);
+          if (current._m3u8 && removed) {
+            try { items.push(missingEntry(removed.path, '', removed.subsong)); } catch {}
+          }
+        } else items.push(reconnect(entry, records));
+      }
+      const trackIds = playableIds(items, records);
+      if (!isDeepStrictEqual(items, current._items) || !isDeepStrictEqual(trackIds, current.trackIds)) {
+        Object.assign(requirePlaylist(current.id), {_items: items, trackIds, updatedAt: new Date().toISOString()});
+      }
+    }
+  }
+
   function playlistName(name) {
     if (typeof name !== 'string' || !name.trim()) throw new Error('A playlist name is required.');
     return name.trim().slice(0, 240);
@@ -1101,17 +1175,16 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
   function editPlaylist(id, change) {
     return mutate(() => {
       const current = requirePlaylist(id, false);
-      const {name = current.name, trackIds = current.trackIds} = change(current);
-      if (name === current.name && trackIds.length === current.trackIds.length &&
-          (trackIds === current.trackIds || trackIds.every((track, index) => track === current.trackIds[index]))) return;
+      const {name = current.name, items = current._items} = change(current);
+      if (name === current.name && isDeepStrictEqual(items, current._items)) return;
       const index = playlists.indexOf(current);
-      writablePlaylists()[index] = {...current, name, trackIds, updatedAt: new Date().toISOString()};
+      writablePlaylists()[index] = {...current, name, _items: items, trackIds: playableIds(items, records), updatedAt: new Date().toISOString()};
     }, {skipUnchanged: true});
   }
 
   function addPlaylist(name, trackIds = [], id = `playlist_${crypto.randomUUID()}`) {
     const timestamp = new Date().toISOString();
-    const playlist = {id, name: playlistName(name), trackIds, createdAt: timestamp, updatedAt: timestamp};
+    const playlist = {id, name: playlistName(name), trackIds, _items: trackIds.map(trackItem), createdAt: timestamp, updatedAt: timestamp};
     writablePlaylists().push(playlist);
     return playlist;
   }
@@ -1156,6 +1229,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
         playlist._importedTrackIds = [...seen, ...newIds];
         if (additions.length) {
           playlist.trackIds = [...playlist.trackIds, ...additions];
+          playlist._items = playlist._items.concat(additions.map(trackItem));
           playlist.updatedAt = new Date().toISOString();
           addedTrackCount = additions.length;
         }
@@ -1174,6 +1248,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
   }
 
   function coverMaintenance(operation) {
+    if (!persistUIState) return Promise.reject(new Error('只读模式不能清理封面。'));
     const task = pending.then(async () => {
       if (closed && !initialization) throw new Error('The music library was closed before initialization.');
       await ensureInitialized();
@@ -1448,7 +1523,7 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
           // Imported lists are editable saved copies. A later startup never overwrites user edits.
           if (!importedPlaylistIds.has(id)) {
             const timestamp = new Date().toISOString();
-            writablePlaylists().push({ id, name: typeof source.name === 'string' && source.name.trim() ? source.name.trim() : `foobar2000 playlist ${index + 1}`, trackIds: ids, createdAt: timestamp, updatedAt: timestamp, source: 'foobar2000', sourceScope: 'existing-playlists', sourcePlaylistId });
+            writablePlaylists().push({ id, name: typeof source.name === 'string' && source.name.trim() ? source.name.trim() : `foobar2000 playlist ${index + 1}`, trackIds: ids, _items: ids.map(trackItem), createdAt: timestamp, updatedAt: timestamp, source: 'foobar2000', sourceScope: 'existing-playlists', sourcePlaylistId });
             setMembership(importedPlaylistIds, id, true);
           }
         }
@@ -1479,10 +1554,32 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
           setMembership(excludedTrackIds, id, true);
           deleteRecord(id);
         }
-        for (const candidate of playlists) {
-          if (candidate.trackIds.some(id => removals.has(id))) { const playlist = requirePlaylist(candidate.id); playlist.trackIds = playlist.trackIds.filter(id => !removals.has(id)); playlist.updatedAt = new Date().toISOString(); }
-        }
       }, {skipUnchanged: true});
+    },
+    async importM3U8(filename, check = () => {}) {
+      let playlist, summary;
+      const library = await mutate(async () => {
+        const {name, entries} = await readM3U8(filename, {fileSystem});
+        check();
+        playlist = addPlaylist(name);
+        playlist._m3u8 = true;
+        playlist._items = entries.map(entry => reconnect(entry, records));
+        playlist.trackIds = playableIds(playlist._items, records);
+        const matched = playlist.trackIds.length;
+        summary = {matched, missing: entries.length - matched, skipped: 0, total: entries.length};
+      });
+      return {playlist: publicPlaylist(playlist), library, summary};
+    },
+    async exportM3U8(id, filename, check = () => {}) {
+      await ensureInitialized();
+      const playlist = publishedPlaylists.find(item => item.id === id);
+      if (!playlist) throw new Error('The saved playlist was not found.');
+      function writable() {
+        check();
+        if (!persistUIState || status.readOnly || closed) throw new Error('当前曲库只读，不能导出播放列表。');
+      }
+      writable();
+      return writeM3U8(filename, playlist._items, publishedRecords, {fileSystem, check: writable});
     },
     createPlaylist(name) {
       return mutate(() => { addPlaylist(name); });
@@ -1494,35 +1591,40 @@ function createLibraryService({ dataDir, onUpdate, onDelta, returnDeltas = false
       return mutate(() => { requirePlaylist(id, false); playlists = playlists.filter(item => item.id !== id); });
     },
     setPlaylistTracks(id, ids) {
-      return editPlaylist(id, () => ({trackIds: orderedIds(ids, records)}));
+      return editPlaylist(id, playlist => {
+        const replacements = orderedIds(ids, records).map(trackItem);
+        let index = 0;
+        const items = playlist._items.map(item => item.kind === 'missing' ? item : replacements[index++]).filter(Boolean);
+        return {items: items.concat(replacements.slice(index))};
+      });
     },
     addPlaylistTracks(id, ids) {
       return editPlaylist(id, playlist => {
-        const existing = new Set(playlist.trackIds);
+        const existing = new Set(playlist._items.map(item => item.trackId));
         const additions = uniqueIds(ids, records).filter(track => !existing.has(track));
-        return additions.length ? {trackIds: playlist.trackIds.concat(additions)} : {};
+        return additions.length ? {items: playlist._items.concat(additions.map(trackItem))} : {};
       });
     },
     removePlaylistTracks(id, ids) {
       return editPlaylist(id, playlist => {
         const removals = new Set(uniqueIds(ids, records));
-        return {trackIds: playlist.trackIds.filter(item => !removals.has(item))};
+        return {items: playlist._items.filter(item => !removals.has(item.trackId))};
       });
     },
     removePlaylistItem(id, index) {
       return editPlaylist(id, playlist => {
-        if (!Number.isInteger(index) || index < 0 || index >= playlist.trackIds.length) throw new Error('The playlist item index is out of range.');
-        return {trackIds: playlist.trackIds.toSpliced(index, 1)};
+        if (!Number.isInteger(index) || index < 0 || index >= playlist._items.length) throw new Error('The playlist item index is out of range.');
+        return {items: playlist._items.toSpliced(index, 1)};
       });
     },
     movePlaylistItem(id, fromIndex, toIndex) {
       return editPlaylist(id, playlist => {
-        if (![fromIndex, toIndex].every(index => Number.isInteger(index) && index >= 0 && index < playlist.trackIds.length)) throw new Error('The playlist item index is out of range.');
+        if (![fromIndex, toIndex].every(index => Number.isInteger(index) && index >= 0 && index < playlist._items.length)) throw new Error('The playlist item index is out of range.');
         if (fromIndex === toIndex) return {};
-        const trackIds = [...playlist.trackIds];
-        const [item] = trackIds.splice(fromIndex, 1);
-        trackIds.splice(toIndex, 0, item);
-        return {trackIds};
+        const items = [...playlist._items];
+        const [item] = items.splice(fromIndex, 1);
+        items.splice(toIndex, 0, item);
+        return {items};
       });
     },
     async reveal(id) {

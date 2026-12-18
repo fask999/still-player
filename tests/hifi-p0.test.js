@@ -142,7 +142,8 @@ test('settings and library playback use the preload and IPC policy with release 
   assert.equal(protocol.child.state.released, true);
   assert.ok(protocol.commands.slice(protocol.commands.indexOf(protocol.open) + 1).some(row => row.name === 'stop'));
   assert.equal(JSON.parse(await fs.readFile(path.join(dataDir, 'gstreamer-output.json'), 'utf8')).id, wasapi.id);
-  assert.equal(JSON.parse(await fs.readFile(path.join(dataDir, 'gstreamer-volume.json'), 'utf8')).volume, 0.75);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(dataDir, 'gstreamer-volume.json'), 'utf8')).devices,
+    [{id: wasapi.id, volume: 0.75, limit: 1}]);
   const restarted = await create();
   assert.equal((await restarted.invoke('audio:outputs')).precisionPolicy, 'compatible');
   await restarted.invoke('player:play', {trackId: '48000'});
@@ -536,6 +537,7 @@ test('normal library IPC drives both mixed-rate EOS reopens through the offline 
         });
         const invoke = await rendererBridge(handlers);
         const trackIds = order.map(file => file.id);
+        await invoke('player:volume', {volume: 1}); // Compare the offline capture to the unattenuated PCM hash.
         const first = await invoke('player:play', {trackId: trackIds[0], trackIds});
         assert.equal(first.currentTrackId, trackIds[0]);
         assert.equal(first.submittedSignalPath, null);

@@ -55,6 +55,10 @@ function createSleepTimer({onExpire, onChange = () => {}, clock = {}} = {}) {
       emit(); schedule(task); return snapshot();
     },
     cancel() {if (disposed) return snapshot(); invalidate(); value = {status: 'cancelled', remainingSeconds: 0}; emit(); return snapshot();},
+    clearAfterRelease() {
+      if (disposed || !task) return;
+      invalidate(); value = {status: 'idle', remainingSeconds: 0}; emit();
+    },
     getStatus: snapshot,
     dispose() {if (disposed) return; disposed = true; invalidate(); value = {status: 'idle', remainingSeconds: 0};}
   };

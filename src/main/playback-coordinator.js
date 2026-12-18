@@ -28,7 +28,7 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
   const operations = new Set();
   let generation = 0, epoch = 0, revision = 0, intent = null, volumeIntent = null, closed = false, shutdown = null;
   let transition = Promise.resolve(), lastSource = null;
-  let navigation = null, normalOperations = 0, previewLease = null;
+  let navigation = null, normalOperations = 0, previewLease = null, timedStop = null;
 
   function withNormalOutput(action, context) {
     if (closed) return Promise.reject(cancelled());
@@ -266,16 +266,28 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
       try {checkCurrentSource(source, expectedGeneration);} catch (error) {return Promise.reject(error);}
       return service.command(method, ...args);
     },
+    async setEndLatch({generation: expectedGeneration = generation, ...request}) {
+      const check = () => checkCurrentSource(LOCAL, expectedGeneration);
+      check();
+      if (previewLease) throw cancelled();
+      await engine.setEndLatch(request, {check});
+      check();
+      epoch++;
+      const state = await getState(); check(); return state;
+    },
     stopAndReleaseForCurrentSource({source, generation: expectedGeneration, signal, isCurrent = () => true, origin} = {}) {
       let context;
       try {
-        if (origin !== 'sleep-timer' || typeof isCurrent !== 'function') throw errorWith('STILL_CONTEXT_CHANGED', '定时停止上下文无效。');
+        if (!['sleep-timer', 'end-latch'].includes(origin) || typeof isCurrent !== 'function') throw errorWith('STILL_CONTEXT_CHANGED', '定时停止上下文无效。');
         if (signal?.aborted || !isCurrent()) throw cancelled();
         checkCurrentSource(source, expectedGeneration);
+        // A timer and EOS racing in the same generation must share the release proof.
+        if (timedStop?.generation === generation && timedStop.origin !== origin) return timedStop.work;
         if (typeof engine.stop !== 'function' || typeof engine.releaseOutput !== 'function') throw errorWith('STILL_OUTPUT_RELEASE_UNVERIFIED', '当前播放来源没有可核验的停止释放能力。');
         // Claim the generation and invalidate every older commit synchronously,
         // before entering an async read, snapshot, transport or release boundary.
         context = beginIntent({intent: 'command', source, method: 'stop', origin});
+        context.origin = origin;
       } catch (error) {return Promise.reject(error);}
       const cancel = () => {
         if (intent !== context || generation !== context.generation || context.signal.aborted) return;
@@ -289,7 +301,7 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
       };
       signal?.addEventListener('abort', cancel, {once: true});
       if (signal?.aborted) cancel();
-      return run(context, () => withNormalOutput(async () => {
+      const work = run(context, () => withNormalOutput(async () => {
         await waitBarrier(context.barrier); context.check();
         const before = await read(); context.check();
         verifyFreshState(before);
@@ -303,10 +315,16 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
             throw errorWith('STILL_OUTPUT_RELEASE_UNVERIFIED', '停止读回不能证明音频输出已释放。');
           }
           markReleased();
+          if (origin === 'sleep-timer') engine.completeSleep?.();
           const state = await getState(); context.check();
           return {released: true, evidence: release.evidence, state};
         });
-      }, context)).finally(() => signal?.removeEventListener('abort', cancel));
+      }, context)).finally(() => {
+        signal?.removeEventListener('abort', cancel);
+        if (timedStop?.work === work) timedStop = null;
+      });
+      timedStop = {generation: context.generation, origin, work};
+      return work;
     },
     command(method, ...args) {
       const adjustsVolume = method === 'setVolume';
@@ -362,6 +380,9 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
     },
     close() {return service.beginShutdown().settled;}
   };
+  engine.setBoundaryReleaseHandler?.(isCurrent => service.stopAndReleaseForCurrentSource({
+    source: LOCAL, generation, origin: 'end-latch', isCurrent
+  }));
   return service;
 }
 

@@ -19,12 +19,14 @@
       const theme = app.state.settings?.appearance?.theme || 'obsidian';
       const accentMode = app.state.settings?.appearance?.accentMode || 'none';
       const canSave = app.state.capabilities?.persistUIState === true;
+      const writable = typeof app.libraryWritable === 'function' ? app.libraryWritable() : canSave;
       const commands = [
         {id: 'cmd:albums', group: '导航', icon: 'album', title: '专辑', sub: '', hint: '', run: () => app.setView('albums', {persist: true})},
         {id: 'cmd:library', group: '导航', icon: 'library', title: '曲目', sub: '', hint: '', run: () => app.setView('library', {persist: true})},
         {id: 'cmd:artists', group: '导航', icon: 'artist', title: '艺术家', sub: '', hint: '', run: () => app.setView('artists', {persist: true})},
         {id: 'cmd:playlists', group: '导航', icon: 'playlist', title: '列表', sub: '', hint: '', run: () => app.setView('playlists', {persist: true})},
         {id: 'cmd:lab', group: '导航', icon: 'lab', title: '音频实验室', sub: '', hint: '', run: () => app.setView('lab')},
+        {id: 'cmd:quality', group: '曲库', icon: 'status', title: '成色筛查', sub: '封面、年份与已有测量', hint: '', run: () => app.openQualityView?.('issues')},
         {id: 'cmd:signal', group: '音频', icon: 'signal', title: '信号路径', sub: '', hint: '', run: () => extensions.drawer?.open('signal')},
         {id: 'cmd:queue', group: '音频', icon: 'queue', title: '播放队列', sub: '', hint: '', run: () => extensions.drawer?.open('queue')},
         {id: 'cmd:inspector', group: '音频', icon: 'status', title: '曲目规格', sub: '', hint: '', run: () => extensions.drawer?.open('inspector')},
@@ -32,10 +34,23 @@
         {id: 'cmd:toggle', group: '播放', icon: playing ? 'pause' : 'play', title: playing ? '暂停' : '播放', sub: '', hint: 'Space', run: () => app.commandTransport('toggle')},
         {id: 'cmd:next', group: '播放', icon: 'next', title: '下一曲', sub: '', hint: 'Ctrl →', run: () => app.commandTransport('next')},
         {id: 'cmd:prev', group: '播放', icon: 'previous', title: '上一曲', sub: '', hint: 'Ctrl ←', run: () => app.commandTransport('previous')},
+        ...(() => {
+          const latch = app.state.player?.endLatch;
+          if (!canSave || app.state.player?.readOnly === true || !latch) return [];
+          const armed = app.state.player.source === 'local' && latch.state === 'armed';
+          const out = [];
+          if (latch.canArmTrack) out.push({id: 'cmd:latch-track', group: '播放', icon: 'pause', title: '播完这首后停止', sub: '', hint: armed && latch.mode === 'track' ? '当前' : '', run: () => extensions.features?.setEndLatch?.('track')});
+          if (latch.canArmAlbum) out.push({id: 'cmd:latch-album', group: '播放', icon: 'album', title: '播完这张专辑后停止', sub: '', hint: armed && latch.mode === 'album' ? '当前' : '', run: () => extensions.features?.setEndLatch?.('album')});
+          if (armed) out.push({id: 'cmd:latch-off', group: '播放', icon: 'close', title: '取消播完即停', sub: '', hint: '', run: () => extensions.features?.setEndLatch?.('off')});
+          return out;
+        })(),
         {id: 'cmd:settings', group: '音频', icon: 'settings', title: '音频与设置', sub: '', hint: '', run: () => extensions.features?.showAudioSettings?.('audio')},
-        {id: 'cmd:import-folder', group: '曲库', icon: 'folder', title: '导入文件夹', sub: '', hint: '', run: () => app.importMusic('folder')},
-        {id: 'cmd:import-files', group: '曲库', icon: 'plus', title: '导入文件', sub: '', hint: '', run: () => app.importMusic('files')},
-        {id: 'cmd:refresh', group: '曲库', icon: 'refresh', title: '刷新曲库', sub: '', hint: '', run: () => app.refreshLibrary()}
+        ...(writable ? [
+          {id: 'cmd:import-folder', group: '曲库', icon: 'folder', title: '导入文件夹', sub: '', hint: '', run: () => app.importMusic('folder')},
+          {id: 'cmd:import-files', group: '曲库', icon: 'plus', title: '导入文件', sub: '', hint: '', run: () => app.importMusic('files')},
+          {id: 'cmd:import-m3u8', group: '曲库', icon: 'playlist', title: '导入 M3U8 播单', sub: '', hint: '', run: () => app.importM3U8?.()},
+          {id: 'cmd:refresh', group: '曲库', icon: 'refresh', title: '刷新曲库', sub: '', hint: '', run: () => app.refreshLibrary()}
+        ] : [])
       ];
       if (canSave) {
         commands.push(
@@ -82,14 +97,18 @@
             });
           }
           if (album && albumSet.size < 5 && album.toLocaleLowerCase().includes(q)) {
-            const key = `${track.album || ''}\u0000${track.albumArtist || track.artist || ''}`;
+            const key = typeof app.albumKey === 'function'
+              ? app.albumKey(track)
+              : (track.editionKey || `${track.album || ''}\u0000${track.albumArtist || track.artist || ''}`);
             if (!albumSet.has(key)) {
+              const ed = track.editionDisplay;
+              const edHint = ed ? [ed.label, ed.country, ed.catalogNumber].filter(Boolean).join(' · ') : '';
               albumSet.set(key, {
                 id: `album:${key}`,
                 group: '专辑',
                 icon: 'album',
                 title: album,
-                sub: clean(track.albumArtist || track.artist, '未知艺术家'),
+                sub: [clean(track.albumArtist || track.artist, '未知艺术家'), edHint].filter(Boolean).join(' · '),
                 hint: '查看',
                 run: () => {
                   app.setView('albums');
