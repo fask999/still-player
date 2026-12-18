@@ -11,6 +11,9 @@ const {integer, activeState, validOutputId, validOutputMode, validVolume,
 const {createGStreamerAbxPreview, ABX_MIN_DURATION_SECONDS, ABX_MAX_DURATION_SECONDS} = require('./gstreamer-abx-preview');
 const {errorWith} = require('./transport-primitives');
 const {emptySpectrum} = require('./empty-spectrum');
+const {bookmarkStart} = require('./resume-bookmark');
+const {createPlaybackBoundary} = require('./playback-boundary');
+const {createOutputVolumeStore, DEFAULT_VOLUME, validLimit} = require('./output-volume-store');
 const {createGStreamerAudioPreferences, validPrecisionPolicy} = require('./gstreamer-audio-preferences');
 const {resolvePcmPolicy, projectPcmMeasurement, encodePcmPlan, normalizePcmPreferences} = require('./hifi-pcm-policy');
 
@@ -56,12 +59,16 @@ const stoppedSnapshot = Object.freeze({token: 0, epoch: 0, state: 'stopped', pos
   signalPath: null, submittedSignalPath: null});
 
 function createGStreamerService({dataDir, executable, runtimeEnvironment, resolveLocation, resolveCueBatch, resolveAlbum, analysis, onUpdate, onDiagnostic,
-  enabled = true, persistOutputSelection = true, persistVolume = persistOutputSelection, spawnImpl, commandTimeoutMs, exitTimeoutMs,
+  resumeBookmark, onEndLatchReleased, enabled = true, persistOutputSelection = true, persistVolume = persistOutputSelection, spawnImpl, commandTimeoutMs, exitTimeoutMs,
   monotonicClock = () => performance.now(), wallClock = Date.now,
   chooseRandom = size => randomInt(size)} = {}) {
   if (!dataDir || typeof resolveLocation !== 'function') throw new TypeError('GStreamer requires a data directory and a location resolver.');
+  enabled = enabled && process.env.STILL_SMOKE_TEST !== '1';
+  const bookmark = enabled ? resumeBookmark : null;
+  const boundary = createPlaybackBoundary();
+  let releaseBoundary;
   const selectionFile = path.join(dataDir, 'gstreamer-output.json');
-  const volumeFile = path.join(dataDir, 'gstreamer-volume.json');
+  const volumes = createOutputVolumeStore({dataDir, persist: enabled && persistVolume, writePreference, report});
   const audioPreferences = createGStreamerAudioPreferences({dataDir, persist: enabled && persistOutputSelection, writePreference,
     onInvalid: () => report({kind: 'gstreamer-error', code: 'STILL_AUDIO_PREFERENCE_INVALID', message: '无法读取已保存的 WASAPI 有效位策略。'})});
   const proofKey = randomBytes(32);
@@ -74,7 +81,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   let intentController = new AbortController();
   let volumeController = new AbortController();
   let tokenCounter = 0, entryCounter = 0, intent = 0, volumeIntent = 0, inFlight = null, explicit = null;
-  let closed = false, closing = null, order = 0, volume = 1;
+  let closed = false, closing = null, order = 0, outputRevision = 1, volumeClamped = false;
   let playlist = null, cursor = null, shuffle = [], queue = [], queueRevision = 0;
   let autoAllowed = false, ended = null, autoTask = null;
   let lastSubmission = null;
@@ -118,6 +125,8 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   function checkStillCurrent(context) {try {context.check(); return true;} catch {return false;}}
   function disableAuto() {autoAllowed = false; ended = null;}
   function cancelPending(hint = {}) {
+    if ((['play', 'preview', 'quit', 'cancel'].includes(hint.intent) && !hint.origin) || ['next', 'previous', 'selectPlaybackContext'].includes(hint.method) ||
+        (hint.method === 'stop' && !hint.origin)) boundary.reset();
     cancelIntents();
     if (!hint.preserveVolume) cancelVolumeIntents();
     if (hint.intent !== 'command' || hint.source !== 'local' || !retainedControls.has(hint.method)) disableAuto();
@@ -179,31 +188,27 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   }
   async function rememberSelection({id, name, mode}, context) {
     if (persistOutputSelection) await writePreference(selectionFile, {version: 1, id, name, mode}, () => context.check());
+    if (selection?.id !== id) {outputRevision++; volumeClamped = false;}
     selection = {id, name, mode}; preferenceError = null;
   }
   async function readVolume() {
-    if (!enabled || !persistVolume) return;
-    volumeRead ||= (async () => {
-      try {
-        const raw = JSON.parse(await fs.readFile(volumeFile, 'utf8'));
-        if (raw?.version !== 1 || !validVolume(raw.volume)) throw new Error('已保存的本地播放音量无效。');
-        volume = raw.volume;
-      } catch (error) {
-        if (error.code !== 'ENOENT') report({kind: 'gstreamer-error', code: 'STILL_VOLUME_PREFERENCE_INVALID', message: '无法读取已保存的本地播放音量。'});
-      }
-    })();
+    if (!enabled) return;
+    volumeRead ||= Promise.all([readSelection(), volumes.load()]);
     await volumeRead;
   }
-  async function rememberVolume(value) {
-    volume = value;
-    if (!persistVolume) return;
-    try {await writePreference(volumeFile, {version: 1, volume: value});}
-    catch {
-      const error = errorWith('STILL_VOLUME_PREFERENCE_WRITE_FAILED', '无法保存本地播放音量。');
-      report({kind: 'gstreamer-error', code: error.code, message: error.message});
-      publish();
-      throw error;
-    }
+  function gain() {
+    const {volume, limit} = volumes.get(selection?.id);
+    return {volume: Math.min(volume, limit), volumeLimit: limit, limit, defaultVolume: DEFAULT_VOLUME,
+      outputId: selection?.id ?? null, outputRevision, volumeClamped: volumeClamped || volume > limit};
+  }
+  function checkOutput(revision, deviceId = selection?.id) {
+    if (revision !== outputRevision || !selection || selection.id !== deviceId)
+      throw errorWith('STILL_OUTPUT_CHANGED', '输出设备已改变，请刷新后重试。');
+  }
+  async function rememberVolume(value, limit = gain().limit) {
+    volumeClamped = value > limit;
+    try {await volumes.set(selection.id, Math.min(value, limit), limit);}
+    catch (error) {publish(); throw error;}
   }
   const selectedDevice = () => availableOutputs.find(row => row.id === selection?.id) || null;
   const supportsContinuations = () => negotiated.contiguousCue || negotiated.gapless;
@@ -224,14 +229,14 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   function outputSnapshot() {
     const load = opening?.load.token === native.token ? opening.load : current;
     const active = activeState(native.state) && load?.token === native.token ? load.output : null;
-    return {outputs: availableOutputs.slice(), selected: selectionView(), active,
+    return {outputs: availableOutputs.slice(), selected: selectionView(), active, ...gain(),
       selectionReadback: status === 'ready' && !preferenceError, outputConnection: outputConnection(),
       precisionPolicy: audioPreferences.precisionPolicy, precisionPolicySupported: negotiated.precisionPolicy === 1,
       pcmPreferences: audioPreferences.pcm, pcmProcessingSupported: negotiated.pcmProcessing === 1,
       hifiAnalysisSupported: negotiated.hifiAnalysis === 1 && !!analysis,
       abxSupported: negotiated.hifiAnalysis === 1 && negotiated.precisionPolicy === 1 &&
         negotiated.submittedSignalPath === 1 && selectedDevice()?.mode === 'wasapi-exclusive',
-      dsdMode: audioPreferences.dsdMode, dsdTransportSupported: negotiated.dsdTransport === 1,
+      dsdMode: audioPreferences.dsdModeFor(selection?.id), dsdTransportSupported: negotiated.dsdTransport === 1,
       verifiedDsdModes: audioPreferences.dsdModes(selectedDevice()?.id)};
   }
   function timeline() {
@@ -241,6 +246,30 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     const duration = Math.max(0, end - startNs) / NS;
     const position = Math.max(0, native.positionNs - startNs) / NS;
     return {position: duration ? Math.min(position, duration) : position, duration};
+  }
+  function bookmarkSample() {
+    if (!bookmark || !current || current.removed || current.token !== native.token || !activeState(native.state)) return null;
+    const {position, duration} = timeline();
+    if (native.positionNs < current.segment.startNs || position >= duration) return null;
+    return {source: 'local', state: native.state, track: current.entry.track, segment: current.segment, position, duration};
+  }
+  function saveBookmark(reason, previous) {
+    let sample = bookmarkSample();
+    if (!sample && previous?.sample && previous.load === current && !current.removed && !current.eventEpoch) sample = previous.sample;
+    if (sample) return bookmark.observe(sample, reason);
+  }
+  async function flushBookmark(reason) {
+    if (!bookmark) return;
+    const host = connection;
+    if (activeState(native.state) && host && !host.failure() && !host.exitEvidence()) {
+      const previous = {load: current, sample: bookmarkSample()};
+      // Capture the last position while the pipeline still owns its timeline.
+      await request(host, 'state', [], row => {
+        if (row.ok) applyNative(decodeState(row, negotiated), host, 'state');
+      }).catch(() => {});
+      await saveBookmark(reason, previous);
+    }
+    await bookmark.drain();
   }
   function observeSignalPath(key = 'signalPath') {
     const replacing = opening && opening.load.token !== native.token;
@@ -258,8 +287,10 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     const values = timeline();
     // A superseded open can still hold an output while its compensating stop runs.
     const occurrence = uncommittedPlayback() ? null : current;
-    return {available, backendReachable: available, state: available ? native.state : 'unavailable', ...values, volume,
+    const cold = enabled && !current && (status === 'idle' || status === 'starting');
+    return {available, backendReachable: available, state: available || cold ? native.state : 'unavailable', ...values, ...gain(),
       currentTrack: occurrence?.entry.track || null, playbackOccurrence: occurrence?.proof || null, signalPath: observeSignalPath(),
+      endLatch: boundary.snapshot(available && activeState(native.state) && !controlsUncertain() ? occurrence : null, order),
       submittedSignalPath: observeSignalPath('submittedSignalPath'),
       pcmProcessing: observeSignalPath('pcmProcessing'), pcmPolicy: occurrence?.pcmPolicy ?? null,
       dsdTransport: occurrence?.token === native.token ? native.dsdTransport ?? null : null,
@@ -321,6 +352,13 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     try {return await work;}
     finally {if (outputRead?.work === work) outputRead = null;}
   }
+  async function discoverOutputs(host) {
+    await readOutputs(host);
+    if (volumes.pendingMigration && selectedDevice()) {
+      // Bind the legacy value only after discovery, including a DAC that was offline at startup.
+      await write(null, () => volumes.migrate(selectedDevice()?.id)).catch(() => {});
+    }
+  }
   function connect() {
     status = 'starting'; version = null; negotiated = decodeCapabilities(); availableOutputs = []; native = stoppedSnapshot;
     lastSubmission = null;
@@ -346,7 +384,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     if (!enabled) return Promise.resolve(getInfo());
     if (initialization) return initialization;
     if (status === 'ready' && !(reconnect && uncertain())) {
-      return reconnect || refreshOutputs ? readOutputs(connection).then(getInfo) : Promise.resolve(getInfo());
+      return reconnect || refreshOutputs ? discoverOutputs(connection).then(getInfo) : Promise.resolve(getInfo());
     }
     if (status === 'offline' && !reconnect) return Promise.reject(lastError || errorWith('STILL_GSTREAMER_UNAVAILABLE', '本地 GStreamer 播放进程不可用。'));
     const work = (async () => {
@@ -366,7 +404,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
           negotiated = decodeCapabilities(row.capabilities);
           version = row.gstreamerVersion;
         });
-        await readOutputs(host);
+        await discoverOutputs(host);
         if (closed) throw cancelled();
         if (host.failure() || host.exitEvidence()) throw host.failure() || errorWith('STILL_GSTREAMER_EXITED', '本地 GStreamer 播放进程已退出。');
         status = 'ready'; setError(null); publish();
@@ -391,6 +429,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
         const observed = decodeState(row, negotiated);
         // An EOS bus message can follow the stopped poll in the same pipe read.
         applyNative(observed, host, 'state');
+        if (!explicit && !inFlight) saveBookmark('progress');
       }
     }).catch(error => {
       if (connection === host && status === 'ready') {host.fault(error); setError(error);}
@@ -420,6 +459,11 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   function refreshShuffle() {shuffle = playlist && cursor !== null && order === 3 ? shuffled(playlist.entries.length, cursor) : [];}
   const targetFor = (list, index) => ({playlist: list, index, entry: list.entries[index]});
   function neighbor(direction, natural) {
+    if (natural && boundary.armed()) {
+      if (boundary.terminal(current) || !current?.playlist) return null;
+      const next = targetFor(current.playlist, (current.index + 1) % current.playlist.entries.length);
+      return boundary.allows(current, next) ? next : null;
+    }
     if (direction > 0 && queue.length) return {entry: queue[0], playlist: null, index: null, queued: true};
     if (natural && order === 2 && current && !current.playlist) return {entry: current.entry, playlist: null, index: null};
     if (!playlist || cursor === null) return null;
@@ -512,7 +556,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     }
   }
   function continuationKind(target, segment) {
-    if (queue.length || order >= 2 || !target.playlist || !segment.witness) return null;
+    if (boundary.terminal(target) || (queue.length && !boundary.armed()) || order >= 2 || !target.playlist || !segment.witness) return null;
     if (negotiated.contiguousCue && segment.stopNs >= 0) return 'cue';
     if (negotiated.gapless && segment.pcmFile && fileTrack(target.entry.track) === segment.pcmFile) return 'files';
     return null;
@@ -542,14 +586,15 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
         const sameSheet = [];
         for (let index = target.index + 1; index < end; index++) {
           const next = targetFor(target.playlist, index);
-          if (next.entry.track.path !== anchorPath) break;
+          if (next.entry.track.path !== anchorPath || !boundary.allows(sameSheet.at(-1) || target, next)) break;
           sameSheet.push(next);
         }
         if (sameSheet.length) {
           try {
             const resolved = await resolveCueBatch(sameSheet.map(({entry}) => entry.track));
             for (const [index, location] of resolved.entries()) {
-              if (expired || !sameSheet[index] || continuationKind(target, segment) !== kind) break;
+              if (expired || !sameSheet[index] || continuationKind(target, segment) !== kind ||
+                  !boundary.allows(rows.at(-1)?.target || target, sameSheet[index])) break;
               const decoded = decodeSegment(location);
               if (previous.stopNs < 0 || !continues(kind, previous, decoded)) break;
               context.check();
@@ -563,6 +608,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       for (let index = target.index + 1; index < end; index++) {
         context.check();
         const next = targetFor(target.playlist, index);
+        if (!boundary.allows(rows.at(-1)?.target || target, next)) break;
         if (kind === 'cue' ? previous.stopNs < 0 : fileTrack(next.entry.track) !== previous.pcmFile) break;
         let location;
         try {location = await resolveSegment(next.entry.track);}
@@ -577,7 +623,10 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     finally {clearTimeout(timer);}
   }
   function commitLoad(load) {
+    if (boundary.armed() && current?.entry !== load.entry && (!current || !boundary.allows(current, load))) boundary.reset();
     current = load; ended = null;
+    bookmark?.deferProgress();
+    bookmark?.clear(id => id !== load.entry.track.id);
     if (load.playlist) {
       const changed = playlist !== load.playlist;
       playlist = load.playlist; cursor = load.index;
@@ -597,6 +646,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     const prepared = [];
     for (let index = 0; index < next.length; index++) {
       const track = next[index], {segment} = track, id = tokenCounter + 1;
+      if (!boundary.allows(prepared.at(-1) || load.remaining.at(-1) || load, track.target)) break;
       const following = next[index + 1]?.segment;
       const wireStop = load.kind === 'cue' && following && sampleContiguous(segment, following) ? following.startNs : segment.stopNs;
       const field = load.kind === 'files' ? [id, encodeNativeText(segment.uri), encodeNativeText(segment.witness)].join(':') :
@@ -612,7 +662,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   function refillFilePlan(host, load) {
     const {fileRun, remaining} = load;
     const tail = remaining.at(-1);
-    if (!negotiated.gaplessRefill || !fileRun || fileRun.closed || fileRun.work || !autoAllowed || !tail ||
+    if (boundary.terminal(tail) || !negotiated.gaplessRefill || !fileRun || fileRun.closed || fileRun.work || !autoAllowed || !tail ||
         remaining.length > FILE_REFILL_THRESHOLD || tail.index + 1 >= load.playlist.entries.length) return;
 
     const context = makeContext();
@@ -653,12 +703,15 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     const minimumGeneration = lastSubmission ? BigInt(lastSubmission.generation) + 1n : 1n;
     const load = continuationLoad(host, target, segment, output, effectiveKind, remaining, fileRun, precisionPolicy, minimumGeneration), {token} = load;
     load.pcmPolicy = pcmPolicy;
+    load.openStartNs = openStartNs;
+    if (paused && (dsdWire || pcmPolicy?.active)) throw errorWith('STILL_PAUSED_RANGE_UNSUPPORTED', '请恢复播放后再定位此音频。');
     const pcmWire = encodePcmPlan(pcmPolicy);
     const pcmField = pcmWire ? 'pcm=' + encodeNativeText(pcmWire) : null;
     const policyField = precisionPolicy && negotiated.precisionPolicy === 1 ? `precision=${precisionPolicy}` : null;
     const {uri, stopNs, witness} = segment;
     const wireStopNs = effectiveKind === 'cue' && effectiveNext.length && sampleContiguous(segment, effectiveNext[0].segment)
       ? effectiveNext[0].segment.startNs : stopNs;
+    const {volume} = gain();
     const args = [token, encodeNativeText(uri), openStartNs, wireStopNs, encodeNativeText(output.id), volume];
     if (witness !== undefined) args.push(encodeNativeText(witness));
     const fields = effectiveKind === 'files' ? ['files'] : [];
@@ -695,9 +748,12 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       publish(); return snapshot();
     } finally {if (opening === attempt) opening = null; spectrumBlocked = false;}
   }
-  async function start(target, context, guard = () => true) {
+  async function start(target, context, guard = () => true, resume = null) {
     context.check();
     const segment = await resolveSegment(target.entry.track);
+    // The helper seeks before GST_STATE_PLAYING and passes start_ns to the DSD driver.
+    // Keep segment.startNs unchanged: the UI timeline remains subsong-relative.
+    const openStartNs = resume ? bookmarkStart(resume, target.entry.track, segment) : segment.startNs;
     context.check();
     // Native open resolves the system default sink itself. Explicit endpoints
     // still need a fresh availability check before replacing existing playback.
@@ -706,7 +762,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     const resolvedOutput = selectedDevice();
     const pcmPolicy = resolvedOutput ? await planPcm(segment, target, resolvedOutput, context) : null;
     context.check();
-    const kind = pcmPolicy?.active || pcmPolicy?.errorCode ? null : continuationKind(target, segment);
+    const kind = resume || pcmPolicy?.active || pcmPolicy?.errorCode ? null : continuationKind(target, segment);
     // The future decoded rate is not yet known. With a fixed rule or loudness
     // preference, open each independent file; adjacent CUE has the same source.
     const settings = audioPreferences.pcm;
@@ -727,7 +783,8 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       }
       const planned = kind && continuationKind(target, segment) === kind ? next : [];
       try {
-        try {return await openNative(host, output, target, segment, kind, planned, context, pcmPolicy);}
+        if (resume) bookmark.check(resume);
+        try {return await openNative(host, output, target, segment, kind, planned, context, pcmPolicy, false, openStartNs);}
         catch (error) {
           context.check();
           if (!planned.length || error.code !== 'CONTINUATION_UNSUPPORTED' || error.released !== true) throw error;
@@ -753,7 +810,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     return snapshot();
   }
   function kickAuto() {
-    if (!autoAllowed || !ended || explicit || autoTask || closed) return;
+    if (!autoAllowed || !ended || explicit || autoTask || closed || boundary.terminal(ended)) return;
     const anchor = ended, context = makeContext();
     const work = Promise.resolve().then(() => {context.check(); return advance(1, context, true);}).then(() => {
       if (checkStillCurrent(context) && ended === anchor) ended = null;
@@ -792,6 +849,22 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     applyNative({...native, token, epoch, positionNs, durationNs, signalPath: null, submittedSignalPath: null}, host, 'transition');
     if (committed) {publish(); refillFilePlan(host, next);}
   }
+  function finishBoundary(host, load, released) {
+    disableAuto();
+    bookmark?.clear();
+    const isCurrent = () => !closed && host === connection && current === load && native.token === load.token && boundary.terminal(load);
+    const finish = verified => {
+      if (!isCurrent()) return;
+      boundary.finish(verified);
+      if (verified) onEndLatchReleased?.();
+      publish();
+    };
+    if (released) {finish(true); return;}
+    publish();
+    // The protocol thread must return before the coordinator reads the helper.
+    Promise.resolve().then(() => isCurrent() && releaseBoundary?.(isCurrent))
+      .then(result => finish(result?.released === true), () => finish(false));
+  }
   function receiveEvent(host, event) {
     if (host !== connection || closed) return;
     if (event.event === 'transition') {receiveTransition(host, event); return;}
@@ -803,20 +876,27 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     if (event.token !== current?.token || event.token !== native.token) return;
     if (event.event === 'spectrum') {storeSpectrum(event); return;}
     if (event.epoch < native.epoch || (event.epoch === native.epoch && native.state !== 'stopped') || current.eventEpoch === event.epoch || typeof event.released !== 'boolean' ||
-        (event.event === 'end' && !event.released) || (event.event === 'error' &&
+        (event.event === 'end' && !event.released && !boundary.terminal(current)) || (event.event === 'error' &&
           (typeof event.code !== 'string' || !/^[A-Z0-9_:-]{1,64}$/i.test(event.code) || typeof event.message !== 'string' || event.message.length > 8192))) return;
     const duration = current.segment.stopNs >= 0 ? current.segment.stopNs : native.durationNs;
     current.eventEpoch = event.epoch;
     applyNative({...native, epoch: event.epoch, state: 'stopped', released: event.released, signalPath: null, submittedSignalPath: null,
       pcmProcessing: null, dsdTransport: negotiated.dsdTransport === 1 ? decodeDsd(event.dsdTransport, event.token, event.epoch) : null,
       positionNs: event.event === 'end' && duration >= 0 ? duration : native.positionNs}, host, event.event);
+    if (boundary.terminal(current) && (event.event === 'end' || (!event.released && event.code === 'RELEASE_FAILED'))) {
+      finishBoundary(host, current, event.released); return;
+    }
     if (event.event === 'error') {
+      boundary.reset();
       const error = errorWith(event.code, event.message, {released: event.released});
       disableAuto();
       if (!event.released) {host.fault(error); return;}
       setError(error);
     }
-    else if (autoAllowed) {ended = current; kickAuto();}
+    else {
+      if (!neighbor(1, true)) bookmark?.clear();
+      if (autoAllowed) {ended = current; kickAuto();}
+    }
     publish();
   }
 
@@ -830,7 +910,8 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     });
     return {released: true, evidence: {...releaseEvidence}};
   }
-  async function proveReleased() {
+  async function proveReleased(context, reason = 'stop') {
+    if (bookmark && context && activeState(native.state)) {await flushBookmark(reason); context.check();}
     const host = connection;
     if (!host || host.exitEvidence()) return {released: true, evidence: {...(host?.exitEvidence() || releaseEvidence)}};
     if (host.failure()) return {released: true, evidence: await host.waitForExit(exitTimeoutMs)};
@@ -856,9 +937,10 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       return host.waitForExit(exitTimeoutMs);
     }
   }
-  async function controlNative(name, args, context, expectedState) {
+  async function controlNative(name, args, context, expectedState, requestedVolume) {
     const host = connection;
     if (status !== 'ready' || !host) throw errorWith('STILL_GSTREAMER_UNAVAILABLE', '本地 GStreamer 播放进程不可用。');
+    const previous = name === 'pause' ? {load: current, sample: bookmarkSample()} : null;
     spectrumBlocked = true; clearFrame();
     if (name !== 'volume') native = {...native, submittedSignalPath: null};
     try {
@@ -882,11 +964,39 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
         throw error;
       });
       // The acknowledged gain belongs to the stream even if a newer intent supersedes the caller.
-      if (name === 'volume') await rememberVolume(args[0]);
+      if (name === 'volume') await rememberVolume(requestedVolume);
+      if (name === 'pause') await saveBookmark('pause', previous);
       context.check(); publish(); return snapshot();
     } finally {spectrumBlocked = false;}
   }
-  async function clearContinuations(context) {
+  async function changeLimit({deviceId, limit, outputRevision: revision = outputRevision}, context) {
+    checkOutput(revision, deviceId);
+    if (!validOutputId(deviceId) || !validLimit(limit) || !selectedDevice()) throw new TypeError('请为当前在线设备选择 5% 到 100% 的音量上限。');
+    const {volume} = gain();
+    if (volume > limit && !releaseEvidence) {
+      const host = connection;
+      let verified = false;
+      try {
+        if (activeState(native.state) && !native.dsdTransport) await request(host, 'volume', [limit], row => {
+          if (!row.ok) return acknowledgeError(row, host, 'volume-error');
+          const observed = decodeState(row, negotiated);
+          if (observed.token !== native.token) throw protocolError();
+          applyNative(observed, host, 'volume');
+          const actual = observed.signalPath?.volume ?? row.volume;
+          verified = activeState(observed.state) && validVolume(actual) && Math.abs(actual - limit) <= 1e-6;
+        });
+      } catch {verified = false;}
+      if (!verified) {
+        // Emergency release must not wait on bookmark IO.
+        disableAuto(); boundary.reset();
+        try {await proveReleased();} finally {publish();}
+        throw errorWith('STILL_VOLUME_UNVERIFIED', '无法确认设备衰减，已停止播放并释放输出。');
+      }
+    }
+    await rememberVolume(volume, limit);
+    context.check(); publish(); return outputSnapshot();
+  }
+  async function clearContinuations(context, anchor) {
     let forceToken;
     while (hasContinuations()) {
       context?.check();
@@ -911,11 +1021,33 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
           load.remaining.length = 0;
         });
       } catch (error) {
+        if (anchor && current !== anchor) throw CONTEXT_CHANGED();
         if (error.code === 'NO_PLAYBACK' && error.released === true) return;
         if (error.code !== 'CONTINUATION_TOO_LATE' || (force && current === load)) throw error;
         forceToken = token;
       } finally {if (force) spectrumBlocked = false;}
     }
+  }
+  function setEndLatch({mode, playbackOccurrence} = {}, external) {
+    const context = makeContext(external), load = current, host = connection, token = native.token;
+    const verify = () => {
+      context.check();
+      if (!enabled || host !== connection || load !== current || token !== native.token ||
+          (playbackOccurrence !== undefined && playbackOccurrence !== current?.proof) ||
+          (mode !== 'off' && (!load || token !== load.token || !activeState(native.state) || controlsUncertain() || status !== 'ready')))
+        throw CONTEXT_CHANGED();
+    };
+    return write(context, async () => {
+      verify();
+      if (mode === 'off') boundary.reset();
+      else {
+        const candidate = boundary.prepare(mode, load, order);
+        const crosses = load.remaining.some((next, index, rows) => !boundary.allows(rows[index - 1] || load, next, candidate));
+        if (crosses) {await clearContinuations(context, load); verify();}
+        boundary.arm(candidate);
+      }
+      publish(); return snapshot();
+    });
   }
   async function changePlayback(method, context) {
     const result = await write(context, () => {
@@ -929,6 +1061,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     });
     if (result) return result;
     if (!current) throw CONTEXT_CHANGED();
+    boundary.reset();
     return start({entry: current.entry, playlist: current.playlist, index: current.index}, context);
   }
   function queueSnapshot() {
@@ -973,21 +1106,35 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   }
 
   return {
-    initialize, retry: () => initialize({reconnect: true}), getInfo, capabilities, getState, cancelPending, readSpectrum,
+    initialize, retry: () => initialize({reconnect: true}), getInfo, capabilities, getState, cancelPending, readSpectrum, setEndLatch,
+    setBoundaryReleaseHandler(handler) {releaseBoundary = handler;},
+    completeSleep() {boundary.reset(); publish();},
     play(input, external) {return act(external, async context => {
+      boundary.reset();
       const tracks = locationsFrom(input), index = input?.startIndex ?? 0;
       if (!integer(index, 0, tracks.length - 1)) throw new Error('播放起始位置无效。');
-      return start(targetFor(await makePlaylist(tracks, input?.playlistName, context), index), context);
+      return start(targetFor(await makePlaylist(tracks, input?.playlistName, context), index), context, undefined, input?.resumeBookmark);
     });},
     toggle: external => act(external, context => changePlayback('toggle', context), true),
     pause: external => act(external, context => changePlayback('pause', context), true),
     resume: external => act(external, context => changePlayback('resume', context), true),
-    stop: external => act(external, context => write(context, async () => {await proveReleased(); context.check(); publish(); return snapshot();})),
-    releaseOutput: external => act(external, context => write(context, async () => {
-      const release = await proveReleased(); context.check(); return release;
+    discardRemovedTracks(ids) {
+      if (!bookmark) return;
+      const removed = new Set(ids);
+      for (const load of [current, opening?.load, ...(current?.remaining || [])]) {
+        if (load && removed.has(load.entry.track.id)) load.removed = true;
+      }
+      return bookmark.clear(id => removed.has(id));
+    },
+    stop: external => act(external, context => write(context, async () => {
+      if (!external?.origin) boundary.reset();
+      await proveReleased(context, external?.origin); context.check(); publish(); return snapshot();
     })),
-    next: external => act(external, context => advance(1, context), true),
-    previous: external => act(external, context => advance(-1, context), true),
+    releaseOutput: external => act(external, context => write(context, async () => {
+      const release = await proveReleased(context); context.check(); return release;
+    })),
+    next: external => act(external, context => {boundary.reset(); return advance(1, context);}, true),
+    previous: external => act(external, context => {boundary.reset(); return advance(-1, context);}, true),
     seek(target, external) {return act(external, context => write(context, async () => {
       const {position, playbackOccurrence} = typeof target === 'number' ? {position: target} : (target || {});
       if (!current || !activeState(native.state) || (playbackOccurrence !== undefined && playbackOccurrence !== current.proof)) throw CONTEXT_CHANGED();
@@ -996,25 +1143,32 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       if (!Number.isFinite(position) || position < 0 || !integer(physical) || (duration > 0 && position > duration)) throw new Error('播放位置无效。');
       const end = Math.min(segment.stopNs < 0 ? Infinity : segment.stopNs, native.durationNs <= 0 ? Infinity : native.durationNs);
       const positionNs = Math.min(physical, end - 1);
-      if (current.pcmPolicy?.active) {
+      bookmark?.deferProgress();
+      if (current.pcmPolicy?.active || positionNs < current.openStartNs) {
         const load = current, paused = native.state === 'paused';
-        const reopenTarget = {...load, queued: false};
+        const reopenTarget = {entry: load.entry, playlist: load.playlist, index: load.index, removed: load.removed};
         await openNative(connection, load.output, reopenTarget, segment, null, [], context, load.pcmPolicy, paused, positionNs);
         return snapshot();
       }
       return controlNative('seek', supportsContinuations() ? [positionNs, current.token] : [positionNs], context, native.state);
     }), true);},
-    setVolume(value, external) {return act(external, context => write(context, async () => {
-      if (!validVolume(value)) throw new Error('音量无效。');
-      if (activeState(native.state)) return controlNative('volume', [value], context);
-      await rememberVolume(value);
-      context.check(); publish(); return snapshot();
-    }), true, {volumeOnly: true});},
+    outputRevision: () => outputRevision,
+    setVolume(input, external) {
+      const {volume: value, outputRevision: revision = outputRevision} = typeof input === 'number' ? {volume: input} : input || {};
+      if (revision !== outputRevision) return Promise.reject(errorWith('STILL_OUTPUT_CHANGED', '输出设备已改变，请刷新后重试。'));
+      return act(external, context => write(context, async () => {
+        checkOutput(revision);
+        if (!validVolume(value)) throw new Error('音量无效。');
+        if (activeState(native.state)) return controlNative('volume', [Math.min(value, gain().limit)], context, undefined, value);
+        await rememberVolume(value);
+        context.check(); publish(); return snapshot();
+      }), true, {volumeOnly: true});
+    },
     setOrder(id, external) {return act(external, context => {
       if (!integer(id, 0, orders.length - 1)) throw new Error('播放顺序无效。');
       const commit = () => {
         context.check();
-        if (order !== id) {order = id; refreshShuffle();}
+        if (order !== id) {order = id; boundary.orderChanged(order); refreshShuffle();}
         publish(); return snapshot();
       };
       if (order !== id && id >= 2 && hasContinuations()) return write(context, async () => {await clearContinuations(context); return commit();});
@@ -1024,15 +1178,19 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     selectPlaybackContext({selectionToken, index} = {}, external) {return act(external, context => {
       const matches = () => contextSnapshot().selectionToken === selectionToken && typeof selectionToken === 'string';
       if (!matches() || !integer(index, 0, playlist.entries.length - 1)) throw CONTEXT_CHANGED();
+      boundary.reset();
       return start(targetFor(playlist, index), context, matches).then(result => {if (!result) throw CONTEXT_CHANGED(); return result;});
     }, true);},
     queueList: queueSnapshot,
     queueAdd(input) {
       if (closed) throw cancelled();
       const tracks = locationsFrom(input).map(playbackTrack);
+      boundary.reset();
       const append = () => {
         if (closed) throw cancelled();
+        boundary.reset();
         queue = [...queue, ...tracks.map(track => ({id: ++entryCounter, track}))]; queueRevision++;
+        publish();
         return queueSnapshot();
       };
       if (!supportsContinuations()) return append();
@@ -1057,12 +1215,15 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       if (output?.mode !== 'wasapi-exclusive' || negotiated.hifiAnalysis !== 1 ||
           negotiated.precisionPolicy !== 1 || negotiated.submittedSignalPath !== 1)
         return null;
-      return {...output, version, volume};
+      return {...output, version, volume: gain().volume};
     },
     async outputs() {await initialize({refreshOutputs: true}); return outputSnapshot();},
-    setAudioPreferences({rateRule, loudness, dsdMode} = {}) {return act(undefined, async context => {
+    setAudioPreferences({rateRule, loudness, dsdMode, confirmFullScaleDsd, volumeLimit} = {}) {return act(undefined, async context => {
       await initialize(); context.check();
       return write(context, async () => {
+        if (volumeLimit !== undefined) return changeLimit(volumeLimit, context);
+        if (['dop', 'asio-native'].includes(dsdMode) && gain().volume < 1 && confirmFullScaleDsd !== true)
+          throw errorWith('DSD_FULL_SCALE_CONFIRMATION_REQUIRED', 'DSD 将绕过 PCM 音量和上限，以满幅直通。请先确认。');
         let pcm;
         if (rateRule !== undefined || loudness !== undefined) {
           const output = selectedDevice();
@@ -1083,13 +1244,13 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
         if (dsdMode !== undefined && (negotiated.dsdTransport !== 1 ||
             (dsdMode !== 'off' && !audioPreferences.dsdModes(selectedDevice()?.id).includes(dsdMode))))
           throw errorWith('DSD_ROUTE_UNVERIFIED', '当前输出没有已核验的所选 DSD 路线。');
-        disableAuto();
-        if (!releaseEvidence) {await proveReleased(); context.check();}
+        disableAuto(); boundary.reset();
+        if (!releaseEvidence) {await proveReleased(context); context.check();}
         if (pcm !== undefined) await audioPreferences.setPcm(pcm, context.check);
         if (dsdMode !== undefined) await audioPreferences.setDsdMode(dsdMode, selectedDevice()?.id, context.check);
         publish(); return outputSnapshot();
       });
-    });},
+    }, true);},
     setPrecisionPolicy(value) {return act(undefined, async context => {
       if (!validPrecisionPolicy(value)) throw errorWith('STILL_PRECISION_POLICY_INVALID', 'WASAPI 有效位策略无效。');
       await initialize(); context.check();
@@ -1097,34 +1258,47 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
         if (negotiated.precisionPolicy !== 1) throw errorWith('STILL_PRECISION_POLICY_UNAVAILABLE', '当前本地内核不支持设置 WASAPI 有效位策略。');
         if (value !== audioPreferences.precisionPolicy) {
           if (activeState(native.state) && current?.output.mode === 'wasapi-exclusive') {
-            disableAuto();
-            await proveReleased(); context.check();
+            disableAuto(); boundary.reset();
+            await proveReleased(context); context.check();
           }
           await audioPreferences.setPrecisionPolicy(value, () => context.check());
         }
         publish(); return outputSnapshot();
       });
     }, true);},
-    selectOutput(id) {return act(undefined, async context => {
-      if (!validOutputId(id)) throw errorWith('STILL_OUTPUT_SELECTION_INVALID', '输出标识无效。');
-      await initialize({refreshOutputs: true}); context.check();
-      const host = connection;
-      return write(context, async () => {
-        const output = availableOutputs.find(item => item.id === id);
-        if (!output || host !== connection || status !== 'ready') throw errorWith('STILL_OUTPUT_DISCONNECTED', '所选音频设备当前不可用。');
-        if (selection?.id !== id) {
-          disableAuto();
-          if (!releaseEvidence) {await proveReleased(); context.check();}
-        }
-        await rememberSelection(output, context);
-        setError(null); context.check(); publish(); return outputSnapshot();
-      });
-    }, true);},
+    selectOutput(id) {
+      if (id !== selection?.id) boundary.reset();
+      cancelVolumeIntents();
+      return act(undefined, async context => {
+        if (!validOutputId(id)) throw errorWith('STILL_OUTPUT_SELECTION_INVALID', '输出标识无效。');
+        await initialize(); context.check();
+        const host = connection;
+        return write(context, async () => {
+          const online = () => {
+            const output = availableOutputs.find(item => item.id === id);
+            if (!output || host !== connection || status !== 'ready') throw errorWith('STILL_OUTPUT_DISCONNECTED', '所选音频设备当前不可用。');
+            return output;
+          };
+          if (!availableOutputs.some(item => item.id === id)) {await readOutputs(host); context.check();}
+          online();
+          if (selection?.id !== id) {
+            disableAuto(); boundary.reset();
+            if (!releaseEvidence) {await proveReleased(context); context.check();}
+          }
+          if (volumes.pendingMigration) {await volumes.migrate(selectedDevice()?.id); context.check();}
+          // Never reuse discovery that started while the old stream was still active.
+          if (outputRead?.host === host) {await outputRead.work; context.check();}
+          await readOutputs(host); context.check();
+          await rememberSelection(online(), context);
+          setError(null); context.check(); publish(); return outputSnapshot();
+        });
+      }, true);
+    },
     async audioDetails() {
       await getState();
       const state = snapshot(), outputs = outputSnapshot();
       const hardware = (negotiated.submittedSignalPath === 1 ? state.submittedSignalPath : state.signalPath)?.hardware;
-      return {available: state.available, backendReachable: state.backendReachable, selection: outputs.selected,
+      return {available: state.available, backendReachable: state.backendReachable, selection: outputs.selected, ...gain(),
         configured: selectedDevice(), active: outputs.active, outputConnection: outputs.outputConnection,
         source: state.currentTrack, signalPath: state.signalPath, submittedSignalPath: state.submittedSignalPath,
         pcmProcessing: state.pcmProcessing, pcmPolicy: state.pcmPolicy, dsdTransport: state.dsdTransport,
@@ -1138,6 +1312,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       closed = true; status = 'closed'; const barrier = cancelPending();
       closing = (async () => {
         await barrier; await initialization?.catch(() => {});
+        await flushBookmark('quit');
         const evidence = connection ? await retire(connection) : releaseEvidence;
         return {released: true, evidence: {...evidence}};
       })();

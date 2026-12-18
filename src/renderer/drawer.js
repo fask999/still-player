@@ -76,7 +76,8 @@
       };
     }
 
-    const unmodifiedSamples = Boolean(submitted && unityGain && noDither && !srcApplied && !loudnessApplied);
+    const limitCapped = Number.isFinite(player.volumeLimit) && player.volumeLimit < 1;
+    const unmodifiedSamples = Boolean(submitted && unityGain && noDither && !srcApplied && !loudnessApplied && !limitCapped);
 
     if (isExclusive && unmodifiedSamples) {
       const shortMode = mode === 'wasapi-exclusive' ? '独占' : modeLabel;
@@ -101,6 +102,8 @@
               ? `${pctFmt.format(submission.gainFirst)} → ${pctFmt.format(submission.gainLast)}`
               : pctFmt.format(submission.gainLast)
         );
+      } else if (limitCapped) {
+        dspTags.push(`上限 ${Math.round(player.volumeLimit * 100)}%`);
       }
       if (submission && !noDither) dspTags.push('TPDF');
       return {
@@ -296,6 +299,11 @@
         }
       } else if (isPlayingLocal) {
         volText = Number.isFinite(player.volume) ? `${Math.round(player.volume * 100)}%` : '系统';
+      }
+      if (!transport && Number.isFinite(player.volumeLimit) && player.volumeLimit < 1) {
+        const limitNote = `设备上限 ${Math.round(player.volumeLimit * 100)}%（Bit-Perfect 熄灭）`;
+        volSub = volSub ? `${volSub} · ${limitNote}` : limitNote;
+        if (volState === 'bitperfect') volState = 'src';
       }
       chain.append(renderSignalNode('音量', volText, volSub, volTag, volState));
 

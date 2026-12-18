@@ -596,7 +596,7 @@ function createLyricsService(options) {
   const recentCandidates = new Map();
   let initializing, lastOnlineSettings, onlineSettingsVersion = 0;
   let storageTail = Promise.resolve();
-  let closed = false, storageWritable = true, storageInvalidated = false, stateIdentity = null;
+  let closed = false, storageWritable = options.persistUIState !== false, storageInvalidated = false, stateIdentity = null;
   let bindingBodyBytes = 0, queuedStorageTasks = 0, activeStorageTasks = 0, activeGraphs = 0;
   const maxStateBytes = maxCacheBytes + 64 * MAX_FILE_BYTES;
 
@@ -975,8 +975,8 @@ function createLyricsService(options) {
     if (!initializing) initializing = storageTask(async () => {
       try {
         await safeDirectory(true);
-        await io.mkdir(folder, {recursive: true, mode: 0o700});
-        const stored = await readState();
+        if (storageWritable) await io.mkdir(folder, {recursive: true, mode: 0o700});
+        const stored = !storageWritable && !await regular(statePath) ? null : await readState();
         if (stored) {
           stateIdentity = stored.identity;
           activeGraphs++; reportStorage('graph-open');

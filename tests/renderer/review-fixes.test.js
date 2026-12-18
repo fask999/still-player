@@ -383,7 +383,7 @@ function createDomEnv(htmlSource) {
   return {MiniEvent, MiniEventTarget, MiniElement, doc};
 }
 
-async function bootRenderer(t, {tracks, playlists = [], readOnly = false, localView = 'library', player, ipcOverrides = {}, onImportDroppedFiles} = {}) {
+async function bootRenderer(t, {tracks, playlists = [], readOnly = false, localView = 'library', player, resumeBookmark = null, ipcOverrides = {}, onImportDroppedFiles} = {}) {
   const {MiniEvent, MiniEventTarget, MiniElement, doc} = createDomEnv(HTML_SOURCE);
   const sampleTracks = tracks || [
     {id: 't1', title: 'Track A', artist: 'Artist A', album: 'Album 1', codec: 'flac', sampleRate: 96000, bitsPerSample: 24, channels: 2, duration: 200, path: 'D:\\Music\\a.flac', valid: true, supported: true},
@@ -424,6 +424,7 @@ async function bootRenderer(t, {tracks, playlists = [], readOnly = false, localV
         status: {readOnly}
       },
       player: samplePlayer,
+      resumeBookmark,
       settings: liveSettings,
       sources: {local: {available: true, backendReachable: true, capabilities: {playback: true}, outputConnection: {status: 'connected', output: {id: 'wasapi:dac', name: 'DAC'}}}},
       capabilities: {persistUIState: !readOnly, spectrum: true, exportDiagnostics: !readOnly},
@@ -1189,4 +1190,227 @@ test('Immersive topbar tooltips sit above .listening-cabin stacking context and 
   const css = fs.readFileSync(path.join(RENDERER_DIR, 'room.css'), 'utf8');
   assert.match(css, /\.topbar,\.immersive-top\{[^}]*position:relative;z-index:12\}/);
   assert.match(css, /\[data-tooltip\]\[data-tooltip-pos\]:is\(:hover,:focus-visible\)\{z-index:2\}/);
+});
+
+test('PR2-F1: endLatch integrates into #orderMenu and Ctrl+K, updates #nowSource/#listeningState, toasts release error, and hides in read-only mode', async t => {
+  const occ = 'a'.repeat(64);
+  const basePlayer = {
+    available: true, state: 'playing', source: 'local', lastSource: 'local', generation: 2, revision: 1,
+    position: 12, duration: 200, volume: 1, outputId: 'wasapi:dac', outputRevision: 1, volumeLimit: 1,
+    currentTrackId: 't1', currentTrack: {id: 't1', title: 'Track A', artist: 'Artist A', album: 'Album 1'},
+    playbackOccurrence: occ,
+    playbackOrders: [{id: 0, name: '顺序播放'}, {id: 2, name: '单曲循环'}],
+    playbackOrder: {id: 0, name: '顺序播放'},
+    endLatch: {mode: 'off', state: 'idle', playbackOccurrence: null, editionKey: null, terminalTrackId: null, canArmTrack: true, canArmAlbum: false, error: null}
+  };
+  let rev = 1;
+  const h = await bootRenderer(t, {
+    player: basePlayer,
+    ipcOverrides: {
+      'player:endLatch': p => ({
+        ...basePlayer,
+        revision: ++rev,
+        endLatch: {
+          mode: p.mode,
+          state: p.mode === 'off' ? 'idle' : 'armed',
+          playbackOccurrence: p.mode === 'off' ? null : occ,
+          editionKey: null,
+          terminalTrackId: p.mode === 'off' ? null : 't1',
+          canArmTrack: true,
+          canArmAlbum: false,
+          error: null
+        }
+      })
+    }
+  });
+  const trackBtn = h.$('orderMenu').querySelectorAll('button').find(b => b.dataset.latchMode === 'track');
+  const albumBtn = h.$('orderMenu').querySelectorAll('button').find(b => b.dataset.latchMode === 'album');
+  assert.ok(trackBtn && !trackBtn.disabled);
+  assert.ok(albumBtn && albumBtn.disabled);
+
+  trackBtn.dispatchEvent(new h.MiniEvent('click', {bubbles: true}));
+  await flush(12);
+  const call = h.ipcCalls.find(([ch]) => ch === 'player:endLatch');
+  assert.deepEqual(JSON.parse(JSON.stringify(call?.[1] || null)), {mode: 'track', generation: 2, playbackOccurrence: occ});
+  assert.equal(h.$('nowSource').textContent, '播完这首');
+  assert.equal(h.$('listeningState').textContent, '播完这首');
+  assert.equal(h.$('listeningState').hidden, false);
+  assert.equal(h.$('orderTrigger').classList.contains('is-active'), true);
+
+  // Ctrl+K exposes latch + cancel commands when queried
+  h.runtime.commandPalette.open();
+  h.$('commandPaletteInput').value = '播完';
+  h.$('commandPaletteInput').dispatchEvent(new h.MiniEvent('input', {bubbles: true}));
+  await flush(6);
+  const cmdLabels = h.$('commandPaletteList').querySelectorAll('.cmd-item-title').map(el => el.textContent);
+  assert.ok(cmdLabels.includes('播完这首后停止'));
+  assert.ok(cmdLabels.includes('取消播完即停'));
+  h.runtime.commandPalette.close(false);
+
+  // Release error triggers toast
+  h.runtime.app.updatePlayer({
+    ...basePlayer, revision: ++rev, state: 'stopped', source: null,
+    endLatch: {mode: 'off', state: 'error', playbackOccurrence: occ, editionKey: null, terminalTrackId: 't1', canArmTrack: false, canArmAlbum: false, error: '已停播，独占释放未确认'}
+  });
+  assert.equal(h.$('toast').hidden, false);
+  assert.match(h.$('toast').textContent, /独占释放未确认/);
+
+  // Read-only mode omits latch menu items
+  const ro = await bootRenderer(t, {player: basePlayer, readOnly: true});
+  const roLatch = ro.$('orderMenu').querySelectorAll('button').filter(b => b.dataset.latchNode === 'true');
+  assert.equal(roLatch.length, 0);
+});
+
+test('PR2-F2: volume sends outputRevision, flashes clamp limit, hides Bit-Perfect dot under limit, saves device limit and confirms full-scale DSD', async t => {
+  const basePlayer = {
+    available: true, state: 'playing', source: 'local', lastSource: 'local', generation: 1, revision: 1,
+    position: 10, duration: 200, volume: 0.4, outputId: 'wasapi:dac', outputRevision: 3, volumeLimit: 0.4, volumeClamped: false,
+    currentTrackId: 't1', currentTrack: {id: 't1', title: 'Track A', artist: 'Artist A', album: 'Album 1'},
+    output: {mode: 'wasapi-exclusive', name: 'DAC'},
+    submittedSignalPath: {
+      mode: 'wasapi-exclusive', precisionLoss: 'none',
+      source: {format: 'S24LE', sampleRate: 96000, bitsPerSample: 24, containerBits: 32, channels: 2},
+      output: {format: 'S32LE', sampleRate: 96000, bitsPerSample: 24, containerBits: 32, channels: 2},
+      hardware: {format: 'S32LE', sampleRate: 96000, bitsPerSample: 32, containerBits: 32, channels: 2},
+      submission: {silent: false, gainRamp: false, gainFirst: 1, gainLast: 1, tpdfSamples: '0'}
+    },
+    pcmProcessing: {srcApplied: false, outputOverFullScaleSamples: '0', processedFrames: '0'},
+    playbackOrders: [{id: 0, name: '顺序播放'}], playbackOrder: {id: 0, name: '顺序播放'}
+  };
+  let rev = 1;
+  let dsdConfirmed = false;
+  const h = await bootRenderer(t, {
+    player: basePlayer,
+    ipcOverrides: {
+      'player:volume': p => ({...basePlayer, revision: ++rev, volume: Math.min(p.volume, 0.4), volumeClamped: p.volume > 0.4}),
+      'audio:outputs': () => ({
+        outputs: [{id: 'wasapi:dac', name: 'DAC', typeName: 'WASAPI 独占', mode: 'wasapi-exclusive'}],
+        selected: {id: 'wasapi:dac', name: 'DAC', mode: 'wasapi-exclusive'},
+        outputId: 'wasapi:dac', outputRevision: 3, volume: 0.4, volumeLimit: 0.4, limit: 0.4,
+        dsdTransportSupported: true, verifiedDsdModes: ['dop'], dsdMode: 'off',
+        hifiAnalysisSupported: true, pcmProcessingSupported: true, precisionPolicySupported: true, precisionPolicy: 'preserve',
+        pcmPreferences: {rateRules: [], loudness: {mode: 'off', targetLufs: -14, truePeakDbtp: -1}}
+      }),
+      'audio:preferences': p => {
+        if (p.dsdMode === 'dop' && p.confirmFullScaleDsd !== true) {
+          throw Object.assign(new Error('DSD 将绕过 PCM 音量和上限，以满幅直通。请先确认。'), {code: 'DSD_FULL_SCALE_CONFIRMATION_REQUIRED'});
+        }
+        if (p.dsdMode === 'dop' && p.confirmFullScaleDsd === true) dsdConfirmed = true;
+        return {ok: true};
+      }
+    }
+  });
+  // Under volumeLimit < 1, Bit-Perfect dot stays hidden
+  assert.equal(h.$('volumeBitPerfectDot').hidden, true);
+
+  // Dragging volume above limit sends outputRevision and flashes clamp readout + toast
+  h.$('volume').value = '0.8';
+  h.$('volume').dispatchEvent(new h.MiniEvent('change', {bubbles: true}));
+  await flush(12);
+  const volCall = h.ipcCalls.find(([ch]) => ch === 'player:volume');
+  assert.deepEqual(JSON.parse(JSON.stringify(volCall?.[1] || null)), {volume: 0.8, outputRevision: 3});
+  assert.match(h.$('volumeReadout').textContent, /40%/);
+  assert.match(h.$('toast').textContent, /40%/);
+
+  // Settings -> Audio: per-device limit + DSD full-scale confirmation dialog
+  await h.runtime.features.showAudioSettings('audio');
+  await flush(12);
+  const limitInput = h.$('outputVolumeLimit');
+  assert.ok(limitInput);
+  assert.equal(limitInput.value, '40');
+  limitInput.value = '60';
+  findButtonByText(h.$('dialogBody'), '保存上限').click();
+  await flush(12);
+  const limitCall = h.ipcCalls.find(([ch, p]) => ch === 'audio:preferences' && p.volumeLimit);
+  assert.deepEqual(JSON.parse(JSON.stringify(limitCall?.[1] || null)), {volumeLimit: {deviceId: 'wasapi:dac', limit: 0.6, outputRevision: 3}});
+
+  // Trigger DSD confirmation dialog and confirm full-scale
+  const selects = h.$('dialogBody').querySelectorAll('select');
+  const dsdSelect = selects.find(s => s.querySelectorAll('option').some(o => o.value === 'dop'));
+  assert.ok(dsdSelect);
+  dsdSelect.value = 'dop';
+  findButtonByText(h.$('dialogBody'), '保存 DSD 路线').click();
+  await flush(12);
+  assert.equal(h.$('dialogTitle').textContent, '确认满幅 DSD 直通');
+  findButtonByText(h.$('dialogBody'), '确认满幅直通').click();
+  await flush(12);
+  assert.equal(dsdConfirmed, true);
+});
+
+test('PR2-F2-Tray: Windows tray switch mounts only when traySupported is true and sends desktop.closeToTray', async t => {
+  const h = await bootRenderer(t, {
+    ipcOverrides: {
+      'desktop:status': () => ({
+        available: true, readOnly: false, traySupported: true,
+        tray: {supported: true, enabled: false, active: false},
+        preferences: {preventSleep: true, systemMediaControls: true, closeToTray: false, globalShortcutsEnabled: false},
+        sleepTimer: {status: 'idle', remainingSeconds: 0}
+      })
+    }
+  });
+  const container = h.doc.createElement('div');
+  h.doc.body.append(container);
+  const ctrl = h.win.STILLDesktopControls.create({app: h.runtime.app, bridge: h.win.still, isCurrent: () => true});
+  t.after(() => ctrl.dispose());
+  ctrl.mount(container);
+  await flush(12);
+  const switches = container.querySelectorAll('.desktop-controls__switch input');
+  assert.equal(switches.length, 4);
+  const trayInput = switches[2];
+  trayInput.checked = true;
+  trayInput.dispatchEvent(new h.MiniEvent('change', {bubbles: true}));
+  await flush(12);
+  const patch = h.ipcCalls.find(([ch, p]) => ch === 'settings:update' && p.patch?.desktop?.closeToTray === true);
+  assert.ok(patch);
+});
+
+test('PR2-F3: cold start resumeBookmark renders ghost state without local source, disables seek, resumes via player:resumeBookmark, and clears on stale revision', async t => {
+  const idlePlayer = {
+    available: true, state: 'stopped', source: null, lastSource: null, generation: 1, revision: 1,
+    position: 0, duration: 0, volume: 0.2, currentTrackId: null, currentTrack: null,
+    playbackOrders: [{id: 0, name: '顺序播放'}], playbackOrder: {id: 0, name: '顺序播放'}
+  };
+  let failStale = false;
+  const h = await bootRenderer(t, {
+    player: idlePlayer,
+    resumeBookmark: {
+      revision: 7, trackId: 't1', subsong: 0, title: 'Track A', artist: 'Artist A', album: 'Album 1',
+      coverUrl: '', coverThumbnailUrl: '', position: 65, duration: 200, savedAt: Date.now(), reason: 'pause'
+    },
+    ipcOverrides: {
+      'player:resumeBookmark': p => {
+        if (failStale) throw Object.assign(new Error('书签已失效'), {code: 'STILL_BOOKMARK_CHANGED'});
+        return {...idlePlayer, revision: 2, state: 'playing', source: 'local', currentTrackId: 't1', currentTrack: {id: 't1', title: 'Track A', artist: 'Artist A'}, position: 65, duration: 200, resumedRevision: p.bookmarkRevision};
+      }
+    }
+  });
+  assert.equal(h.runtime.app.state.player.source, null);
+  assert.equal(h.$('playerFooter').classList.contains('is-idle'), false);
+  assert.equal(h.$('nowTitle').textContent, 'Track A');
+  assert.equal(h.$('nowSource').textContent, '上次听到这里');
+  assert.equal(h.$('elapsed').textContent, '1:05');
+  assert.equal(h.$('seek').disabled, true);
+  assert.equal(h.$('toggle').disabled, false);
+
+  // Clicking play invokes player:resumeBookmark (never player:toggle)
+  h.$('toggle').click();
+  await flush(12);
+  const resumeCall = h.ipcCalls.find(([ch]) => ch === 'player:resumeBookmark');
+  assert.deepEqual(JSON.parse(JSON.stringify(resumeCall?.[1] || null)), {bookmarkRevision: 7});
+  assert.equal(h.ipcCalls.some(([ch]) => ch === 'player:toggle'), false);
+  assert.equal(h.runtime.app.state.player.source, 'local');
+
+  // Stale bookmark error clears ghost state back to idle
+  failStale = true;
+  const h2 = await bootRenderer(t, {
+    player: idlePlayer,
+    resumeBookmark: {revision: 9, trackId: 't1', subsong: 0, title: 'Track A', artist: 'Artist A', album: 'Album 1', position: 30, duration: 200},
+    ipcOverrides: {
+      'player:resumeBookmark': () => { throw Object.assign(new Error('书签已失效'), {code: 'STILL_BOOKMARK_CHANGED'}); }
+    }
+  });
+  h2.$('toggle').click();
+  await flush(12);
+  assert.equal(h2.$('playerFooter').classList.contains('is-idle'), true);
+  assert.equal(h2.$('nowTitle').textContent, 'STILL');
 });

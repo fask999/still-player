@@ -297,6 +297,7 @@ test('typed PCM settings drive the verified processing wire and real per-track a
   t.after(() => app.close());
   const handlers = createHandlers({library, localEngine: app});
   await handlers['audio:select']({id: fixtureOutput});
+  await handlers['player:volume']({volume: 1}); // Offline capture requires unit gain.
   const update = value => handlers['audio:preferences'](value);
   const {pcmPreferences} = await update({rateRule: {deviceId: fixtureOutput, sourceRate: 44100, targetRate: 48000, mode: 'fixed'}});
   assert.equal(pcmPreferences.rateRules[0].targetRate, 48000);
@@ -348,7 +349,7 @@ test('normal typed DSD route reads actual helper carrier capacity, pauses, seeks
       await local.initialize();
       const handlers = createHandlers({library, localEngine: local});
       assert.deepEqual((await handlers['audio:select']({id: out})).verifiedDsdModes, ['dop']);
-      await handlers['audio:preferences']({dsdMode: 'dop'});
+      await handlers['audio:preferences']({dsdMode: 'dop', confirmFullScaleDsd: true});
       const opened = await handlers['player:play']({trackId: 'silence'});
       assert.equal(opened.state, 'playing');
       assert.equal(opened.dsdTransport.source, source.toUpperCase());

@@ -44,7 +44,7 @@ function createGStreamerAudioPreferences({dataDir, persist, writePreference, onI
     const fields = new Set([...extended, ...Object.keys(patch)]);
     if (persist) {
       const stored = {version: 1, precisionPolicy: next.precisionPolicy};
-      for (const key of ['pcm', 'dsdMode']) if (fields.has(key)) stored[key] = next[key];
+      for (const key of ['pcm', 'dsdMode', 'dsdDeviceId']) if (fields.has(key)) stored[key] = next[key];
       await writePreference(file, stored, check);
     }
     saved = next;
@@ -54,9 +54,9 @@ function createGStreamerAudioPreferences({dataDir, persist, writePreference, onI
   return {
     get precisionPolicy() {return saved.precisionPolicy;},
     get pcm() {return structuredClone(saved.pcm);},
-    get dsdMode() {return saved.dsdMode;},
+    dsdModeFor(deviceId) {return saved.dsdDeviceId === deviceId ? saved.dsdMode : 'off';},
     dsdModes(deviceId) {return [...(proofs.get(deviceId)?.keys() || [])];},
-    dsdRoute(deviceId) {return proofs.get(deviceId)?.get(saved.dsdMode) ?? null;},
+    dsdRoute(deviceId) {return proofs.get(deviceId)?.get(this.dsdModeFor(deviceId)) ?? null;},
     load() {
       if (!persist) return Promise.resolve();
       loading ||= (async () => {
@@ -66,8 +66,10 @@ function createGStreamerAudioPreferences({dataDir, persist, writePreference, onI
             throw new TypeError('Invalid audio preferences.');
           const dsdMode = value.dsdMode ?? 'off';
           if (!validDsdMode(dsdMode)) throw new TypeError('Invalid DSD preference.');
-          saved = {version: 1, precisionPolicy: value.precisionPolicy, pcm: normalizePcmPreferences(value.pcm), dsdMode};
-          extended = new Set(['pcm', 'dsdMode'].filter(key => Object.hasOwn(value, key)));
+          // Never transfer a full-scale opt-in to another DAC or an unbound legacy route.
+          const dsdDeviceId = typeof value.dsdDeviceId === 'string' ? value.dsdDeviceId : null;
+          saved = {version: 1, precisionPolicy: value.precisionPolicy, pcm: normalizePcmPreferences(value.pcm), dsdMode, dsdDeviceId};
+          extended = new Set(['pcm', 'dsdMode', 'dsdDeviceId'].filter(key => Object.hasOwn(value, key)));
         } catch (error) {
           if (error.code !== 'ENOENT') onInvalid();
         }
@@ -88,7 +90,7 @@ function createGStreamerAudioPreferences({dataDir, persist, writePreference, onI
     async setDsdMode(value, deviceId, check) {
       if (!validDsdMode(value) || (value !== 'off' && !proofs.get(deviceId)?.has(value)))
         throw Object.assign(new Error('当前输出没有已核验的所选 DSD 路线。'), {code: 'DSD_ROUTE_UNVERIFIED'});
-      await update({dsdMode: value}, check);
+      await update({dsdMode: value, dsdDeviceId: value === 'off' ? null : deviceId}, check);
     }
   };
 }

@@ -3,6 +3,7 @@
 const {createWindowPlacementController, resolveWindowPlacement} = require('./window-placement');
 const {readDesktopPreferences} = require('./desktop-preferences');
 const {createPlaybackPowerController} = require('./desktop-power');
+const {createDesktopTray} = require('./desktop-tray');
 const {createSleepTimer} = require('./sleep-timer');
 const {createDesktopShortcuts} = require('./desktop-shortcuts');
 const {mediaCapabilities, createMediaControlsController} = require('./media-controls');
@@ -19,15 +20,18 @@ function desktopWindowOptions({settings, screen}) {
 
 function createDesktopIntegration({window, screen, settings, powerSaveBlocker, globalShortcut, runtimeRoot, mediaManifestSha256,
   getPlayer, getSources, performAction, stopAndRelease, getArtwork, emit = () => {}, onError = () => {},
-  createMediaClient, enabled = true, readOnly = false, clock = {}} = {}) {
+  createMediaClient, trayOptions, enabled = true, readOnly = false, clock = {}} = {}) {
   if (!settings || typeof settings.get !== 'function') throw new Error('Desktop integration requires the existing settings service');
+  enabled = enabled && process.env.STILL_SMOKE_TEST !== '1';
   const active = () => enabled && !readOnly && !shuttingDown;
   let shuttingDown = false, shutdownWork = null, player = null, sources = null, lastStatus = '';
   let preferences = readDesktopPreferences(settings.get());
   let power, sleepTimer, shortcuts, media, placement;
+  const tray = createDesktopTray({...trayOptions, action, onError: report});
   const publicPreferences = () => Object.fromEntries(Object.entries(preferences).filter(([key]) => key !== 'windowPlacement'));
   function status() {
     return {available: active(), readOnly: readOnly || !enabled || shuttingDown, preferences: publicPreferences(),
+      tray: tray.status(), traySupported: tray.status().supported,
       power: power?.getStatus() || {enabled: preferences.preventSleep, active: false, status: 'idle'},
       sleepTimer: sleepTimer?.getStatus() || {status: 'idle', remainingSeconds: 0},
       media: media?.getStatus() || {status: preferences.systemMediaControls ? 'idle' : 'disabled'},
@@ -113,6 +117,7 @@ function createDesktopIntegration({window, screen, settings, powerSaveBlocker, g
   function observeSettings(value) {
     if (shuttingDown) return;
     preferences = readDesktopPreferences(value);
+    tray.configure(active() && preferences.closeToTray);
     power.setEnabled(active() && preferences.preventSleep);
     media.setEnabled(active() && preferences.systemMediaControls);
     shortcuts.configure({desktop: {...preferences, globalShortcutsEnabled: active() && preferences.globalShortcutsEnabled}});
@@ -123,7 +128,7 @@ function createDesktopIntegration({window, screen, settings, powerSaveBlocker, g
     if (shutdownWork) return shutdownWork;
     // Invalidate every pending timer/media command synchronously, before any
     // backend drain or disk flush can await. The power request ends here too.
-    shuttingDown = true; sleepTimer.dispose(); power.dispose(); shortcuts.dispose();
+    shuttingDown = true; tray.dispose(); sleepTimer.dispose(); power.dispose(); shortcuts.dispose();
     const placementFlush = (async () => placement?.flush())();
     const mediaClose = media.dispose().catch(() => report('STILL_DESKTOP_MEDIA_CLOSE'));
     shutdownWork = Promise.resolve().then(async () => {await placementFlush; placement?.dispose(); await mediaClose;});
@@ -131,6 +136,11 @@ function createDesktopIntegration({window, screen, settings, powerSaveBlocker, g
   }
   return {
     restoreWindow() {if (active()) return placement?.restore();},
+    cancelSleepAfterBoundary: sleepTimer.clearAfterRelease,
+    shouldCloseToTray() {
+      if (!active() || !preferences.closeToTray || !tray.ensure()) return false;
+      publish(); return true;
+    },
     observePlayer, observeSources, observeSettings,
     getStatus: status,
     handlers: {

@@ -82,13 +82,13 @@ function loadSettings(raw) {
   if (!result.lyrics.showOriginal && !result.lyrics.showTranslation) result.lyrics.showOriginal = true;
   return result;
 }
-function createSettingsService({dataDir}) {
+function createSettingsService({dataDir, persistUIState = true}) {
   const file = path.join(dataDir, 'settings.json');
   const reader = createMediaFileReader();
   let value = clone(DEFAULTS);
   let pending = Promise.resolve();
   let closed = false;
-  let readOnly = false;
+  let readOnly = !persistUIState;
   async function pruneInvalidBackups() {
     try {
       const entries = (await fs.readdir(dataDir))
@@ -101,12 +101,12 @@ function createSettingsService({dataDir}) {
   }
   return {
     async initialize() {
-      await fs.mkdir(dataDir, {recursive: true});
+      if (persistUIState) await fs.mkdir(dataDir, {recursive: true});
       try {
         const {bytes} = await reader.read(file, {maxBytes: MAX_SETTINGS_BYTES});
         value = loadSettings(JSON.parse(bytes.toString('utf8')));
       } catch (error) {
-        if (error.code !== 'ENOENT') {
+        if (persistUIState && error.code !== 'ENOENT') {
           // Retain an unreadable file for inspection; if backup fails, enter read-only mode so it is never overwritten.
           try {
             const backup = `${file}.invalid-${Date.now()}`;

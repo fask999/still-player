@@ -7,6 +7,7 @@ const channels = new Set([
   'source:status', 'backend:retry',
   'library:list', 'library:quality', 'library:requestCovers', 'library:import', 'library:refresh', 'library:remove', 'library:reveal',
   'playlist:importM3U8', 'playlist:exportM3U8', 'playlist:create', 'playlist:rename', 'playlist:delete', 'playlist:addTracks', 'playlist:removeItem', 'playlist:moveItem',
+  'player:resumeBookmark', 'player:endLatch',
   'player:state', 'player:context', 'player:spectrum', 'player:play', 'player:toggle', 'player:pause', 'player:stop', 'player:next', 'player:previous', 'player:seek', 'player:volume', 'player:order',
   'queue:list', 'queue:add', 'queue:remove', 'queue:clear', 'audio:outputs', 'audio:select', 'audio:details', 'audio:precisionPolicy',
   'audio:preferences', 'hifi:choose', 'hifi:analyze', 'hifi:album', 'hifi:compare', 'hifi:cancelAnalysis',

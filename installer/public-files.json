@@ -77,6 +77,9 @@
       "path": "src/main/desktop-shortcuts.js"
     },
     {
+      "path": "src/main/desktop-tray.js"
+    },
+    {
       "path": "src/main/diagnostics.js"
     },
     {
@@ -164,6 +167,12 @@
       "path": "src/main/online-artwork.js"
     },
     {
+      "path": "src/main/output-volume-store.js"
+    },
+    {
+      "path": "src/main/playback-boundary.js"
+    },
+    {
       "path": "src/main/playback-context.js"
     },
     {
@@ -186,6 +195,9 @@
     },
     {
       "path": "src/main/quality-query.js"
+    },
+    {
+      "path": "src/main/resume-bookmark.js"
     },
     {
       "path": "src/main/runtime-assets.json"

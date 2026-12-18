@@ -91,7 +91,9 @@ async function runDesktopSmoke({mainWindow, dataDir, version, getState, getActua
       return {finiteAnimations:finite.length,timedOut};
     })()`);
     await pause(150);
-    await fs.writeFile(path.join(dataDir, `${name}.png`), (await mainWindow.webContents.capturePage()).toPNG());
+    // Only an explicit external evidence harness may supply an artifact directory.
+    // The read-only application passes none, never its library directory.
+    if (dataDir) await fs.writeFile(path.join(dataDir, `${name}.png`), (await mainWindow.webContents.capturePage()).toPNG());
     report.screenshots.push({name: `${name}.png`, animationSettlement, ...await execute(`(() => {
       const clip = document.getElementById('content')?.getBoundingClientRect();
       const visibleTrackRowRects = [...document.querySelectorAll('.track-row')].map(row => {
@@ -163,7 +165,7 @@ async function runDesktopSmoke({mainWindow, dataDir, version, getState, getActua
     report.passed = !report.diagnostics.some(item => item.level === 'error') && !report.dom.missingImages.length && !report.screenshots.some(item => item.horizontalOverflow);
   } catch (error) {report.diagnostics = readDiagnostics(); report.error = error.message; report.passed = false; await capture('desktop-smoke-failed').catch(() => {});}
   report.completedAt = new Date().toISOString();
-  await fs.writeFile(path.join(dataDir, 'desktop-smoke.json'), JSON.stringify(report, null, 2));
+  if (dataDir) await fs.writeFile(path.join(dataDir, 'desktop-smoke.json'), JSON.stringify(report, null, 2));
   return report;
 }
 

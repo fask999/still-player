@@ -34,6 +34,16 @@
         {id: 'cmd:toggle', group: '播放', icon: playing ? 'pause' : 'play', title: playing ? '暂停' : '播放', sub: '', hint: 'Space', run: () => app.commandTransport('toggle')},
         {id: 'cmd:next', group: '播放', icon: 'next', title: '下一曲', sub: '', hint: 'Ctrl →', run: () => app.commandTransport('next')},
         {id: 'cmd:prev', group: '播放', icon: 'previous', title: '上一曲', sub: '', hint: 'Ctrl ←', run: () => app.commandTransport('previous')},
+        ...(() => {
+          const latch = app.state.player?.endLatch;
+          if (!canSave || app.state.player?.readOnly === true || !latch) return [];
+          const armed = app.state.player.source === 'local' && latch.state === 'armed';
+          const out = [];
+          if (latch.canArmTrack) out.push({id: 'cmd:latch-track', group: '播放', icon: 'pause', title: '播完这首后停止', sub: '', hint: armed && latch.mode === 'track' ? '当前' : '', run: () => extensions.features?.setEndLatch?.('track')});
+          if (latch.canArmAlbum) out.push({id: 'cmd:latch-album', group: '播放', icon: 'album', title: '播完这张专辑后停止', sub: '', hint: armed && latch.mode === 'album' ? '当前' : '', run: () => extensions.features?.setEndLatch?.('album')});
+          if (armed) out.push({id: 'cmd:latch-off', group: '播放', icon: 'close', title: '取消播完即停', sub: '', hint: '', run: () => extensions.features?.setEndLatch?.('off')});
+          return out;
+        })(),
         {id: 'cmd:settings', group: '音频', icon: 'settings', title: '音频与设置', sub: '', hint: '', run: () => extensions.features?.showAudioSettings?.('audio')},
         ...(writable ? [
           {id: 'cmd:import-folder', group: '曲库', icon: 'folder', title: '导入文件夹', sub: '', hint: '', run: () => app.importMusic('folder')},

@@ -8,7 +8,7 @@
   const $ = id => document.getElementById(id);
   const state = {
     view: 'albums', detail: null, qualityView: null, query: '', sort: 'order', facet: 'all', library: {tracks: [], playlists: []},
-    player: {available: false, state: 'unavailable'}, settings: {}, ready: false, immersive: false, viewDirty: false,
+    player: {available: false, state: 'unavailable'}, resumeBookmark: null, settings: {}, ready: false, immersive: false, viewDirty: false,
     browseSource: 'local', sources: {}, capabilities: {}
   };
   const labels = {
@@ -2148,14 +2148,16 @@
     extensions.glass?.settingsChanged(settings);
     if (extensions.features) extensions.features.settingsChanged(settings);
   }
+  function volumeOwnerKey(player = state.player) { return `${player?.source || ''}:${player?.outputId || ''}:${player?.outputRevision ?? ''}`; }
   function updateControlAvailability() {
     const player = state.player, available = player.available === true;
+    const hasBookmark = Boolean(!player.currentTrack && !player.currentTrackId && state.resumeBookmark && state.capabilities.persistUIState === true);
     for (const [id, label] of [['previous', '上一曲'], ['toggle', player.state === 'playing' ? '暂停' : '播放'], ['next', '下一曲']]) {
       const startsLocalPlayback = id !== 'toggle' || player.state !== 'playing';
       const blockedLocal = startsLocalPlayback && !localAvailable();
-      $(id).disabled = !available || blockedLocal;
+      $(id).disabled = id === 'toggle' && hasBookmark ? !localAvailable() : (!available || blockedLocal);
       setTooltip($(id), blockedLocal ?
-        state.sources.local?.message || '请先检查原音频设备与播放内核' : label);
+        state.sources.local?.message || '请先检查原音频设备与播放内核' : (id === 'toggle' && hasBookmark ? '从上次位置继续播放' : label));
     }
     $('seek').disabled = !available || !(Number(player.duration) > 0);
     $('waveSeek').classList.toggle('disabled', $('seek').disabled);
@@ -2201,7 +2203,8 @@
     const previous = state.player;
     if (previous.source !== player.source) clearVolumeWheelTimer();
     if (seekOwner && seekOwner !== playbackIdentity(player)) { seeking = false; seekOwner = null; seekCanceled = true; }
-    if (volumeOwner && volumeOwner !== player.source) { clearVolumeWheelTimer(); volumeEditing = false; volumeOwner = null; volumeCanceled = true; syncVolumeReadout(false); }
+    if (volumeOwner && volumeOwner !== volumeOwnerKey(player)) { clearVolumeWheelTimer(); volumeEditing = false; volumeOwner = null; volumeCanceled = true; syncVolumeReadout(false); }
+    if (player.source === 'local' || player.currentTrack || player.currentTrackId) state.resumeBookmark = null;
     const availabilityChanged = (previous.available === true) !== (player.available === true);
     const trackChanged = browseTrackKey(previous) !== browseTrackKey(player);
     state.player = player;
@@ -2218,6 +2221,8 @@
       previous.readOnly !== player.readOnly || previous.controlsReady !== player.controlsReady ||
       previous.generation !== player.generation || previous.duration !== player.duration ||
       previous.volume !== player.volume || previous.error !== player.error ||
+      previous.outputId !== player.outputId || previous.outputRevision !== player.outputRevision ||
+      previous.volumeLimit !== player.volumeLimit || previous.volumeClamped !== player.volumeClamped ||
       previous.simulatedUIFixture !== player.simulatedUIFixture || previous.fixtureLabel !== player.fixtureLabel ||
       previous.playbackOrder?.id !== player.playbackOrder?.id || previous.playbackOrder?.name !== player.playbackOrder?.name ||
       !samePlaybackOrders(previous.playbackOrders, player.playbackOrders) ||
@@ -2227,8 +2232,8 @@
       previous.outputConnection?.retryRequired !== player.outputConnection?.retryRequired ||
       previous.outputConnection?.selectionMatches !== player.outputConnection?.selectionMatches ||
       previous.stale !== player.stale || previous.controlUncertain !== player.controlUncertain ||
-      JSON.stringify([previous.signalPath, previous.submittedSignalPath, previous.pcmProcessing, previous.pcmPolicy, previous.dsdTransport]) !==
-      JSON.stringify([player.signalPath, player.submittedSignalPath, player.pcmProcessing, player.pcmPolicy, player.dsdTransport]);
+      JSON.stringify([previous.signalPath, previous.submittedSignalPath, previous.pcmProcessing, previous.pcmPolicy, previous.dsdTransport, previous.endLatch]) !==
+      JSON.stringify([player.signalPath, player.submittedSignalPath, player.pcmProcessing, player.pcmPolicy, player.dsdTransport, player.endLatch]);
     if (!metaChanged) {
       if (!seeking) {
         const clamped = Math.min(position, duration);
@@ -2437,7 +2442,7 @@
     trigger.setAttribute('aria-expanded', String(next));
     wrap.classList.toggle('open', next);
     if (next) {
-      const items = Array.from(menu.children);
+      const items = Array.from(menu.children).filter(item => !item.disabled);
       (items.find(item => item.classList.contains('selected')) || items[0])?.focus({preventScroll: true});
     } else if (returnFocus) trigger.focus({preventScroll: true});
   }
@@ -2555,6 +2560,7 @@
   }
   $('closeDialog').addEventListener('click', closeDialog);
   async function commandTransport(id) {
+    if (id === 'toggle' && !state.player.currentTrack && !state.player.currentTrackId && state.resumeBookmark) return extensions.features?.resumeFromBookmark?.() ?? null;
     const channel = {previous: 'player:previous', toggle: 'player:toggle', next: 'player:next'}[id];
     if (!channel || $(id).disabled) return null;
     if (id === 'previous' || id === 'next') { lastTrackDirection = id === 'previous' ? -1 : 1; lastTrackDirectionAt = Date.now(); }
@@ -2757,31 +2763,25 @@
       volumeWheelTimer = null;
     }
   }
-  function commitNudgedVolume(next, sourceAtWheel) {
-    if ($('volume')?.disabled || state.player.source !== sourceAtWheel) return;
-    invoke('player:volume', {volume: next}).then(result => {
-      updatePlayer(result || state.player);
-    });
+  async function commitVolume(value) {
+    const rev = state.player.outputRevision;
+    const result = await invoke('player:volume', Number.isSafeInteger(rev) ? {volume: value, outputRevision: rev} : {volume: value});
+    updatePlayer(result || state.player);
+    const lim = Number(result?.volumeLimit ?? state.player.volumeLimit);
+    if (result && Number.isFinite(lim) && lim < 1 && (result.volumeClamped === true || value > lim + 0.001)) extensions.features?.flashVolumeLimit?.(lim);
+    return result;
   }
+  function commitNudgedVolume(next, ownerAtWheel) { if (!$('volume')?.disabled && volumeOwnerKey() === ownerAtWheel) void commitVolume(next); }
   function nudgeVolume(delta, {debounce = true} = {}) {
     const input = $('volume');
     if (!input || input.disabled) return;
-    const next = Math.round(Math.max(0, Math.min(1, (Number(input.value) || 0) + delta)) * 100) / 100;
-    const sourceAtWheel = state.player.source;
-    input.value = String(next);
-    paintRange(input);
-    syncVolumeReadout(true);
+    const next = Math.round(Math.max(0, Math.min(1, (Number(input.value) || 0) + delta)) * 100) / 100, ownerAtWheel = volumeOwnerKey();
+    input.value = String(next); paintRange(input); syncVolumeReadout(true);
     if (volumeReadoutTimer) clearTimeout(volumeReadoutTimer);
     volumeReadoutTimer = setTimeout(() => { volumeReadoutTimer = null; syncVolumeReadout(false); }, 900);
     clearVolumeWheelTimer();
-    if (!debounce) {
-      commitNudgedVolume(next, sourceAtWheel);
-      return;
-    }
-    volumeWheelTimer = setTimeout(() => {
-      volumeWheelTimer = null;
-      commitNudgedVolume(next, sourceAtWheel);
-    }, 80);
+    if (!debounce) { commitNudgedVolume(next, ownerAtWheel); return; }
+    volumeWheelTimer = setTimeout(() => { volumeWheelTimer = null; commitNudgedVolume(next, ownerAtWheel); }, 80);
   }
   $('volumeControl')?.addEventListener('wheel', event => {
     const input = $('volume');
@@ -2796,13 +2796,10 @@
     const current = Math.max(0, Math.min(1, Number(input.value) || 0));
     const target = current <= 0.001 ? Math.max(0.1, Math.min(1, lastAudibleVolume || 0.72)) : 0;
     if (current > 0.01) lastAudibleVolume = current;
-    input.value = String(target);
-    paintRange(input);
-    syncVolumeReadout(false);
-    const result = await invoke('player:volume', {volume: target});
-    if (result) updatePlayer(result); else updatePlayer(state.player);
+    input.value = String(target); paintRange(input); syncVolumeReadout(false);
+    await commitVolume(target);
   });
-  const beginVolume = () => { clearVolumeWheelTimer(); volumeOwner = state.player.source; volumeCanceled = false; if (!$('volume').disabled) syncVolumeReadout(true); };
+  const beginVolume = () => { clearVolumeWheelTimer(); volumeOwner = volumeOwnerKey(); volumeCanceled = false; if (!$('volume').disabled) syncVolumeReadout(true); };
   const endVolumeReadout = () => { syncVolumeReadout(false); };
   $('volume').addEventListener('pointerdown', beginVolume);
   $('volume').addEventListener('pointerup', endVolumeReadout);
@@ -2815,8 +2812,8 @@
       volumeReadoutTimer = setTimeout(() => { volumeReadoutTimer = null; syncVolumeReadout(false); }, 900);
     }
   });
-  $('volume').addEventListener('input', event => { clearVolumeWheelTimer(); if (volumeCanceled) { updatePlayer(state.player); return; } if (!volumeOwner) volumeOwner = state.player.source; volumeEditing = true; paintRange(event.target); syncVolumeReadout(true); });
-  $('volume').addEventListener('change', async event => { clearVolumeWheelTimer(); const canceled = volumeCanceled || (volumeOwner && volumeOwner !== state.player.source); volumeEditing = false; volumeOwner = null; volumeCanceled = false; syncVolumeReadout(false); if ($('volume').disabled || canceled) { updatePlayer(state.player); return; } const result = await invoke('player:volume', {volume: Number(event.target.value)}); if (result) updatePlayer(result); else updatePlayer(state.player); });
+  $('volume').addEventListener('input', event => { clearVolumeWheelTimer(); if (volumeCanceled) { updatePlayer(state.player); return; } if (!volumeOwner) volumeOwner = volumeOwnerKey(); volumeEditing = true; paintRange(event.target); syncVolumeReadout(true); });
+  $('volume').addEventListener('change', async event => { clearVolumeWheelTimer(); const canceled = volumeCanceled || (volumeOwner && volumeOwner !== volumeOwnerKey()); volumeEditing = false; volumeOwner = null; volumeCanceled = false; syncVolumeReadout(false); if ($('volume').disabled || canceled) { updatePlayer(state.player); return; } await commitVolume(Number(event.target.value)); });
   $('volume').addEventListener('pointercancel', () => { clearVolumeWheelTimer(); volumeEditing = false; volumeOwner = null; volumeCanceled = true; syncVolumeReadout(false); updatePlayer(state.player); });
   let orderOwner = null, orderMenuOpen = false, orderMenuSignature = '';
   const orderOwnerKey = () => JSON.stringify([state.player.source || state.player.lastSource || 'local', state.player.generation, $('playbackOrder').dataset.signature]);
@@ -2839,7 +2836,7 @@
     wrap.classList.toggle('open', next);
     if (next) {
       orderOwner = orderOwnerKey();
-      const items = Array.from(menu.children);
+      const items = Array.from(menu.children).filter(item => item.classList?.contains('order-option') && !item.disabled);
       (items.find(item => item.classList.contains('selected')) || items[0])?.focus({preventScroll: true});
     } else {
       orderOwner = null;
@@ -2888,10 +2885,12 @@
       }
     }
     for (const option of menu.children) {
+      if (!option.dataset?.orderId) continue;
       const selected = activeId !== '' && option.dataset.orderId === activeId;
       option.classList.toggle('selected', selected);
       option.setAttribute('aria-selected', String(selected));
     }
+    extensions.features?.syncOrderLatchMenu?.(menu, trigger, () => setOrderMenuOpen(false, true));
     if (orderMenuOpen && (trigger.disabled || (orderOwner !== null && orderOwner !== orderOwnerKey()))) setOrderMenuOpen(false);
   }
   $('orderTrigger')?.addEventListener('click', () => {
@@ -2902,12 +2901,13 @@
     if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && !$('orderTrigger').disabled) {
       event.preventDefault();
       if (!orderMenuOpen) setOrderMenuOpen(true);
-      const items = Array.from($('orderMenu').children);
+      const items = Array.from($('orderMenu').children).filter(item => item.classList?.contains('order-option') && !item.disabled);
       const selected = items.find(item => item.classList.contains('selected')) || items[event.key === 'ArrowUp' ? items.length - 1 : 0];
       selected?.focus();
     }
   });
   popover.wireMenuKeyboard($('orderMenu'), {
+    itemSelector: '.order-option',
     onClose: returnFocus => setOrderMenuOpen(false, returnFocus),
     onTab: () => { $('orderTrigger')?.focus({preventScroll: true}); setOrderMenuOpen(false); }
   }, listenerOptions);
@@ -3332,7 +3332,7 @@
     registerStillListener('error', error => { if (error?.channel === 'library:sync') notify(error.message); });
     const data = await invoke('app:bootstrap');
     if (data) {
-      applyLibrary(data.library || state.library); state.sources = data.sources || {}; state.capabilities = data.capabilities || {}; state.ready = true;
+      applyLibrary(data.library || state.library); state.sources = data.sources || {}; state.capabilities = data.capabilities || {}; state.resumeBookmark = data.resumeBookmark && typeof data.resumeBookmark === 'object' ? data.resumeBookmark : null; state.ready = true;
       if (labels[data.settings?.appearance?.localView]) state.view = data.settings.appearance.localView;
       document.querySelectorAll('.nav-item[data-view]').forEach(item => {
         const active = item.dataset.view === state.view; item.classList.toggle('active', active);
@@ -3377,10 +3377,11 @@
     acceptAppearance(appearance) { if (!appearance || !/^#[0-9A-Fa-f]{6}$/.test(appearance.accentColor) || !['none', 'color'].includes(appearance.accentMode)) return false; state.settings = {...state.settings, appearance: {...state.settings.appearance, accentColor: appearance.accentColor.toUpperCase(), accentMode: appearance.accentMode}}; return true; },
     acceptMusicBrainzContact(contact) { if (typeof contact !== 'string' || contact.length > 200) return false; state.settings = {...state.settings, onlineCovers: {...state.settings.onlineCovers, musicBrainzContact: contact}}; return true; },
     setListening(value) { if (typeof value !== 'boolean') return false; if (value) { if (cancelSearch(true) || trackListRenderFrame !== null) state.viewDirty = true; cancelPendingTrackList({keepVirtual: true}); releaseCovers($('viewContent'), true); restoreCovers($('immersive')); } else { releaseCovers($('immersive'), true); if (!state.viewDirty) restoreCovers($('viewContent')); } state.immersive = value; return true; },
-    clearViewDirty() { state.viewDirty = false; }
+    clearViewDirty() { state.viewDirty = false; },
+    clearResumeBookmark() { state.resumeBookmark = null; }
   });
   for (const id of ['importFiles', 'importFolder', 'createPlaylist', 'topImportButton']) { if ($(id)) markLibraryWrite($(id)); }
-  return Object.freeze({state: readonly(state), actions, start, dispose, $, node, icon, button, titled, clean, time, isMotionReduced, createEqualizerIcon, paintRange, cover, coverUrl, isSafeCoverUrl, coverReference, releaseCovers, clearContent, scrollTrackIntoView, browseTrackKey, getBrowseScroll, restoreBrowseScroll, configureRoving, retryVisibleArtwork, empty, notify, tryInvoke, invoke, importMusic, importM3U8, refreshLibrary, openQualityView, albumKey, leaveLab, playlistOrderSignature, openContextMenu, closeContextMenu, attachSlidingPill, syncSlidingPills, createGlassSelect, syncFooterAudioTooltip, closeOrderMenu: () => popovers.closeAll(false), libraryWritable, markLibraryWrite, tracks: () => readonly(tracks()), playlists: () => readonly(playlists()), getTrack: id => readonly(libraryStore.getTrack(id)), localAvailable, playRequest, commandTransport, consumeTrackDirection, seekPlayer, cancelSeekPreview, isPlaybackPending: () => !!pendingRow || transportPending > 0, render, updatePlayer, applyLibrary, applySettings, openDetail, setView, selectSource, openDialog, closeDialog});
+  return Object.freeze({state: readonly(state), actions, start, dispose, $, node, icon, button, titled, setTooltip, clean, time, isMotionReduced, createEqualizerIcon, paintRange, paintDuration, syncVolumeReadout, cover, coverUrl, isSafeCoverUrl, coverReference, releaseCovers, clearContent, scrollTrackIntoView, browseTrackKey, getBrowseScroll, restoreBrowseScroll, configureRoving, retryVisibleArtwork, empty, notify, tryInvoke, invoke, importMusic, importM3U8, refreshLibrary, openQualityView, albumKey, leaveLab, playlistOrderSignature, openContextMenu, closeContextMenu, attachSlidingPill, syncSlidingPills, createGlassSelect, syncFooterAudioTooltip, closeOrderMenu: () => popovers.closeAll(false), libraryWritable, markLibraryWrite, tracks: () => readonly(tracks()), playlists: () => readonly(playlists()), getTrack: id => readonly(libraryStore.getTrack(id)), localAvailable, playRequest, commandTransport, consumeTrackDirection, seekPlayer, cancelSeekPreview, isPlaybackPending: () => !!pendingRow || transportPending > 0, render, updatePlayer, applyLibrary, applySettings, openDetail, setView, selectSource, openDialog, closeDialog});
   }
   (window.StillModules ||= []).push({name: 'app', create: createApp});
 })();

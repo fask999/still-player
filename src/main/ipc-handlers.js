@@ -325,7 +325,7 @@ async function resolveHifiAlbum(library, track, {libraryView} = {}) {
 }
 
 function createHandlers({library, localEngine, lyrics, settings, dialog, shell, dataDir, emit = () => {}, window, version, getRestoreInfo, getLibrarySnapshot, getLibraryTracks, findLibraryTrackByLocation, getPlayerTracks, getQueueTracks, getLibraryPlaylist, libraryReturnsDeltas = false, onSettingsChanged, coordinator, getBackendInfo, retryBackend, prepareLibraryPaths, persistUIState = true, getRuntimeState = () => ({}), getSafeOwnedExitTarget, canRequestSafeOwnedExit, requestSafeOwnedExit,
-  libraryView, exportDiagnostics, observeDiagnosticPlayer, observeDiagnosticSources, getLyricsTrack, decorateLibrarySnapshot = value => value, decorateTrack, decorateLibraryTrack = decorateTrack, readSpectrum, spectrumSupported = false, hifiAnalysis, analysisStore, abxPreview}) {
+  libraryView, resumeBookmark, exportDiagnostics, observeDiagnosticPlayer, observeDiagnosticSources, getLyricsTrack, decorateLibrarySnapshot = value => value, decorateTrack, decorateLibraryTrack = decorateTrack, readSpectrum, spectrumSupported = false, hifiAnalysis, analysisStore, abxPreview}) {
   const localPlayback = localEngine || {};
   const playback = coordinator || createPlaybackCoordinator({engines: {local: localPlayback}});
   const withNormalOutput = action => playback.withNormalOutput ? playback.withNormalOutput(action) : action();
@@ -615,6 +615,7 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       const sources = await sourceStatus();
       const lyricsState = await lyrics?.initialize?.();
       return {library: await snapshot(), player: await player(), settings: settings.get(), ...sources,
+        resumeBookmark: persistUIState && resumeBookmark ? await resumeBookmark.view(library) : null,
         ...(lyricsState?.warning ? {lyricsWarning: '歌词状态只读，已保留原文件。暂时无法保存绑定和偏移。'} : {}),
         capabilities: {...(localEngine ? {engine: 'GStreamer', transport: 'owned-stdio'} : {}), nativeDialogs: true,
           ...(typeof localPlayback.capabilities === 'function' ? await localPlayback.capabilities() : {}),
@@ -662,7 +663,14 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       return importLibraryPaths(rawPaths, {strictPaths: true});
     },
     'library:refresh': mutateLibrary(() => library.refresh()),
-    'library:remove': mutateLibrary(p => library.remove(ids(p.ids))),
+    'library:remove': mutateLibrary(async p => {
+      const removed = ids(p.ids), result = await library.remove(removed);
+      if (persistUIState && resumeBookmark) {
+        if (localPlayback.discardRemovedTracks) await localPlayback.discardRemovedTracks(removed);
+        else await resumeBookmark.clear(id => removed.includes(id));
+      }
+      return result;
+    }),
     'library:reveal': p => library.reveal(string(p.id)),
     'playlist:importM3U8': async p => {
       hifiInput(p, []);
@@ -704,6 +712,24 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       return library.movePlaylistItem(string(p.id), fromIndex, toIndex);
     }),
     'player:state': player,
+    'player:endLatch': mutatePlayer(p => {
+      const {mode, generation, playbackOccurrence} = hifiInput(p, ['mode'], ['generation', 'playbackOccurrence']);
+      if (!persistUIState || !['off', 'track', 'album'].includes(mode) ||
+          (generation !== undefined && (!Number.isSafeInteger(generation) || generation < 0)) ||
+          (playbackOccurrence !== undefined && (typeof playbackOccurrence !== 'string' || !/^[a-f0-9]{64}$/.test(playbackOccurrence))))
+        throw new TypeError('播完即停请求无效。');
+      return playback.setEndLatch({mode, generation, playbackOccurrence});
+    }),
+    'player:resumeBookmark': mutatePlayer(p => {
+      if (!persistUIState || !resumeBookmark) throw new Error('当前模式无法续听。');
+      const {bookmarkRevision} = hifiInput(p, ['bookmarkRevision']);
+      if (!Number.isSafeInteger(bookmarkRevision) || bookmarkRevision < 1) throw new TypeError('续听修订号无效。');
+      return playback.play({source: 'local', prepare: async context => {
+        const {track, row} = await resumeBookmark.resolve(library, bookmarkRevision);
+        context.check();
+        return {locations: [checkedLocation(track, row.trackId)], resumeBookmark: row};
+      }});
+    }),
     'player:play': mutatePlayer(async p => {
       const {source = 'local'} = p;
       if (source !== 'local') throw new Error('Invalid playback source');
@@ -779,7 +805,13 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       if (!local) throw new Error('播放定位来源或曲目无效。');
       return playback.commandForCurrentSource(source, playback.currentGeneration(), 'seek', {position, playbackOccurrence});
     }),
-    'player:volume': mutatePlayer(p => playback.command('setVolume', numeric(p.volume, 0, 1, 'volume'))),
+    'player:volume': mutatePlayer(p => {
+      const volume = numeric(p.volume, 0, 1, 'volume');
+      const revision = p.outputRevision === undefined ? localPlayback.outputRevision?.() : hifiInteger(p.outputRevision, 0, Number.MAX_SAFE_INTEGER);
+      if (localPlayback.outputRevision && revision !== localPlayback.outputRevision())
+        throw Object.assign(new Error('输出设备已改变，请刷新后重试。'), {code: 'STILL_OUTPUT_CHANGED'});
+      return playback.command('setVolume', revision === undefined ? volume : {volume, outputRevision: revision});
+    }),
     'player:order': mutatePlayer(p => {
       const id = typeof p.id === 'string' && /^\d+$/.test(p.id) ? Number(p.id) : p.id;
       numeric(id, 0, 10000, 'playback order ID');
@@ -811,8 +843,17 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       emit('player', await player()); return result;
     }),
     'audio:preferences': p => withNormalOutput(async () => {
-      const {rateRule, loudness, dsdMode} = hifiInput(p, [], ['rateRule', 'loudness', 'dsdMode']);
-      if (Object.keys(p).length !== 1) throw new TypeError('每次保存一项音频设置。');
+      const {rateRule, loudness, dsdMode, confirmFullScaleDsd, volumeLimit} = hifiInput(p, [],
+        ['rateRule', 'loudness', 'dsdMode', 'confirmFullScaleDsd', 'volumeLimit']);
+      if ([rateRule, loudness, dsdMode, volumeLimit].filter(value => value !== undefined).length !== 1 ||
+          (Object.hasOwn(p, 'confirmFullScaleDsd') && (typeof confirmFullScaleDsd !== 'boolean' || dsdMode === undefined)))
+        throw new TypeError('每次保存一项音频设置。');
+      if (volumeLimit !== undefined) {
+        const rule = hifiInput(volumeLimit, ['deviceId', 'limit'], ['outputRevision']);
+        string(rule.deviceId, 'output ID');
+        numeric(rule.limit, 0.05, 1, 'volume limit');
+        if (rule.outputRevision !== undefined) hifiInteger(rule.outputRevision, 0, Number.MAX_SAFE_INTEGER);
+      }
       if (rateRule !== undefined) {
         const rule = hifiInput(rateRule, ['deviceId', 'sourceRate', 'mode'], ['targetRate']);
         string(rule.deviceId, 'output ID');
@@ -827,7 +868,7 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
             ![value.targetLufs, value.truePeakDbtp].every(Number.isFinite)) throw new TypeError('响度设置无效。');
       }
       if (dsdMode !== undefined && !['off', 'dop', 'asio-native'].includes(dsdMode)) throw new TypeError('DSD 路线无效。');
-      const result = await localPlayback.setAudioPreferences({rateRule, loudness, dsdMode});
+      const result = await localPlayback.setAudioPreferences({rateRule, loudness, dsdMode, confirmFullScaleDsd, volumeLimit});
       emit('player', await player()); return result;
     }),
     'audio:precisionPolicy': p => withNormalOutput(async () => {

@@ -3,6 +3,7 @@
 const {validateWindowPlacement} = require('./window-placement');
 
 const DESKTOP_DEFAULTS = Object.freeze({
+  closeToTray: false,
   preventSleep: true,
   systemMediaControls: true,
   globalShortcutsEnabled: false,
@@ -13,7 +14,7 @@ const DESKTOP_DEFAULTS = Object.freeze({
   windowPlacement: null
 });
 const HOTKEY_ACTIONS = Object.freeze({toggle: 'hotkeyToggle', previous: 'hotkeyPrevious', next: 'hotkeyNext', showWindow: 'hotkeyShowWindow'});
-const BOOLEAN_KEYS = new Set(['preventSleep', 'systemMediaControls', 'globalShortcutsEnabled']);
+const BOOLEAN_KEYS = new Set(['closeToTray', 'preventSleep', 'systemMediaControls', 'globalShortcutsEnabled']);
 const HOTKEY_KEYS = new Set(Object.values(HOTKEY_ACTIONS));
 const NAMED_KEYS = new Map(['Space', 'Left', 'Right', 'Up', 'Down', 'Home', 'End', 'PageUp', 'PageDown', 'Insert', 'Delete'].map(key => [key.toLowerCase(), key]));
 
