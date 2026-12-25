@@ -102,7 +102,7 @@ function planLevels(analysis, range, levelMatch, peakLimitDbfs) {
 // its lease or reject with no outstanding ownership. A rejected/aborted play
 // may still need release. Adapters bound pending work. Private playback state,
 // identifiers, spectrum, media session, and diagnostics stay inside the lease.
-function createAbxService({analyzePair, preparePair, acquireOutput,
+function createAbxService({analyzePair, preparePair, acquireOutput, onPreviewFailure,
   peakLimitDbfs = DEFAULT_PEAK_LIMIT_DBFS, chooseX = () => randomInt(2)} = {}) {
   if ([analyzePair, preparePair, acquireOutput, chooseX].some(fn => typeof fn !== 'function') ||
       !Number.isFinite(peakLimitDbfs) || peakLimitDbfs > 0) {
@@ -126,21 +126,23 @@ function createAbxService({analyzePair, preparePair, acquireOutput,
     return snapshot;
   }
 
-  async function prepare(session, a, b, range) {
+  async function prepare(session, a, b, range, maxOffsetFrames) {
     const signal = session.controller.signal;
     let analysis;
-    try {analysis = await analyzePair({a, b, range, signal});}
+    try {analysis = await analyzePair({a, b, range, maxOffsetFrames, signal});}
     catch {throw problem('ABX_ALIGNMENT');}
     if (signal.aborted) throw problem('ABX_STALE');
-    session.levels = planLevels(analysis, range, session.levelMatch, peakLimitDbfs);
+    const effectiveRange = analysis.effectiveRange ?? range;
+    session.levels = planLevels(analysis, effectiveRange, session.levelMatch, peakLimitDbfs);
     const {routeKey, previewFrameCount} = analysis;
     let checkedPair;
     try {
-      checkedPair = await preparePair({a: analysis.a, b: analysis.b, range, routeKey, previewFrameCount,
-        gainDb: {...session.levels.gainDb}, peakLimitDbfs, signal});
+      checkedPair = await preparePair({a: analysis.a, b: analysis.b, range: effectiveRange, routeKey, previewFrameCount,
+        gainDb: {...session.levels.gainDb}, peakLimitDbfs, signal,
+        onPreviewDirCreated(dispose) {session.pair = {dispose};}});
     } catch {throw problem('ABX_PREFLIGHT_FAILED');}
     // Retain cleanup before validating so rejected pairs are disposed as well.
-    session.pair = checkedPair;
+    if (typeof checkedPair?.dispose === 'function') session.pair = checkedPair;
     if (signal.aborted) throw problem('ABX_STALE');
     if (typeof checkedPair?.dispose !== 'function' || [checkedPair.a, checkedPair.b].some(clip =>
       clip?.asset == null || clip.routeKey !== routeKey || clip.frameCount !== previewFrameCount ||
@@ -157,9 +159,10 @@ function createAbxService({analyzePair, preparePair, acquireOutput,
 
   async function start(input) {
     if (current && !['finished', 'failed'].includes(current.status)) throw problem('ABX_BUSY');
-    const {a, b, range, trials = DEFAULT_TRIALS, levelMatch = 'original'} = input || {};
+    const {a, b, range, maxOffsetFrames = 16384, trials = DEFAULT_TRIALS, levelMatch = 'original'} = input || {};
     if (a == null || b == null || !Number.isSafeInteger(range?.startFrame) || range.startFrame < 0 ||
         !positiveInteger(range.endFrame) || range.endFrame <= range.startFrame ||
+        !Number.isSafeInteger(maxOffsetFrames) || maxOffsetFrames < 0 || maxOffsetFrames > 16384 ||
         !positiveInteger(trials) || trials > MAX_TRIALS || !['original', 'equal-loudness'].includes(levelMatch)) {
       throw problem('ABX_INVALID_INPUT');
     }
@@ -168,7 +171,7 @@ function createAbxService({analyzePair, preparePair, acquireOutput,
       controller: new AbortController(), tail: Promise.resolve()};
     current = session;
     try {
-      await schedule(session, () => prepare(session, a, b, bounds));
+      await schedule(session, () => prepare(session, a, b, bounds, maxOffsetFrames));
     } catch (error) {
       const wasCancelled = session.discard;
       await end(session, true);
@@ -194,7 +197,8 @@ function createAbxService({analyzePair, preparePair, acquireOutput,
   async function getLease(session) {
     if (!session.lease) {
       const leaseId = randomUUID();
-      const lease = await acquireOutput({leaseId, signal: session.controller.signal});
+      const lease = await acquireOutput({leaseId, signal: session.controller.signal,
+        onFailure: () => failPreview(session)});
       session.lease = {id: leaseId, transport: lease};
       if (lease?.leaseId !== leaseId || lease.normalReleased !== true ||
           [lease.play, lease.stop, lease.release].some(fn => typeof fn !== 'function')) {
@@ -220,13 +224,17 @@ function createAbxService({analyzePair, preparePair, acquireOutput,
     if (proof?.leaseId !== leaseId || proof.released !== true) throw problem('ABX_RELEASE_UNVERIFIED');
     session.lease = null;
     session.operationId = null;
-    if (proof.previewFailed === true) session.previewFailed = true;
+    if (proof.previewFailed === true) failPreview(session);
   }
 
-  async function failPreview(session) {
+  function failPreview(session) {
+    if (current !== session || session.discard || session.previewFailed || session.status === 'finished') return;
     session.previewFailed = true;
-    // An unconfirmed release keeps this lease fenced for explicit cleanup.
-    if (!session.ending) await releaseLease(session).catch(() => {});
+    // Never await our own tail: fence synchronously and queue cleanup behind
+    // the outstanding operation. Failed release remains retryable in closing.
+    void end(session).catch(() => {});
+    session.controller.abort();
+    try {onPreviewFailure?.(state());} catch {}
   }
 
   function preview(input) {
@@ -239,12 +247,12 @@ function createAbxService({analyzePair, preparePair, acquireOutput,
       if (session.discard || session.previewFailed || (session.ending && !record.answer)) return;
       // Give the IPC response a turn before any private transport work.
       await new Promise(resolve => setImmediate(resolve));
-      if (session.discard || (session.ending && !record.answer)) return;
+      if (session.discard || session.previewFailed || (session.ending && !record.answer)) return;
       try {
         const lease = await getLease(session);
-        if (session.discard) return;
+        if (session.discard || session.previewFailed) return;
         await stopClip(session);
-        if (session.discard) return;
+        if (session.discard || session.previewFailed) return;
         const label = choice === 'X' ? record.x : choice;
         const asset = session.pair[label === 'A' ? 'a' : 'b'].asset;
         const operationId = randomUUID();
@@ -255,7 +263,7 @@ function createAbxService({analyzePair, preparePair, acquireOutput,
         }
         if (choice === 'X' && !session.discard) record.startedX = true;
       } catch {
-        if (!session.discard) await failPreview(session);
+        failPreview(session);
       }
     });
     // Acknowledges the input only. Neither transport timing nor error, nor an
@@ -275,7 +283,7 @@ function createAbxService({analyzePair, preparePair, acquireOutput,
     else schedule(session, async () => {
       if (session.discard || session.previewFailed) return;
       try {await stopClip(session);}
-      catch {await failPreview(session);}
+      catch {failPreview(session);}
     });
     return state();
   }
@@ -312,6 +320,7 @@ function createAbxService({analyzePair, preparePair, acquireOutput,
       }
       session.result = makeResult(session);
       session.status = session.result ? 'finished' : 'failed';
+      if (!session.result) session.answered = 0;
       session.trials = null;
     });
     session.ending = ending;

@@ -9,7 +9,8 @@ const {isMainThread, parentPort, Worker, workerData} = require('node:worker_thre
 const {createMediaFileReader} = require('./media-file-safety');
 const {childEnvironment} = require('./gstreamer-transport');
 
-const VERSION = 'still-pcm-analysis-v1';
+const {createStft, memorySnapshot} = require('./hifi-stft');
+const VERSION = 'still-pcm-analysis-v2';
 const MIN_WAVEFORM_CORRELATION = 0.75;
 const WORKER_TERMINATE_GRACE_MS = 2000;
 const CHILD_SIGKILL_GRACE_MS = 1500;
@@ -362,7 +363,33 @@ function baseRow(decoder, measured, truePeakOversample = null) {
     pcmSha256: streamFormat === 'S32LE' ? measured.measuredPcmSha256 : null, ...measured};
 }
 
-async function measure(decoder, budgetSeconds) {
+function dynamicRange(rate, channels) {
+  const size = 3 * rate, levels = [];
+  let frames = 0, power = 0;
+  return {push(frame) {
+    for (let i = 0; i < channels; i++) power += frame[i] * frame[i];
+    if (++frames === size) {
+      if (power > 0) levels.push(10 * Math.log10(power / (size * channels)));
+      power = 0; frames = 0;
+    }
+  }, finish() {
+    if (levels.length < 2) return null;
+    levels.sort((a, b) => a - b);
+    const quantile = p => {
+      const index = (levels.length - 1) * p, lo = Math.floor(index);
+      return levels[lo] + (index - lo) * (levels[Math.ceil(index)] - levels[lo]);
+    };
+    return quantile(0.95) - quantile(0.1);
+  }};
+}
+function objective(powers, supported, truePeak, drScore = null) {
+  const loud = integrated(powers, supported), truePeakDbtp = amplitudeDb(truePeak);
+  return {...loud, truePeakDbtp, algorithmVersion: VERSION, drScore, drAlgorithmVersion: 'still-dr-3s-p95-p10-v1',
+    drStandard: 'still-app-custom', plr: Number.isFinite(truePeakDbtp) && Number.isFinite(loud.integratedLufs)
+      ? truePeakDbtp - loud.integratedLufs : null};
+}
+
+async function measure(decoder, budgetSeconds, includeStft, sampleMemory) {
   const {source, streamRate, streamFormat, range} = decoder.meta;
   if (range.frames / source.rate > budgetSeconds) throw failure('LIMIT');
   const step = streamFormat === 'S32LE' ? 4 : 8;
@@ -370,10 +397,17 @@ async function measure(decoder, budgetSeconds) {
   const peaks = truePeakMeter(source.channels);
   const spectrum = spectrumMeter(streamRate, source.channels);
   const blocks = meterBlocks(streamRate, source.layout);
+  const dr = dynamicRange(streamRate, source.channels);
+  const chart = includeStft ? createStft({rate: streamRate, channels: source.channels, frames: range.frames}) : null;
   const positiveRail = streamFormat === 'S32LE' ? 1 - 2 ** (1 - source.validBits) : 1;
   const railRun = new Uint32Array(source.channels);
   let chunk, sum = 0, samplePeak = 0, fullScaleSamples = 0, clippedSamples = 0, longestFullScaleRun = 0;
+  let nextSnapshot = 0;
   while ((chunk = await decoder.take(8192))) {
+    if (sampleMemory && decoder.bytes >= nextSnapshot) {
+      sampleMemory();
+      nextSnapshot = decoder.bytes + decoder.bytesPerFrame * 1048576;
+    }
     for (let offset = 0; offset < chunk.length;) {
       for (let c = 0; c < source.channels; c++, offset += step) {
         const value = sampleAt(chunk, offset, streamFormat);
@@ -391,6 +425,8 @@ async function measure(decoder, budgetSeconds) {
         if (magnitude > 1) clippedSamples++;
         sample[c] = value;
       }
+      dr.push(sample);
+      chart?.push(sample);
       blocks.push(sample);
       peaks.push(sample);
       spectrum.push(sample);
@@ -401,8 +437,8 @@ async function measure(decoder, budgetSeconds) {
   const truePeak = Math.max(samplePeak, peaks.finish());
   const rmsDbfs = amplitudeDb(Math.sqrt(sum / (measured.frames * source.channels)));
   const samplePeakDbfs = amplitudeDb(samplePeak);
-  return {row: {...row, ...integrated(blocks.power, blocks.supported),
-    samplePeak, samplePeakDbfs, truePeak, truePeakDbtp: amplitudeDb(truePeak), fullScaleSamples, clippedSamples,
+  return {row: {...row, ...objective(blocks.power, blocks.supported, truePeak, dr.finish()), ...(chart ? {stft: chart.finish()} : {}),
+    samplePeak, samplePeakDbfs, truePeak, fullScaleSamples, clippedSamples,
     longestFullScaleRun, intersampleOver: truePeak > 1, rmsDbfs,
     crestFactorDb: rmsDbfs === null ? null : samplePeakDbfs - rmsDbfs,
     spectrum: spectrum.finish()}, blocks: blocks.power, supported: blocks.supported};
@@ -515,21 +551,11 @@ function monoFrames(bytes, format, channels) {
   return out;
 }
 
-function waveformAlignedOffset(prefixA, prefixB, formatA, formatB, channels, limit) {
-  const a = monoFrames(prefixA, formatA, channels);
-  const b = monoFrames(prefixB, formatB, channels);
-  const na = a.length, nb = b.length, minLen = Math.min(na, nb);
-  if (minLen < 64) return null;
-  const maxLag = Math.min(limit, Math.floor(minLen / 2));
-  const pa = new Float64Array(na + 1), pa2 = new Float64Array(na + 1);
-  for (let i = 0; i < na; i++) { pa[i + 1] = pa[i] + a[i]; pa2[i + 1] = pa2[i] + a[i] * a[i]; }
-  const pb = new Float64Array(nb + 1), pb2 = new Float64Array(nb + 1);
-  for (let i = 0; i < nb; i++) { pb[i + 1] = pb[i] + b[i]; pb2[i + 1] = pb2[i] + b[i] * b[i]; }
-  let m = 1;
-  while (m < na + nb) m <<= 1;
-  const ar = new Float64Array(m), ai = new Float64Array(m);
-  const br = new Float64Array(m), bi = new Float64Array(m);
-  ar.set(a); br.set(b);
+// Each block owns a disjoint span of A, with a halo of B on both
+// sides. Accumulating cross-products before normalization preserves all
+// pairs at block boundaries without an FFT the size of a ten-second clip.
+function dotBlock(ar, ai, br, bi) {
+  const m = ar.length;
   fftInPlace(ar, ai, false);
   fftInPlace(br, bi, false);
   for (let k = 0; k < m; k++) {
@@ -538,30 +564,56 @@ function waveformAlignedOffset(prefixA, prefixB, formatA, formatB, channels, lim
     ar[k] = re; ai[k] = im;
   }
   fftInPlace(ar, ai, true);
-  let bestAbs = -1, bestOffset = 0, bestR = 0, r0 = null, hasEnergy = false;
-  for (let d = -maxLag; d <= maxLag; d++) {
-    const a0 = d >= 0 ? d : 0;
-    const b0 = d >= 0 ? 0 : -d;
-    const L = Math.min(na - a0, nb - b0);
-    if (L < 32) continue;
-    const sumA = pa[a0 + L] - pa[a0], sumA2 = pa2[a0 + L] - pa2[a0];
-    const sumB = pb[b0 + L] - pb[b0], sumB2 = pb2[b0 + L] - pb2[b0];
-    const varA = sumA2 - (sumA * sumA) / L;
-    const varB = sumB2 - (sumB * sumB) / L;
-    if (varA <= 1e-18 || varB <= 1e-18) continue;
-    hasEnergy = true;
-    const dot = ar[d >= 0 ? d : m + d];
-    const r = (dot - (sumA * sumB) / L) / Math.sqrt(varA * varB);
-    const absR = Math.abs(r);
-    if (d === 0) r0 = r;
-    if (absR > bestAbs) { bestAbs = absR; bestOffset = d; bestR = r; }
+}
+
+function waveformAlignedOffset(a, b, maxOffsetFrames) {
+  const n = Math.min(a.length, b.length);
+  if (n < 64) return null;
+  // The compensation cap never narrows the evidence used to reject a
+  // competing or stronger peak, including a zero-only residual check.
+  const searchLimit = Math.min(MAX_OFFSET, n - 64);
+  const corr = new Float64Array(2 * searchLimit + 1);
+  let m = 128;
+  while (m < Math.min(n, 65536) + 2 * searchLimit) m *= 2;
+  const ar = new Float64Array(m), ai = new Float64Array(m), br = new Float64Array(m), bi = new Float64Array(m);
+  const width = m - 2 * searchLimit;
+  let sa = 0, sb = 0, aa = 0, bb = 0;
+  for (let i = 0; i < n; i++) {sa += a[i]; sb += b[i]; aa += a[i] ** 2; bb += b[i] ** 2;}
+  for (let start = 0; start < n; start += width) {
+    ar.fill(0); ai.fill(0); br.fill(0); bi.fill(0);
+    ar.set(a.subarray(start, Math.min(n, start + width)), searchLimit);
+    br.set(b.subarray(Math.max(0, start - searchLimit), Math.min(n, start + width + searchLimit)), Math.max(0, searchLimit - start));
+    dotBlock(ar, ai, br, bi);
+    for (let d = -searchLimit; d <= searchLimit; d++) corr[searchLimit + d] += ar[d < 0 ? m + d : d];
   }
-  if (!hasEnergy) return {silentPrefix: true};
-  if (bestAbs < MIN_WAVEFORM_CORRELATION) return null;
-  if (r0 !== null && Math.abs(r0) >= MIN_WAVEFORM_CORRELATION && Math.abs(r0) >= bestAbs - 1e-5) {
-    return {offset: 0, correlation: r0};
+  let best = 0, offset = 0, negative = 0;
+  for (const sign of [1, -1]) {
+    let x = sa, y = sb, xx = aa, yy = bb;
+    for (let i = 0; i <= searchLimit; i++) {
+      const d = sign * i, length = n - i;
+      if (i) {
+        const u = a[sign > 0 ? i - 1 : length], v = b[sign > 0 ? length : i - 1];
+        x -= u; y -= v; xx -= u * u; yy -= v * v;
+      } else if (sign < 0) continue;
+      const vx = xx - x * x / length, vy = yy - y * y / length;
+      const r = vx > 1e-12 * length && vy > 1e-12 * length ?
+        Math.min(1, (corr[searchLimit + d] - x * y / length) / Math.sqrt(vx * vy)) : 0;
+      corr[searchLimit + d] = r;
+      negative = Math.min(negative, r);
+      if (r > best) {best = r; offset = d;}
+    }
   }
-  return {offset: bestOffset, correlation: bestR};
+  let second = 0;
+  // Only the descending flanks belong to this peak. Beyond the first
+  // valley the largest sample is a competing maximum (including endpoints).
+  for (const step of [-1, 1]) {
+    let i = searchLimit + offset;
+    while (i + step >= 0 && i + step < corr.length && corr[i + step] <= corr[i]) i += step;
+    for (i += step; i >= 0 && i < corr.length; i += step) second = Math.max(second, corr[i]);
+  }
+  const uniquePeak = Math.abs(offset) <= maxOffsetFrames && best >= MIN_WAVEFORM_CORRELATION && best > -negative &&
+    best - second >= 0.12 && second <= 0.85 * best;
+  return {offset, confidence: best, ambiguity: second, uniquePeak};
 }
 
 async function compareScans(a, b, limit, alignmentMode = 'exact') {
@@ -576,32 +628,48 @@ async function compareScans(a, b, limit, alignmentMode = 'exact') {
       offsetFrames: null, a: baseRow(a, left), b: baseRow(b, right)};
   }
 
-  const [prefixA, prefixB] = await Promise.all([a.prefix(limit + 8192), b.prefix(limit + 8192)]);
+  const abx = alignmentMode === 'abx';
+  const size = Math.min(a.meta.range.frames, b.meta.range.frames);
+  if (abx && size > first.rate * 10) throw failure('LIMIT');
+  // ABX clips are bounded to ten seconds. Keep the selection replayable so
+  // every FFT block contributes, even after a silent or periodic intro.
+  async function selection(scan) {
+    if (!abx) return scan.prefix(limit + 8192);
+    const bytes = size * scan.bytesPerFrame;
+    if (bytes > 128 * 1024 * 1024) throw failure('LIMIT');
+    const buffer = Buffer.allocUnsafe(bytes);
+    for (let pos = 0; pos < bytes;) {
+      const chunk = await scan.take(Math.min(8192, (bytes - pos) / scan.bytesPerFrame));
+      if (!chunk?.length) throw failure('PROTOCOL');
+      pos += chunk.copy(buffer, pos);
+    }
+    return buffer;
+  }
+  const [prefixA, prefixB] = await Promise.all([selection(a), selection(b)]);
   const exactCandidate = alignedOffset(integers ? prefixA : promotePrefix(a, prefixA),
     integers ? prefixB : promotePrefix(b, prefixB), first.channels * (integers ? 4 : 8), limit);
-  const waveform = alignmentMode === 'abx' && exactCandidate === null
-    ? waveformAlignedOffset(prefixA, prefixB, a.meta.streamFormat, b.meta.streamFormat, first.channels, limit)
-    : null;
-  const candidate = exactCandidate ?? (waveform && !waveform.silentPrefix ? waveform.offset : null);
+  const monoA = abx && monoFrames(prefixA, a.meta.streamFormat, first.channels);
+  const monoB = abx && monoFrames(prefixB, b.meta.streamFormat, first.channels);
+  const waveform = abx ? waveformAlignedOffset(monoA, monoB, limit) : null;
+  // An exact anchor is a proposal, never an exemption from the uniqueness
+  // check. A unique full-waveform peak can displace misleading anchors.
+  const candidate = waveform?.uniquePeak && waveform.offset !== exactCandidate ? waveform.offset : exactCandidate;
   const ca = new CompareCursor(a, prefixA), cb = new CompareCursor(b, prefixB);
   const skipA = Math.max(candidate ?? 0, 0), skipB = Math.max(-(candidate ?? 0), 0);
   await Promise.all([ca.skip(skipA), cb.skip(skipB)]);
   const stepA = a.meta.streamFormat === 'S32LE' ? 4 : 8;
   const stepB = b.meta.streamFormat === 'S32LE' ? 4 : 8;
   let overlapFrames = 0, differingFrames = 0, differingSamples = 0, peakDifference = 0, squared = 0;
-  let sumMonoA = 0, sumMonoB = 0, sumMonoA2 = 0, sumMonoB2 = 0, sumMonoAB = 0;
   for (;;) {
     await Promise.all([ca.refill(), cb.refill()]);
     const frames = Math.min(ca.available(), cb.available());
     if (!frames) break;
     let ia = ca.index, ib = cb.index;
     for (let f = 0; f < frames; f++) {
-      let differs = false, monoA = 0, monoB = 0;
+      let differs = false;
       for (let c = 0; c < first.channels; c++, ia += stepA, ib += stepB) {
         const sa = sampleAt(ca.chunk, ia, a.meta.streamFormat);
         const sb = sampleAt(cb.chunk, ib, b.meta.streamFormat);
-        monoA += sa;
-        monoB += sb;
         const delta = sa - sb;
         if (delta !== 0) {
           differingSamples++;
@@ -610,12 +678,6 @@ async function compareScans(a, b, limit, alignmentMode = 'exact') {
           differs = true;
         }
       }
-      if (alignmentMode === 'abx') {
-        monoA /= first.channels; monoB /= first.channels;
-        sumMonoA += monoA; sumMonoB += monoB;
-        sumMonoA2 += monoA * monoA; sumMonoB2 += monoB * monoB;
-        sumMonoAB += monoA * monoB;
-      }
       differingFrames += Number(differs);
     }
     ca.advance(frames);
@@ -623,41 +685,29 @@ async function compareScans(a, b, limit, alignmentMode = 'exact') {
     overlapFrames += frames;
   }
   const [left, right] = await Promise.all([a.finish(), b.finish()]);
-  const equal = differingFrames === 0 && skipA === 0 && skipB === 0 && left.frames === right.frames;
-  const ratio = differingFrames / overlapFrames;
+  const full = abx && candidate && waveform?.uniquePeak ? waveformAlignedOffset(
+    monoA.subarray(skipA, skipA + overlapFrames), monoB.subarray(skipB, skipB + overlapFrames), 0) : waveform;
+  const waveformAligned = waveform?.uniquePeak && full?.uniquePeak && full.offset === 0;
+  const equal = (!abx || waveformAligned) && overlapFrames > 0 && differingFrames === 0 && skipA === 0 && skipB === 0 && left.frames === right.frames;
+  const ratio = overlapFrames ? differingFrames / overlapFrames : 0;
   // Sparse anchor coincidences alone cannot prove a shared timeline. Reject
   // exact alignment if exact agreement across the proposed overlap is below 90%.
-  const exactAligned = exactCandidate !== null && ratio <= 0.1;
-  let waveformAligned = false, waveformOffset = null;
-  if (!exactAligned && alignmentMode === 'abx') {
-    if (waveform && !waveform.silentPrefix) {
-      waveformAligned = true;
-      waveformOffset = waveform.offset;
-    } else if (waveform?.silentPrefix && skipA === 0 && skipB === 0 && left.frames === right.frames && overlapFrames >= 64) {
-      const varA = sumMonoA2 - (sumMonoA * sumMonoA) / overlapFrames;
-      const varB = sumMonoB2 - (sumMonoB * sumMonoB) / overlapFrames;
-      if (varA > 1e-18 && varB > 1e-18) {
-        const fullR = (sumMonoAB - (sumMonoA * sumMonoB) / overlapFrames) / Math.sqrt(varA * varB);
-        if (Math.abs(fullR) >= MIN_WAVEFORM_CORRELATION) {
-          waveformAligned = true;
-          waveformOffset = 0;
-        }
-      }
-    }
-  }
+  const exactAligned = !abx && exactCandidate !== null && overlapFrames > 0 && ratio <= 0.1;
   const aligned = exactAligned || waveformAligned;
-  const resolvedOffset = equal ? 0 : exactAligned ? exactCandidate : waveformAligned ? waveformOffset : null;
+  const resolvedOffset = equal ? 0 : aligned ? candidate : null;
   const status = equal ? 'equal' : !aligned ? 'unaligned' : resolvedOffset ? 'offset' : 'different';
   return {status, offsetFrames: resolvedOffset, comparedOffsetFrames: resolvedOffset ?? candidate ?? 0,
     a: baseRow(a, left), b: baseRow(b, right), precision: integers ? 'canonical-s32' : 'decoded-f64',
     alignment: {method: exactAligned || alignmentMode !== 'abx' ? 'exact-frame-anchors' : 'normalized-cross-correlation',
       maxOffsetFrames: limit,
+      ...(abx ? {confidence: full?.confidence ?? waveform?.confidence ?? 0, ambiguity: full?.ambiguity ?? waveform?.ambiguity ?? 0,
+        uniquePeak: Boolean(waveformAligned), residualOffset: full?.offset ?? null} : {}),
       reason: equal || aligned ? null : candidate === null ? 'no-unique-offset' : 'insufficient-overlap-agreement',
       aRange: [skipA, skipA + overlapFrames], bRange: [skipB, skipB + overlapFrames],
       unmatchedA: left.frames - overlapFrames, unmatchedB: right.frames - overlapFrames},
     overlapFrames, differingFrames, differingSamples, differingFrameRate: ratio,
-    differingSampleRate: differingSamples / (overlapFrames * first.channels), peakDifference,
-    rmsDifference: Math.sqrt(squared / (overlapFrames * first.channels))};
+    differingSampleRate: overlapFrames ? differingSamples / (overlapFrames * first.channels) : 0, peakDifference,
+    rmsDifference: overlapFrames ? Math.sqrt(squared / (overlapFrames * first.channels)) : 0};
 }
 
 function albumRow(tracks, powers, supported) {
@@ -668,12 +718,12 @@ function albumRow(tracks, powers, supported) {
   const samplePeak = maxima('samplePeak'), truePeak = maxima('truePeak');
   return {key: digest([VERSION, tracks.map(row => row.key)]), tracks,
     measurement: {version: VERSION, scope: 'album', profiles, rate, profile: rate === null ? null : profiles[0]},
-    ...integrated(powers, supported), samplePeak, samplePeakDbfs: amplitudeDb(samplePeak), truePeak,
-    truePeakDbtp: amplitudeDb(truePeak), fullScaleSamples: sum('fullScaleSamples'),
+    ...objective(powers, supported, truePeak), samplePeak, samplePeakDbfs: amplitudeDb(samplePeak), truePeak,
+    fullScaleSamples: sum('fullScaleSamples'),
     clippedSamples: sum('clippedSamples'), longestFullScaleRun: maxima('longestFullScaleRun'), intersampleOver: truePeak > 1};
 }
 
-async function perform(engine, request) {
+async function perform(engine, request, sampleMemory) {
   const children = new Set();
   const killTimers = new Set();
   let cancelled = null;
@@ -716,7 +766,7 @@ async function perform(engine, request) {
     let supported = true, remaining = MAX_ALBUM_SECONDS;
     for (let i = 0; i < segments.length; i++) {
       const decoder = await open(segments[i], targetRates[i]);
-      const result = await measure(decoder, remaining);
+      const result = await measure(decoder, remaining, request.includeStft, sampleMemory);
       tracks.push(result.row);
       remaining -= result.row.range.frames / result.row.source.rate;
       for (const power of result.blocks) powers.push(power);
@@ -739,16 +789,30 @@ async function perform(engine, request) {
 }
 
 if (!isMainThread && workerData?.stillHifiAnalysis === VERSION) {
-  perform(workerData.engine, workerData.request).then(
-    value => parentPort.postMessage({value}),
+  let peakRss = 0, peakArrayBuffers = 0;
+  function sampleMemory() {
+    const {rss, arrayBuffers} = process.memoryUsage();
+    peakRss = Math.max(peakRss, rss);
+    peakArrayBuffers = Math.max(peakArrayBuffers, arrayBuffers);
+  }
+  perform(workerData.engine, workerData.request, workerData.diagnostics ? sampleMemory : null).then(
+    result => {
+      const {stft, ...value} = result;
+      const message = {value, stft};
+      if (workerData.diagnostics) {
+        sampleMemory();
+        message.memory = {...memorySnapshot(stft), peakRss, peakArrayBuffers};
+      }
+      parentPort.postMessage(message, stft ? [stft.values.buffer] : []);
+    },
     error => parentPort.postMessage({error: error.code ?? 'ERR_HIFI_DECODE'})
   );
 }
 
-function runWorker(engine, request, signal) {
+function runWorker(engine, request, signal, onMemory) {
   checkCancelled(signal);
   return new Promise((resolve, reject) => {
-    const worker = new Worker(__filename, {workerData: {stillHifiAnalysis: VERSION, engine, request}});
+    const worker = new Worker(__filename, {workerData: {stillHifiAnalysis: VERSION, engine, request, diagnostics: Boolean(onMemory)}});
     let aborted = null, message = null, workerError = null, terminateTimer = null;
     function cancel(reason) {
       aborted ??= reason;
@@ -773,7 +837,10 @@ function runWorker(engine, request, signal) {
       if (aborted) reject(failure(aborted));
       else if (workerError || code !== 0 || !message) reject(failure('UNAVAILABLE', workerError));
       else if (message.error) reject(failure(message.error.slice('ERR_HIFI_'.length)));
-      else resolve(message.value);
+      else {
+        try {onMemory?.(message.memory);} catch {}
+        resolve(message.stft ? {...message.value, stft: message.stft} : message.value);
+      }
     });
   });
 }
@@ -784,7 +851,7 @@ function checkedRate(rate) {
   return rate;
 }
 
-function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWorker, analysisStore} = {}) {
+function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWorker, analysisStore, onMemory} = {}) {
   const reader = createMediaFileReader();
   const caches = Object.fromEntries(Object.keys(CACHE_LIMITS).map(job => [job, new Map()]));
   const pending = new Map();
@@ -828,7 +895,8 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
   }
 
   async function run(job, requested, options = {}) {
-    const {signal, dsp, maxOffsetFrames = DEFAULT_OFFSET, alignmentMode = 'exact'} = options;
+    const {signal, dsp, maxOffsetFrames = DEFAULT_OFFSET, alignmentMode = 'exact', includeStft = false, fresh = false} = options;
+    if (typeof includeStft !== 'boolean' || (includeStft && (job !== 'track' || dsp || options.historyOnly))) throw failure('REQUEST');
     checkCancelled(signal);
     if (!Array.isArray(requested) || requested.length < 1 || requested.length > 100 ||
         !Number.isInteger(maxOffsetFrames) || maxOffsetFrames < 0 || maxOffsetFrames > MAX_OFFSET ||
@@ -858,19 +926,22 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
       // Neither the scanner inputs nor the four LRUs ever read persisted data.
       const trackIds = options.persistTrackIds;
       function persist(entry) {
-        if (!analysisStore || job === 'probe' || alignmentMode === 'abx' || !Array.isArray(trackIds) || entry.saved) return;
-        entry.saved = true;
-        analysisStore.save({request, key, version: VERSION, helperIdentity: digest(helperFields), trackIds,
+        if (!analysisStore || job === 'probe' || alignmentMode === 'abx' || !Array.isArray(trackIds)) return;
+        const membership = JSON.stringify(trackIds);
+        if (entry.savedMembers === membership) return;
+        const write = analysisStore.save({request, key, version: VERSION, helperIdentity: digest(helperFields), trackIds,
           value: entry.value, measuredAt: entry.measuredAt});
+        Promise.resolve(write).then(ok => {if (ok === true) entry.savedMembers = membership;}, () => {});
       }
       checkCancelled(signal);
-      const cache = caches[job], cached = cache.get(key);
+      const isolated = includeStft || fresh;
+      const cache = caches[job], cached = !isolated && cache.get(key);
       if (cached) {
         cache.delete(key); cache.set(key, cached);
         persist(cached);
         return structuredClone(cached.value);
       }
-      const existing = pending.get(key);
+      const existing = !isolated && pending.get(key);
       if (existing && !existing.controller.signal.aborted) {
         const result = await share(existing, signal);
         persist(existing.entry);
@@ -879,15 +950,19 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
       const controller = new AbortController();
       const task = {controller, clients: 0};
       task.result = (async () => {
-        const value = await scan(engine, request, controller.signal);
+        const scanned = await scan(engine, includeStft ? {...request, includeStft} : request, controller.signal, onMemory);
+        const {stft, ...value} = scanned;
+        if (includeStft && !stft) throw failure('PROTOCOL');
         for (const segment of rawSegments) { checkCancelled(controller.signal); await verify(segment); }
         checkCancelled(controller.signal);
-        task.entry = {value, measuredAt: new Date().toISOString(), saved: false};
-        cache.set(key, task.entry);
-        if (cache.size > CACHE_LIMITS[job]) cache.delete(cache.keys().next().value);
-        return value;
+        task.entry = {value, measuredAt: new Date().toISOString()};
+        if (!fresh) {
+          cache.set(key, task.entry);
+          if (cache.size > CACHE_LIMITS[job]) cache.delete(cache.keys().next().value);
+        }
+        return includeStft ? {...value, stft} : value;
       })().finally(() => {if (pending.get(key) === task) pending.delete(key);});
-      pending.set(key, task);
+      if (!isolated) pending.set(key, task);
       const result = await share(task, signal);
       persist(task.entry);
       return result;
@@ -904,4 +979,4 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
   };
 }
 
-module.exports = {createHifiAnalysis};
+module.exports = {createHifiAnalysis, dynamicRange, objective, compareScans};

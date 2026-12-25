@@ -35,11 +35,11 @@ function queryQuality(db, params, isStale) {
     coalesce(sum(missingYear),0) missingYear, coalesce(sum(measured),0) measured, count(*) FILTER (WHERE ${filters[filter]}) total FROM ${view}`).get();
   const {total} = summary;
   delete summary.total;
-  const rows = db.prepare(`SELECT q.track_id AS trackId, q.edition_key AS editionKey, c.position, q.lufs, q.true_peak AS truePeak,
+  const rows = db.prepare(`SELECT q.track_id AS trackId, q.edition_key AS editionKey, c.position, q.lufs, q.true_peak AS truePeak, q.dr_score AS drScore, q.plr, r.algorithm_version AS algorithmVersion,
     q.cover_width AS coverWidth, q.cover_height AS coverHeight, q.year, q.analysis_key, r.kind, r.measured_at AS measuredAt,
     c.title, c.album, c.artist, c.coverUrl, c.coverThumbnailUrl, c.isDsd, flags.missingCover, flags.smallCover, flags.missingYear
     FROM ${view} flags JOIN quality_track q ON q.track_id = flags.track_id JOIN current_track c USING(track_id)
-    LEFT JOIN analysis_result r ON r.request_key = q.analysis_key AND r.kind IN ('track','album')
+    LEFT JOIN analysis_result r ON r.kind = q.analysis_kind AND r.request_key = q.analysis_key
     WHERE ${filters[filter]} ORDER BY ${orders[sort]} LIMIT ? OFFSET ?`).all(limit, cursor);
   const items = rows.map(({kind, analysis_key, missingCover, smallCover, missingYear, ...row}) => {
     const issues = [];
@@ -48,7 +48,7 @@ function queryQuality(db, params, isStale) {
     if (missingYear) issues.push('missing-year');
     delete row.position;
     return {...row, isDsd: Boolean(row.isDsd), issues, sampleTrackId: row.trackId,
-      fromPersistedCache: Boolean(kind), stale: Boolean(kind && isStale(kind, analysis_key, row.trackId))};
+      fromPersistedCache: Boolean(kind), stale: Boolean(kind && (row.algorithmVersion !== 'still-pcm-analysis-v2' || isStale(kind, analysis_key, row.trackId)))};
   });
   return {items, total, nextCursor: cursor + items.length < total ? cursor + items.length : null, summary};
 }

@@ -11,7 +11,7 @@ const channels = new Set([
   'player:resumeBookmark', 'player:endLatch',
   'player:state', 'player:context', 'player:spectrum', 'player:play', 'player:toggle', 'player:pause', 'player:stop', 'player:next', 'player:previous', 'player:seek', 'player:volume', 'player:order',
   'queue:list', 'queue:add', 'queue:remove', 'queue:clear', 'audio:outputs', 'audio:select', 'audio:details', 'audio:precisionPolicy',
-  'audio:preferences', 'hifi:choose', 'hifi:analyze', 'hifi:album', 'hifi:compare', 'hifi:cancelAnalysis',
+  'audio:preferences', 'hifi:choose', 'hifi:analyze', 'hifi:album', 'hifi:compare', 'hifi:cancelAnalysis', 'hifi:exportReport',
   'hifi:abxState', 'hifi:abxStart', 'hifi:abxPreview', 'hifi:abxAnswer', 'hifi:abxPause', 'hifi:abxFinish', 'hifi:abxCancel',
   'settings:get', 'settings:update', 'lyrics:resolve', 'lyrics:search', 'lyrics:preview', 'lyrics:bind', 'lyrics:import', 'lyrics:offset', 'lyrics:unbind'
 ]);

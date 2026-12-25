@@ -214,7 +214,7 @@ function orderedIds(ids, records) {
 }
 
 function createLibraryService({ dataDir, analysisStore, persistUIState = true, onUpdate, onDelta, returnDeltas = false, shell, supportsSubsongs = true, fileSystem = fs, metadataParser, backupLimit = 5, coverTransform, cueInspector, verifyExistingContextScope, gstreamerCue = false,
-  resumeBookmark, onBookmarkMigrated, beforePublish, backgroundProofs = false } = {}) {
+  resumeBookmark, onBookmarkMigrated, onAvailability, beforePublish, backgroundProofs = false } = {}) {
   if (!dataDir) throw new TypeError('A library dataDir is required.');
   const storage = createLibraryStorage({ dataDir, fileSystem, backupLimit });
   const { coversDir } = storage;
@@ -270,12 +270,18 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     return { revision, status: getStatus(), eventCursors: { library: { streamId: eventStream, sequence: eventSequence } } };
   }
 
+  async function notifyAvailability() {
+    // A shutdown failure must not hide the storage error that made us read-only.
+    try {await onAvailability?.(getStatus());}
+    catch (error) {status.suspensionError = error?.code || 'ERR_LIBRARY_SUSPENSION';}
+  }
 
   function readOnly(error, backupPath = '') {
     status = { status: 'read-only', readOnly: true, recovered: false, backupPath, message: `The music library is read-only: ${error.message}`, error: { code: error.code || 'ERR_LIBRARY_STORAGE', message: error.message } };
     proofController?.abort();
     cueProofQueue.clear();
     proofQueue.clear();
+    return notifyAvailability();
   }
 
   function publish(changes) {
@@ -553,13 +559,14 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
           await storage.writeDatabase(emptyDatabase(recoveredRevision));
           revision = recoveredRevision;
           status = { status: 'recovered', readOnly: false, recovered: true, backupPath, message: 'The library was backed up and reset.' };
+          await notifyAvailability();
           if (maintenanceError) status.maintenanceError = maintenanceError;
           stored = null;
         }
         if (persistUIState && !futureVersionDetected) await storage.assertDirectories(coversDir, { create: true });
       } catch (error) {
         records.clear(); playlists = []; folders = [];
-        readOnly(futureVersionDetected ? futureVersionError() : error, backupPath);
+        await readOnly(futureVersionDetected ? futureVersionError() : error, backupPath);
         if (maintenanceError) status.maintenanceError = maintenanceError;
         publish();
         return;
@@ -568,9 +575,9 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       revision = Number.isSafeInteger(stored.revision) && stored.revision >= 0 ? stored.revision : 0;
       ({ records, playlists, folders, excludedTrackIds, importedPlaylistIds, importSources, editionOverrides, bookmarkMigrations } = restored);
       if (futureVersionDetected) {
-        readOnly(futureVersionError());
+        await readOnly(futureVersionError());
       } else if (restored.skipped) {
-        readOnly(Object.assign(new Error('已跳过 ' + restored.skipped + ' 条异常记录，仅显示可读取的内容，未修改原文件。'), {code: 'ERR_LIBRARY_PARTIAL'}));
+        await readOnly(Object.assign(new Error('已跳过 ' + restored.skipped + ' 条异常记录，仅显示可读取的内容，未修改原文件。'), {code: 'ERR_LIBRARY_PARTIAL'}));
       } else if (persistUIState && stored.version !== LIBRARY_VERSION) {
         try {
           if (stored.version === 2) {
@@ -581,7 +588,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
           await storage.writeDatabase(database(revision), {verify: true});
         } catch (error) {
           if (error.replacement) await storage.restoreReplacement(error.replacement, bytes).catch(() => {});
-          readOnly(error, backupPath);
+          await readOnly(error, backupPath);
         }
       }
       publish();
@@ -815,12 +822,13 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
         editionOverrides = []; bookmarkMigrations = []; importSources = new Map();
         revision++;
         status = { status: 'recovered', readOnly: false, recovered: true, backupPath, message: 'The library was backed up and reset.' };
+        await notifyAvailability();
         initializationAvailable = true;
         if (maintenanceError) status.maintenanceError = maintenanceError;
         publish();
         return notify({ kind: 'library-delta', baseRevision, revision, tracks: [], removedTrackIds, trackIds: [], playlists: [], folders: [], roots: [], status: getStatus() });
       } catch (error) {
-        readOnly(error, backupPath);
+        await readOnly(error, backupPath);
         if (maintenanceError) status.maintenanceError = maintenanceError;
         publish();
         notifyStatus();
@@ -875,7 +883,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
         bookmarkMigrations = changes.bookmarkMigrations;
         for (const item of changes.setUndo.reverse()) { if (item.present) item.set.add(item.id); else item.set.delete(item.id); }
         if (saving && !['ERR_STILL_REVISION', 'ERR_RELOCATE_BUSY', 'ERR_RELOCATE_PROOF'].includes(error.code)) {
-          readOnly(error, status.backupPath); notifyStatus();
+          await readOnly(error, status.backupPath); notifyStatus();
         }
         throw error;
       } finally {

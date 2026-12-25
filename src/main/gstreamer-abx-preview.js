@@ -49,8 +49,11 @@ async function writePreviewWave({executable, environment, source, row, outputPat
 
   const handle = await fs.open(outputPath, 'wx', 0o600);
   const env = childEnvironment(environment);
-  const processHandle = spawn(executable, ['--hifi-scan-v1'], {env, windowsHide: true, shell: false,
-    stdio: ['pipe', 'pipe', 'ignore']});
+  let processHandle;
+  try {
+    processHandle = spawn(executable, ['--hifi-scan-v1'], {env, windowsHide: true, shell: false,
+      stdio: ['pipe', 'pipe', 'ignore']});
+  } catch {await handle.close(); throw previewProblem();}
   let failed = false, killTimer = null;
   const stop = () => {
     failed = true;
@@ -69,7 +72,7 @@ async function writePreviewWave({executable, environment, source, row, outputPat
   signal.addEventListener('abort', stop, {once: true});
   processHandle.stdin.on('error', stop);
   try {
-    await handle.write(header, 0, 44);
+    await handle.writeFile(header);
     if (signal.aborted) { stop(); throw previewProblem(); }
     processHandle.stdin.end([pathToFileURL(source.path).href, source.witness, source.startNs, source.stopNs,
       row.measurement.resampled ? rate : 0].join('\t') + '\n');
@@ -99,7 +102,7 @@ async function writePreviewWave({executable, environment, source, row, outputPat
         out.writeIntLE(scaled, outOffset, 3);
         peak = Math.max(peak, Math.abs(scaled) / 8388608);
       }
-      await handle.write(out, 0, out.length);
+      await handle.writeFile(out);
     };
 
     for await (const chunk of processHandle.stdout) {
@@ -116,7 +119,8 @@ async function writePreviewWave({executable, environment, source, row, outputPat
         const meta = JSON.parse(headerBuf.toString('utf8', 0, newline));
         width = meta.streamFormat === 'S32LE' ? 4 : meta.streamFormat === 'F64LE' ? 8 : 0;
         if (!width || width !== expectedWidth || meta.streamRate !== rate ||
-            meta.gstreamer !== row.measurement.gstreamer ||
+            meta.gstreamer !== row.measurement.gstreamer || meta.source.rate !== rate || meta.source.channels !== channels ||
+            meta.range.startFrame !== row.range.startFrame || meta.range.endFrame !== row.range.endFrame || meta.range.frames !== frames ||
             JSON.stringify(meta.source.layout) !== JSON.stringify(row.source.layout)) {
           throw previewProblem();
         }
@@ -134,7 +138,7 @@ async function writePreviewWave({executable, environment, source, row, outputPat
         hash.digest('hex') !== row.measuredPcmSha256) {
       throw previewProblem();
     }
-    if (padded) await handle.write(Buffer.alloc(1), 0, 1);
+    if (padded) await handle.writeFile(Buffer.alloc(1));
     return {peak};
   } catch (error) {
     stop();
@@ -152,7 +156,7 @@ const ABX_MIN_DURATION_SECONDS = 0.2;
 const ABX_MAX_DURATION_SECONDS = 10;
 
 function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, readRoute, reserveOutput,
-  peakLimitDbfs = -12, previewSpawn, offlineTest = false, chooseX, onPreviewProof} = {}) {
+  peakLimitDbfs = -12, previewSpawn, offlineTest = false, chooseX, onPreviewProof, onPreviewFailure} = {}) {
   const environment = privateEnvironment(runtimeEnvironment);
   const privateAnalysis = createHifiAnalysis({executable, runtimeEnvironment: environment});
   const reader = createMediaFileReader();
@@ -164,75 +168,88 @@ function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, rea
   };
   const checkedRoute = async route => {
     const current = await readRoute();
-    if (!current?.id || current.id !== route.id || current.volume !== route.volume || current.version !== route.version)
+    if (!current?.id || current.mode !== 'wasapi-exclusive' || current.id !== route.id || current.volume !== route.volume || current.version !== route.version)
       throw previewProblem();
   };
 
-  async function analyzePair({a, b, range, signal}) {
-    const route = await readRoute();
-    if (!route || route.mode !== 'wasapi-exclusive' || !validVolume(route.volume) || route.volume <= 0) throw previewProblem();
-    const ar = await privateAnalysis.analyze(a, {signal}), br = await privateAnalysis.analyze(b, {signal});
-    const rate = ar.source.rate;
-    const layout = JSON.stringify(ar.source.layout);
-    if (rate !== br.source.rate || layout !== JSON.stringify(br.source.layout) ||
-        ![1, 2].includes(ar.source.channels) || range.endFrame - range.startFrame < Math.ceil(rate * ABX_MIN_DURATION_SECONDS) ||
-        range.endFrame - range.startFrame > rate * ABX_MAX_DURATION_SECONDS) throw previewProblem();
-    const sourceClip = (source, row) => {
-      if (range.endFrame > row.range.frames) throw previewProblem();
-      const first = row.range.startFrame + range.startFrame, last = row.range.startFrame + range.endFrame;
-      return {...source, startNs: timeAt(first, rate), stopNs: timeAt(last, rate)};
+  async function analyzePair({a, b, range, maxOffsetFrames, signal}) {
+    const route = Object.freeze({...await readRoute()});
+    if (!route.id || route.mode !== 'wasapi-exclusive' || !validVolume(route.volume) || route.volume <= 0) throw previewProblem();
+    const ar = await privateAnalysis.probe(a, {signal}), br = await privateAnalysis.probe(b, {signal});
+    const {rate, channels} = ar.source, layout = JSON.stringify(ar.source.layout);
+    const length = range.endFrame - range.startFrame;
+    const validLength = n => Number.isSafeInteger(n) && n >= Math.ceil(rate * ABX_MIN_DURATION_SECONDS) && n <= Math.floor(rate * ABX_MAX_DURATION_SECONDS);
+    const compatible = row => row.source.rate === rate && row.source.channels === channels && JSON.stringify(row.source.layout) === layout;
+    if (!compatible(br) || ![1, 2].includes(channels) || !validLength(length)) throw previewProblem();
+    const clip = (source, row, [from, to], frames) => {
+      if (![from, to].every(Number.isSafeInteger) || from < 0 || to > length || to - from !== frames || range.endFrame > row.range.frames) throw previewProblem();
+      const base = row.range.startFrame + range.startFrame;
+      const startNs = timeAt(base + from, rate), stopNs = timeAt(base + to, rate);
+      if (![startNs, stopNs].every(Number.isSafeInteger) || frameAt(startNs, rate) !== base + from || frameAt(stopNs, rate) !== base + to) throw previewProblem();
+      return {...source, startNs, stopNs};
     };
-    const clipA = sourceClip(a, ar), clipB = sourceClip(b, br);
-    const comparison = await privateAnalysis.compare(clipA, clipB, {signal, alignmentMode: 'abx'});
-    if (!['equal', 'different'].includes(comparison.status) || comparison.offsetFrames !== 0 ||
-        comparison.alignment.unmatchedA !== 0 || comparison.alignment.unmatchedB !== 0) throw previewProblem();
-    const select = (source, row) => ({source: {source, row, route}, sampleRate: row.source.rate, channels: row.source.channels,
-      channelLayout: layout, range, frameCount: row.range.frames, measurement: row.measurement,
-      truePeakDbtp: row.truePeakDbtp ?? -Infinity, integratedLufs: row.integratedLufs});
-    const left = await privateAnalysis.analyze(clipA, {signal}), right = await privateAnalysis.analyze(clipB, {signal});
-    if (left.measurement.frames !== right.measurement.frames ||
-        left.range.startFrame !== frameAt(clipA.startNs, rate) || right.range.startFrame !== frameAt(clipB.startNs, rate))
-      throw previewProblem();
+    const compare = (one, two, limit) => privateAnalysis.compare(one, two, {signal, alignmentMode: 'abx', maxOffsetFrames: limit, fresh: true});
+    const proof = result => ['equal', 'different', 'offset'].includes(result.status) && result.alignment.uniquePeak === true &&
+      result.alignment.confidence >= 0.75 && result.alignment.residualOffset === 0;
+    const result = await compare(clip(a, ar, [0, length], length), clip(b, br, [0, length], length), maxOffsetFrames);
+    const {alignment, overlapFrames, offsetFrames} = result;
+    if (!proof(result) || !validLength(overlapFrames) || !Number.isSafeInteger(offsetFrames) || Math.abs(offsetFrames) > maxOffsetFrames ||
+        alignment.aRange[0] !== Math.max(0, offsetFrames) || alignment.bRange[0] !== Math.max(0, -offsetFrames) ||
+        overlapFrames !== length - Math.abs(offsetFrames)) throw previewProblem();
+    const clipA = clip(a, ar, alignment.aRange, overlapFrames), clipB = clip(b, br, alignment.bRange, overlapFrames);
+    const effectiveRange = Object.freeze({startFrame: 0, endFrame: overlapFrames});
+    const select = async source => {
+      const row = await privateAnalysis.analyze(source, {signal, fresh: true});
+      if (!compatible(row) || row.fileWitness !== source.witness || row.measurement.frames !== overlapFrames || row.range.frames !== overlapFrames ||
+          row.range.startFrame !== frameAt(source.startNs, rate) || row.range.endFrame !== frameAt(source.stopNs, rate)) throw previewProblem();
+      return {source: {source, row, route}, sampleRate: rate, channels, channelLayout: layout, range: effectiveRange,
+        frameCount: overlapFrames, measurement: row.measurement, truePeakDbtp: row.truePeakDbtp ?? -Infinity, integratedLufs: row.integratedLufs};
+    };
+    const left = await select(clipA), right = await select(clipB);
+    const residual = await compare(clipA, clipB, 0);
+    if (!proof(residual) || residual.offsetFrames !== 0 || residual.overlapFrames !== overlapFrames ||
+        residual.alignment.unmatchedA !== 0 || residual.alignment.unmatchedB !== 0 ||
+        residual.a.measuredPcmSha256 !== left.source.row.measuredPcmSha256 || residual.b.measuredPcmSha256 !== right.source.row.measuredPcmSha256) throw previewProblem();
+    await checkedRoute(route);
     const routeKey = abxDigest(JSON.stringify([route.id, route.volume, route.version, rate, layout, 24]));
-    return {alignment: 'aligned', offsetFrames: 0, routeKey, previewFrameCount: left.measurement.frames,
-      a: select(clipA, left), b: select(clipB, right)};
+    return {alignment: 'aligned', offsetFrames: 0, routeKey, effectiveRange, previewFrameCount: overlapFrames, a: left, b: right};
   }
 
-  async function preparePair({a, b, routeKey, previewFrameCount, gainDb, signal}) {
+  async function preparePair({a, b, routeKey, previewFrameCount, gainDb, signal, onPreviewDirCreated}) {
     const directory = await fs.mkdtemp(path.join(dataDir, 'gstreamer-preview-'));
-    const files = [path.join(directory, randomUUID() + '.wav'), path.join(directory, randomUUID() + '.wav')];
     let disposed = false;
     const dispose = async () => {
       if (disposed) return;
-      for (const file of files) await fs.unlink(file).catch(error => {if (error.code !== 'ENOENT') throw error;});
-      await fs.rmdir(directory).catch(error => {if (error.code !== 'ENOENT') throw error;});
+      await fs.rm(directory, {recursive: true, force: true, maxRetries: 4});
       disposed = true;
     };
-    try {
-      const clips = [];
-      for (const [index, clip] of [a, b].entries()) {
-        const {source, row, route} = clip.source;
-        const gain = route.volume * 10 ** ((gainDb[index === 0 ? 'a' : 'b'] - 0.25) / 20);
-        if (!validVolume(gain)) throw previewProblem();
-        const packed = await writePreviewWave({executable, environment, source, row, outputPath: files[index],
-          rate: clip.sampleRate, channels: clip.channels, gain, signal});
-        const inspected = await reader.inspect(files[index]);
-        const asset = Object.freeze({path: inspected.path, witness: inspected.identity, rate: clip.sampleRate,
-          channels: clip.channels, route, routeKey, frames: previewFrameCount});
-        const playbackWave = await privateAnalysis.analyze(asset, {signal});
-        const peak = Math.max(packed.peak > 0 ? 20 * Math.log10(packed.peak) : -Infinity,
-          playbackWave.truePeakDbtp ?? -Infinity);
-        if (playbackWave.range.frames !== previewFrameCount || playbackWave.source.validBits !== 24 ||
-            playbackWave.source.rate !== asset.rate || peak > peakLimitDbfs) throw previewProblem();
-        clips.push({asset, routeKey, peakDbfs: peak, frameCount: previewFrameCount});
-      }
-      await checkedRoute(a.source.route);
-      if (signal.aborted) throw previewProblem();
-      return {a: clips[0], b: clips[1], dispose};
-    } catch (error) {
-      await dispose();
-      throw error;
+    // Only the session's serialized end() owns deletion, including when
+    // preflight fails before the pair is ready. Failed disposal remains retryable.
+    onPreviewDirCreated(dispose);
+    const files = [path.join(directory, randomUUID() + '.wav'), path.join(directory, randomUUID() + '.wav')];
+    const clips = [];
+    for (const [index, clip] of [a, b].entries()) {
+      const {source, row, route} = clip.source;
+      const gain = route.volume * 10 ** ((gainDb[index === 0 ? 'a' : 'b'] - 0.25) / 20);
+      if (!validVolume(gain)) throw previewProblem();
+      const packed = await writePreviewWave({executable, environment, source, row, outputPath: files[index],
+        rate: clip.sampleRate, channels: clip.channels, gain, signal});
+      const inspected = await reader.inspect(files[index]);
+      const asset = Object.freeze({path: inspected.path, witness: inspected.identity, rate: clip.sampleRate,
+        channels: clip.channels, route, routeKey, frames: previewFrameCount});
+      const playbackWave = await privateAnalysis.analyze(asset, {signal, fresh: true});
+      const peak = Math.max(packed.peak > 0 ? 20 * Math.log10(packed.peak) : -Infinity,
+        playbackWave.truePeakDbtp ?? -Infinity);
+      if (playbackWave.range.frames !== previewFrameCount || playbackWave.measurement.frames !== previewFrameCount ||
+          playbackWave.source.validBits !== 24 || playbackWave.source.channels !== asset.channels ||
+          JSON.stringify(playbackWave.source.layout) !== clip.channelLayout || playbackWave.samplePeak !== packed.peak ||
+          playbackWave.source.rate !== asset.rate || peak > peakLimitDbfs) throw previewProblem();
+      clips.push({asset, routeKey, peakDbfs: peak, frameCount: previewFrameCount});
     }
+    for (const {source: {source}} of [a, b]) if ((await reader.inspect(source.path)).identity !== source.witness) throw previewProblem();
+    await checkedRoute(a.source.route);
+    if (signal.aborted) throw previewProblem();
+    return {a: clips[0], b: clips[1], dispose};
   }
 
   function inspectPreviewState(row) {
@@ -241,8 +258,17 @@ function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, rea
     return row;
   }
 
+  function failLease(lease) {
+    if (lease.failed || lease.released || activeLease !== lease) return;
+    lease.failed = true;
+    lease.onFailure();
+  }
+
   async function proveClipReleased(lease, quit = false) {
     const {host, operation} = lease;
+    if (operation) {
+      try {await checkedRoute(operation.asset.route);} catch {failLease(lease);}
+    }
     if (!host) return;
     const previouslyEnded = operation?.ended;
     if (!host.exitEvidence() && !host.failure()) {
@@ -255,11 +281,11 @@ function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, rea
         onPreviewProof?.({stage: quit ? 'quit' : 'stop', session: host.sessionId, token: row.token, epoch: row.epoch});
         if (!quit) return;
       } catch (error) {
-        if (!previouslyEnded) lease.failed = true;
+        if (!previouslyEnded) failLease(lease);
         host.fault(error);
       }
     }
-    if (host.failure() && !previouslyEnded) lease.failed = true;
+    if (host.failure() && !previouslyEnded) failLease(lease);
     if (!host.exitEvidence() && quit && !host.failure()) {
       try {await host.waitForExit(4000);}
       catch {host.requestTermination();}
@@ -273,12 +299,13 @@ function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, rea
     if (lease.host) return lease.host;
     let host;
     host = createGStreamerTransport({executable, runtimeEnvironment: environment, spawnImpl: previewSpawn,
-      onFailure() {if (lease.host === host && !lease.operation?.ended) lease.failed = true;},
+      onFailure() {if (lease.host === host) failLease(lease);},
+      onExit(_evidence, error) {if (error && lease.host === host) failLease(lease);},
       onEvent(event) {
         const op = lease.operation;
-        if (lease.host !== host || !op || event.token !== op.token || !integer(event.epoch, op.epoch + 1) ||
-            !['error', 'end'].includes(event.event)) return;
-        if (event.event === 'error' || event.released !== true) lease.failed = true;
+        if (lease.host !== host || !op || host.sessionId !== op.helperSession || event.token !== op.token ||
+            !integer(event.epoch, Math.max(1, op.epoch)) || !['error', 'end'].includes(event.event)) return;
+        if (event.event === 'error' || event.released !== true) failLease(lease);
         if (event.released === true) {
           op.ended = true;
           op.epoch = event.epoch;
@@ -293,6 +320,8 @@ function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, rea
     await checkedRoute(asset.route);
     if (signal.aborted || lease.failed || lease.released) throw previewProblem();
     const host = previewHost(lease);
+    operation.helperSession = host.sessionId;
+    operation.submittedVerified = false;
     operation.token = ++lease.sequence;
     operation.epoch = 0;
     operation.ended = false;
@@ -309,13 +338,16 @@ function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, rea
     if (!shapeMatches(armed.signalPath?.output)) throw previewProblem();
     if (!offlineTest) {
       const hardware = armed.signalPath?.hardware;
-      if (armed.signalPath?.mode !== 'wasapi-exclusive' || !shapeMatches(hardware)) throw previewProblem();
+      if (armed.signalPath?.mode !== 'wasapi-exclusive' || !shapeMatches(hardware) ||
+          (armed.signalPath.deviceId != null && armed.signalPath.deviceId !== id)) throw previewProblem();
       const configured = fingerprint(decodePcm(hardware));
       if (lease.format !== undefined && lease.format !== configured) throw previewProblem();
       lease.format = configured;
     }
     onPreviewProof?.({stage: 'armed-paused', session: host.sessionId, token: armed.token, epoch: armed.epoch});
     if (signal.aborted || lease.failed) throw previewProblem();
+    await checkedRoute(asset.route);
+    if (signal.aborted || lease.failed || operation.ended) throw previewProblem();
     const started = inspectPreviewState(await host.request('resume', []));
     if (started.token !== operation.token || started.epoch <= armed.epoch ||
         started.state !== 'playing' || started.released) throw previewProblem();
@@ -326,39 +358,38 @@ function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, rea
     }
     const until = performance.now() + 2500;
     let row = started;
-    while (!signal.aborted && !lease.failed && !operation.ended && performance.now() < until) {
-      const submitted = decodeSubmittedSignalPath(row.submittedSignalPath, row.token, row.epoch);
-      if (submitted && fingerprint(submitted.hardware) === lease.format && submitted.precisionLoss === 'none' &&
-          submitted.submission.quantization === 'none' &&
-          !submitted.submission.gainRamp && submitted.submission.gainFirst === 1 && submitted.submission.gainLast === 1) {
+    // An end event may be delivered in the same stdout chunk as resume.
+    // Check that receipt first; an end/release alone never proves submission.
+    while (!signal.aborted && !lease.failed && performance.now() < until) {
+      if (lease.host !== host || host.sessionId !== operation.helperSession || row.token !== operation.token ||
+          row.epoch !== started.epoch || row.state !== 'playing' || row.released) throw previewProblem();
+      const submitted = decodeSubmittedSignalPath(row.submittedSignalPath, operation.token, started.epoch);
+      if (submitted) {
+        await checkedRoute(asset.route);
+        const {submission} = submitted;
+        if (signal.aborted || lease.failed || submitted.mode !== asset.route.mode || submitted.precisionPolicy !== 'preserve' ||
+            (row.submittedSignalPath.deviceId != null && row.submittedSignalPath.deviceId !== id) ||
+            (row.signalPath?.deviceId != null && row.signalPath.deviceId !== id) ||
+            (row.signalPath?.mode != null && row.signalPath.mode !== asset.route.mode) ||
+            !shapeMatches(submitted.output) || fingerprint(submitted.hardware) !== lease.format || submitted.precisionLoss !== 'none' ||
+            submission.quantization !== 'none' || submission.tpdfSamples !== '0' || submission.silent || submission.gainRamp ||
+            submission.gainFirst !== 1 || submission.gainLast !== 1) throw previewProblem();
+        operation.submittedVerified = true;
         onPreviewProof?.({stage: 'start-submitted', session: host.sessionId, token: row.token, epoch: row.epoch});
         return;
       }
+      if (operation.ended) break;
       await delay(20, undefined, {signal});
-      if (operation.ended && !lease.failed && !signal.aborted) {
-        onPreviewProof?.({stage: 'start-ended', session: host.sessionId, token: operation.token, epoch: operation.epoch});
-        return;
-      }
+      if (operation.ended || lease.failed) break;
       row = inspectPreviewState(await host.request('state', [], {timeoutMs: 3000}));
-      if (row.token === operation.token && row.state === 'stopped' && row.released && !lease.failed) {
-        operation.ended = true;
-        operation.epoch = Math.max(operation.epoch, row.epoch);
-        onPreviewProof?.({stage: 'start-ended', session: host.sessionId, token: row.token, epoch: row.epoch});
-        return;
-      }
-      if (row.token !== operation.token || row.epoch !== operation.epoch) throw previewProblem();
-    }
-    if (operation.ended && !lease.failed && !signal.aborted) {
-      onPreviewProof?.({stage: 'start-ended', session: host.sessionId, token: operation.token, epoch: operation.epoch});
-      return;
     }
     throw previewProblem();
   }
 
-  async function acquireOutput({leaseId, signal}) {
+  async function acquireOutput({leaseId, signal, onFailure}) {
     if (activeLease || signal.aborted) throw releaseProblem();
     const relinquish = await reserveOutput({leaseId, signal});
-    const lease = {id: leaseId, signal, host: null, tail: Promise.resolve(), sequence: 0, released: false, failed: false};
+    const lease = {id: leaseId, signal, onFailure, host: null, tail: Promise.resolve(), sequence: 0, released: false, failed: false};
     activeLease = lease;
     return {leaseId, normalReleased: true,
       play: ({operationId, asset, routeKey, signal: playSignal}) => serialize(lease, async () => {
@@ -366,6 +397,7 @@ function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, rea
         const operation = {id: operationId, asset, offsetNs: 0};
         lease.operation = operation;
         await openClip(lease, operation, playSignal);
+        if (lease.failed || (!offlineTest && !operation.submittedVerified)) throw previewProblem();
         return {operationId, routeKey, started: true};
       }),
       stop: ({operationId}) => serialize(lease, async () => {
@@ -384,7 +416,7 @@ function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, rea
       })};
   }
 
-  const core = createAbxService({analyzePair, preparePair, acquireOutput, peakLimitDbfs, chooseX});
+  const core = createAbxService({analyzePair, preparePair, acquireOutput, peakLimitDbfs, chooseX, onPreviewFailure});
   return {...core,
     setPaused({sessionId, trial, paused}) {
       const publicState = core.state();
@@ -419,7 +451,7 @@ function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, rea
           op.paused = false;
         }
       });
-      task.catch(() => {lease.failed = true;});
+      task.catch(() => failLease(lease));
       return {accepted: true};
     }
   };

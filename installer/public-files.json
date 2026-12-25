@@ -131,6 +131,12 @@
       "path": "src/main/hifi-pcm-policy.js"
     },
     {
+      "path": "src/main/hifi-report.js"
+    },
+    {
+      "path": "src/main/hifi-stft.js"
+    },
+    {
       "path": "src/main/ipc-handlers.js"
     },
     {

@@ -20,6 +20,18 @@ const native = (name, fn) => test(name, {
   skip: helper && runtime && corpus && gstLaunch ? false :
     'Set STILL_HIFI_TEST_EXECUTABLE, STILL_HIFI_TEST_RUNTIME, STILL_HIFI_TEST_CORPUS and STILL_HIFI_TEST_GST_LAUNCH.'
 }, fn);
+const appRoot = path.resolve(__dirname, '..');
+const localRuntime = runtime || path.resolve(appRoot, '../gstreamer/win32-x64');
+const localHelper = helper || ['still-gstreamer.exe', 'win32-x64/still-gstreamer.exe']
+  .map(name => path.join(appRoot, 'native/gstreamer/bin', name)).find(file => fs.existsSync(file));
+const localNative = (name, fn) => test(name, {timeout: 90000,
+  skip: !(localHelper && fs.existsSync(localHelper) && fs.existsSync(localRuntime)) && 'Local GStreamer helper and runtime required'}, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'still-local-analysis-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true, maxRetries: 4}));
+  const {runtimeEnvironment} = require('../src/main/gstreamer-runtime').gstreamerRuntime({appRoot, dataDir: dir,
+    env: {...process.env, STILL_GSTREAMER_ROOT: localRuntime}});
+  return fn(dir, {executable: localHelper, runtimeEnvironment});
+});
 const near = (actual, expected, tolerance) => assert.ok(
   Number.isFinite(actual) && Math.abs(actual - expected) <= tolerance,
   `expected ${expected} ± ${tolerance}; observed ${actual}`
@@ -65,7 +77,7 @@ function source(id) {
   return file;
 }
 
-function writeWave(name, samples, {rate = 48000, channels = 2, bits = 24, validBits = bits, mask = 0, float = false} = {}) {
+function writeWave(name, samples, {rate = 48000, channels = 2, bits = 24, validBits = bits, mask = 0, float = false, dir = root} = {}) {
   const extensible = Boolean(mask || validBits !== bits);
   const fmt = extensible ? 40 : 16, start = 28 + fmt, width = bits / 8;
   const source = Buffer.alloc(start + samples.length * width + (samples.length * width & 1));
@@ -97,7 +109,7 @@ function writeWave(name, samples, {rate = 48000, channels = 2, bits = 24, validB
       source.writeIntLE(Math.round(value * 2 ** (validBits - 1)) * 2 ** (bits - validBits), offset, width);
     }
   }
-  const file = path.join(root, name + '.wav');
+  const file = path.join(dir, name + '.wav');
   fs.writeFileSync(file, source);
   return file;
 }
@@ -193,6 +205,75 @@ test('main-only analysis rejects missing authorization and already-cancelled wor
   await assert.rejects(local.analyze(null, {signal: AbortSignal.abort()}), {code: 'ERR_HIFI_CANCELLED'});
   await assert.rejects(local.analyzeAlbum([]), {code: 'ERR_HIFI_REQUEST'});
   await assert.rejects(local.analyzeAlbum([{}], {dsp: {targetRates: [44100, 48000]}}), {code: 'ERR_HIFI_REQUEST'});
+});
+
+localNative('v2 per-member DR, PLR and one-shot transferred STFT match the streamed PCM', async (dir, engine) => {
+  const rate = 8000, channels = 1, snapshots = [];
+  const local = createHifiAnalysis({...engine, onMemory: info => snapshots.push(info)});
+  const samples = Float64Array.from({length: rate * 6}, (_, i) => (i % 2 ? -1 : 1) * (i < rate * 3 ? 0.125 : 0.5));
+  const file = await request(writeWave('dr-test', samples, {rate, channels, dir}));
+  const scalar = await local.analyze(file);
+  near(scalar.drScore, 0.85 * 20 * Math.log10(4), 1e-8);
+  const chart = await local.analyze(file, {includeStft: true});
+  assert.equal(chart.stft.values.constructor, Float32Array);
+  assert.equal(chart.stft.values.length, chart.stft.freqBands * chart.stft.timeBuckets);
+  assert.equal(snapshots[0].frameQueue, 0);
+  assert.equal(snapshots[1].frameQueue, 2048);
+  assert.ok(snapshots[1].memoryBytesUsed <= 8 * 1024 * 1024);
+  assert.equal((await local.analyze(file)).stft, undefined);
+  const short = await request(writeWave('short', tone(2, 997, -15, {rate, channels}), {rate, channels, dir}));
+  const album = await local.analyzeAlbum([file, short]);
+  assert.ok(Number.isFinite(album.tracks[1].plr));
+  assert.equal(album.tracks[0].drScore, scalar.drScore);
+  assert.equal(album.tracks[1].plr, album.tracks[1].truePeakDbtp - album.tracks[1].integratedLufs);
+  assert.equal(album.tracks[1].drScore, null);
+});
+
+localNative('private shifted CUE trims before measurement, rejects too-short overlap and destroys 24-bit previews on stale route', async (root, engine) => {
+  const hifi = createHifiAnalysis(engine);
+  const {createGStreamerAbxPreview} = require('../src/main/gstreamer-abx-preview');
+  const rate = 8000, shift = 16384, lead = 17;
+  let seed = 19, version = 1;
+  const mono = Float64Array.from({length: 82000}, () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32 - 0.5) / 2);
+  const make = (name, pad) => request(writeWave(name, Float64Array.from({length: mono.length + pad}, (_, i) => mono[i - pad] ?? 0),
+    {rate, channels: 1, dir: root}), {startNs: lead * 125000});
+  const a = await make('trim-a', 0), b = await make('trim-b', shift);
+  let released = 0;
+  const adapter = createGStreamerAbxPreview({dataDir: root, ...engine, offlineTest: true,
+    readRoute: () => ({mode: 'wasapi-exclusive', id: 'offline', version, volume: 1}), reserveOutput: () => () => {released++;}});
+  const start = (length, right = b) => adapter.start({a, b: right, range: {startFrame: 13, endFrame: 13 + length}, trials: 1});
+  const dirs = () => fs.readdirSync(root).filter(name => name.startsWith('gstreamer-preview-'));
+  await assert.rejects(start(shift + 1599), {code: 'ABX_ALIGNMENT'});
+  await assert.rejects(start(80001), {code: 'ABX_ALIGNMENT'});
+  const first = await start(shift + 1600);
+  assert.equal(dirs().length, 1);
+  const dir = path.join(root, dirs()[0]);
+  assert.equal(fs.readdirSync(dir).length, 2);
+  for (const file of fs.readdirSync(dir)) {
+    const row = await hifi.analyze(await request(path.join(dir, file)));
+    assert.equal(row.source.validBits, 24); assert.equal(row.measurement.frames, 1600);
+    assert.equal(row.source.rate, rate); assert.ok(row.truePeakDbtp <= -12);
+  }
+  await adapter.cancel(first.sessionId);
+  assert.deepEqual(dirs(), []);
+  const reversed = await adapter.start({a: b, b: a, range: {startFrame: 13, endFrame: 13 + shift + 1601}, trials: 1});
+  const reverseDir = path.join(root, dirs()[0]);
+  assert.equal(fs.readdirSync(reverseDir).length, 2);
+  for (const file of fs.readdirSync(reverseDir)) {
+    const row = await hifi.analyze(await request(path.join(reverseDir, file)));
+    assert.equal(row.source.validBits, 24); assert.equal(row.measurement.frames, 1601);
+  }
+  await adapter.cancel(reversed.sessionId);
+  assert.deepEqual(dirs(), []);
+  const {sessionId} = await start(80000);
+  version++;
+  adapter.preview({sessionId, choice: 'X', trial: 1});
+  adapter.answer({sessionId, choice: 'A', trial: 1});
+  await assert.rejects(adapter.finish(sessionId), {code: 'ABX_PREVIEW_FAILED'});
+  assert.equal(released, 1);
+  assert.deepEqual(dirs(), []);
+  fs.appendFileSync(b.path, 'changed');
+  await assert.rejects(start(80000), {code: 'ABX_ALIGNMENT'});
 });
 
 native('frozen WAV/FLAC source PCM, exact offset and differences', async () => {

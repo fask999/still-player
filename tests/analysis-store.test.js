@@ -33,7 +33,8 @@ async function session(t, dataDir, {scan, metadataParser, coverTransform, record
   const library = createLibraryService({dataDir, gstreamerCue: true, analysisStore, coverTransform,
     metadataParser: metadataParser || (() => ({common: {album: 'Test'}}))});
   const hifiAnalysis = createHifiAnalysis({executable: process.execPath, analysisStore, scan});
-  const handlers = createHandlers({library, analysisStore, hifiAnalysis, localEngine: {capabilities: () => ({hifiAnalysis: 1})}});
+  const handlers = createHandlers({library, analysisStore, hifiAnalysis, localEngine: {capabilities: () => ({hifiAnalysis: 1})},
+    window: () => null, dialog: {showOpenDialog: () => ({filePaths: [path.join(dataDir, 'local.wav')]})}});
   async function close() {handlers.closePlaybackContext(); await library.close(); await analysisStore.close();}
   t.cleanupSession(close);
   await library.initialize();
@@ -57,7 +58,7 @@ test('offline IPC persists track, ordered album and compare; restart reads histo
   await first.handlers['hifi:compare']({a: source, b: {kind: 'track', id: b.id}});
   await first.close();
   const db = new DatabaseSync(path.join(dataDir, 'analysis.sqlite'));
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 1);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2);
   assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
   assert.equal(db.prepare('SELECT count(*) n FROM analysis_result').get().n, 3);
   assert.equal(db.prepare('SELECT count(*) n FROM analysis_member').get().n, 5);
@@ -83,6 +84,65 @@ test('offline IPC persists track, ordered album and compare; restart reads histo
   await next.library.refresh();
   const updated = await next.handlers['library:quality']({filter: 'measured'});
   assert.equal(updated.total, 1); assert.equal(updated.items[0].stale, true);
+});
+
+test('algorithm-only history stays distinct from changed or unverifiable audio after restart', async t => {
+  const dataDir = await directory(t), file = path.join(dataDir, 'legacy.wav');
+  await fs.writeFile(file, 'same recording');
+  const first = await session(t, dataDir, {scan: async () => ({integratedLufs: -17})});
+  const {tracks: [track]} = await first.library.importFiles([file]);
+  const source = {kind: 'track', id: track.id};
+  await first.handlers['hifi:analyze']({source});
+  await first.close();
+  const db = new DatabaseSync(path.join(dataDir, 'analysis.sqlite'));
+  try {db.exec("UPDATE analysis_result SET algorithm_version='still-pcm-analysis-v1'");}
+  finally {db.close();}
+  const next = await session(t, dataDir, {scan: () => assert.fail('history must not scan')});
+  const history = () => next.handlers['hifi:analyze']({source, historyOnly: true}, {id: 55});
+  const row = await history();
+  assert.equal(row.algorithmVersion, 'still-pcm-analysis-v1');
+  assert.equal(row.historical, true); assert.equal(row.stale, false);
+  assert.match(row.measurementRef, /^ref1_/u);
+  assert.equal((await next.handlers['library:quality']({filter: 'measured'})).total, 0);
+  await fs.appendFile(file, '-changed');
+  assert.equal((await history()).stale, true);
+  await fs.unlink(file);
+  assert.equal((await history()).stale, true);
+});
+
+test('library membership survives local STFT and is attached on a local-first scalar cache hit', async t => {
+  for (const localFirst of [false, true]) {
+    const dataDir = await directory(t), file = path.join(dataDir, 'local.wav');
+    let scans = 0;
+    const first = await session(t, dataDir, {scan: async (_, request) => {
+      if (request.job === 'probe') return {};
+      scans++;
+      return {integratedLufs: -17, truePeakDbtp: -3, drScore: 5, plr: 14, ...(request.includeStft ? {stft: {}} : {})};
+    }});
+    await fs.writeFile(file, 'test');
+    const {tracks: [track]} = await first.library.importFiles([file]);
+    const source = {kind: 'track', id: track.id};
+    const {kind, id} = await first.handlers['hifi:choose']({});
+    const analyze = first.handlers['hifi:analyze'];
+    if (!localFirst) await analyze({source});
+    await analyze({source: {kind, id}, includeStft: !localFirst});
+    if (!localFirst) assert.equal((await analyze({source, historyOnly: true})).stale, false);
+    await analyze({source});
+    assert.equal(scans, localFirst ? 1 : 2);
+    await first.close();
+    const db = new DatabaseSync(path.join(dataDir, 'analysis.sqlite'));
+    try {
+      assert.equal(db.prepare('SELECT COUNT(*) n FROM analysis_member').get().n, 1);
+      assert.equal(db.prepare('SELECT track_id FROM analysis_member').get().track_id, track.id);
+      assert.equal(db.prepare('SELECT COUNT(*) n FROM analysis_result').get().n, 1);
+    } finally {db.close();}
+    const next = await session(t, dataDir, {scan: () => assert.fail('must not scan')});
+    const history = await next.handlers['hifi:analyze']({source, historyOnly: true});
+    assert.equal(history.stale, false); assert.equal(history.integratedLufs, -17);
+    const quality = await next.handlers['library:quality']({scope: 'tracks', filter: 'measured'});
+    assert.equal(quality.total, 1); assert.equal(quality.items[0].lufs, -17);
+    assert.equal(quality.items[0].stale, false);
+  }
 });
 
 test('CUE time changes invalidate history even though the underlying audio identity stays unchanged', async t => {

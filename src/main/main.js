@@ -26,6 +26,22 @@ async function waitForShutdownServices(...services) {
   const settled = await Promise.allSettled(services), failure = settled.find(value => value.status === 'rejected');
   if (failure) throw failure.reason;
 }
+async function suspendReports(reportService) {
+  if (!reportService) return;
+  reportService.suspend();
+  await reportService.drain();
+}
+async function suspendHifi({cancelHifi, reportService, abxPreview}) {
+  cancelHifi?.({suspend: true});
+  const drain = suspendReports(reportService);
+  const release = async () => {
+    if (!abxPreview) return;
+    const proof = await abxPreview.preempt();
+    if (proof?.released !== true) throw Object.assign(new Error('盲听音频输出尚未释放。'), {code: 'ABX_RELEASE_UNVERIFIED'});
+  };
+  // A failed release must not short-circuit a report rollback.
+  await waitForShutdownServices(drain, release());
+}
 function shutdownStartupServices({desktop, settings, coordinator, services = []}) {
   const desktopDone = (async () => desktop?.beginShutdown())();
   const settingsDone = desktopDone.catch(() => {}).then(() => settings?.close());
@@ -100,6 +116,7 @@ async function publishMigratedBookmark({persistUIState, smokeMode, resumeBookmar
 async function run({runtimeBoundary} = {}) {
   // Install synchronously before Electron import, filesystem IO or any await.
   let runtimeApp = null, mainWindow, desktop, settings, coordinator, pollController, local, cancelCoverCollection = () => {};
+  let reportService, cancelHifi, abxPreview, suspension;
   const fatalServices = [];
   let shuttingDown = false, shutdownComplete = false, shutdownFailure = null,
     caughtFailureWork = null, startupCleanupWork = null, closePlaybackContext = () => {};
@@ -232,7 +249,7 @@ async function run({runtimeBoundary} = {}) {
   const persistUIState = !smokeMode;
   const library = createLibraryService({dataDir, analysisStore, resumeBookmark, backgroundProofs: true,
     onBookmarkMigrated: ({libraryRevision}) => publishMigratedBookmark({persistUIState, smokeMode, resumeBookmark, library, emit}, libraryRevision),
-    persistUIState, coverTransform: createNativeCoverTransform(nativeImage),
+    persistUIState, coverTransform: createNativeCoverTransform(nativeImage), onAvailability: () => suspendLibraryFeatures(),
     beforePublish: tracks => {local?.refreshLibraryEditions(tracks); invalidatePlaybackContext(); cancelLibraryAnalysis();},
     gstreamerCue: true, returnDeltas: true, onDelta: delta => {
     updateLibraryWatcher();
@@ -250,13 +267,24 @@ async function run({runtimeBoundary} = {}) {
   function updateLibraryWatcher() {
     libraryWatcher.update(settings.get().library.watchFolders, libraryFeaturesAllowed());
   }
-  fatalServices.push(() => {libraryWatcher.update(false, false); libraryRelocate?.cancelAll();});
+  function suspendLibraryFeatures() {
+    if (suspension) return suspension;
+    suspension = suspendHifi({cancelHifi, reportService, abxPreview}).catch(error => {
+      runtimeLog.record('library-suspension-failed', {level: 'error', code: safeRuntimeErrorCode(error)});
+      throw error;
+    }).finally(() => {suspension = null;});
+    libraryWatcher.update(false, false); libraryRelocate?.cancelAll();
+    return suspension;
+  }
+  fatalServices.push(suspendLibraryFeatures);
   fatalServices.push(() => library.close());
   const shutdownCoverGc = createShutdownCoverGc({library, record: (event, details) => runtimeLog.record(event, details)});
   cancelCoverCollection = shutdownCoverGc.cancel;
   const nativeRuntime = gstreamerRuntime({appRoot: root, dataDir});
+  const abxAlignmentEnabled = process.env.STILL_ABX_ALIGNMENT !== '0';
+  const stftEnabled = process.env.STILL_HIFI_STFT !== '0';
+  const reportExportEnabled = process.env.STILL_HIFI_REPORT_EXPORT !== '0';
   const hifiAnalysis = createHifiAnalysis({...nativeRuntime, analysisStore});
-  let abxPreview;
   local = createGStreamerService({dataDir, ...nativeRuntime, analysis: hifiAnalysis, resumeBookmark,
     resolveAlbum: track => resolveHifiAlbum(library, track, {libraryView}), enabled: !smokeMode, persistOutputSelection: !smokeMode,
     onEndLatchReleased: () => desktop?.cancelSleepAfterBoundary(),
@@ -325,6 +353,7 @@ async function run({runtimeBoundary} = {}) {
   const {createGStreamerAbxPreview} = require('./gstreamer');
   const quietPreview = path.isAbsolute(process.env.STILL_DATA_DIR || '') && process.env.STILL_HIFI_ABX_PEAK_LIMIT_DBFS === '-60';
   if (!smokeMode) abxPreview = createGStreamerAbxPreview({dataDir, ...nativeRuntime, readRoute: local.previewRoute,
+    onPreviewFailure: () => emit('error', {channel: 'hifi:abxPreview', message: '盲听预览已中止，本次结果无效。'}),
     reserveOutput: coordinator.acquirePreview, peakLimitDbfs: quietPreview ? -60 : -12});
 
   const {createDiagnosticsService} = require('./diagnostics');
@@ -419,6 +448,7 @@ async function run({runtimeBoundary} = {}) {
   const observeSources = value => {desktop?.observeSources(value); diagnosticExport.observeSources(value);};
   let handlers = createHandlers({library, localEngine: local, coordinator, resumeBookmark, libraryWatcher, libraryRelocate,
     runEditionEdit: runLibraryEdit, hifiAnalysis, analysisStore, abxPreview, lyrics, settings, dialog, shell, dataDir, emit,
+    abxAlignmentEnabled, stftEnabled, reportExportEnabled,
     window: () => mainWindow, version: app.getVersion(), getRestoreInfo, libraryView,
     getLibrarySnapshot: async () => {
       if (!libraryView.matchesSnapshotState(library.getSnapshotState?.())) await refreshLibraryView(library, libraryView);
@@ -436,10 +466,13 @@ async function run({runtimeBoundary} = {}) {
     observeDiagnosticPlayer: observePlayer,
     observeDiagnosticSources: observeSources,
     retryBackend: smokeMode ? undefined : retryLocalBackend});
+  reportService = handlers.reportService;
+  cancelHifi = handlers.cancelHifi;
+  if (!libraryFeaturesAllowed()) await suspendLibraryFeatures();
   closePlaybackContext = handlers.closePlaybackContext;
   invalidatePlaybackContext = handlers.invalidatePlaybackContext;
   const readRuntimeStatus = handlers.readRuntimeStatus;
-  const cancelHifi = handlers.cancelHifi;
+  mainWindow.webContents.once('destroyed', () => cancelHifi());
   cancelLibraryAnalysis = () => cancelHifi({libraryOnly: true});
   const getActualPlayer = handlers['player:state'];
   let mediaManifestSha256;
@@ -471,13 +504,14 @@ async function run({runtimeBoundary} = {}) {
   for (const [channel, handler] of Object.entries(handlers)) ipcMain.handle(channel, async (event, payload) => {
     if (!isTrustedApplicationSender(event, mainWindow, expectedUrl)) return {ok: false, error: 'Untrusted application sender'};
     const permission = commandAvailability(channel, {fatal: failures.isFatal(), shuttingDown, readOnly: Boolean(shutdownFailure)}, {payload});
-    if (!permission.ok) return permission;
+    if (!permission.ok) {cancelHifi(); return permission;}
     if (smokeMode && !SMOKE_READ_CHANNELS.has(channel)) {
       const error = `Read-only desktop smoke blocked command: ${channel}`;
       runtimeLog.record('smoke-blocked', {level: 'error'}); return {ok: false, error};
     }
-    const response = await invokeSafely(handler, payload);
-    if (!response.ok) emit('error', {channel, message: response.error});
+    const response = await invokeSafely(handler, payload, event.sender);
+    const privateProbe = channel === 'hifi:analyze' && payload?.probeOnly === true;
+    if (!response.ok && !privateProbe && !channel.startsWith('hifi:abx')) emit('error', {channel, message: response.error});
     return response;
   });
   const pollFailures = new Map();
@@ -516,13 +550,14 @@ async function run({runtimeBoundary} = {}) {
       const coordinated = coordinator.beginShutdown().settled;
       const localExit = Promise.resolve().then(() => local.close());
       shutdownWork = (async () => {
-        libraryWatcher.update(false, false); libraryRelocate?.cancelAll();
-        cancelHifi?.();
+        const featureDrain = suspendLibraryFeatures();
         const settingsDone = Promise.resolve(desktopDone).catch(() => {}).then(() => settings.close());
         const core = forceCloseReadServices
           ? waitForShutdownServices(coordinated, localExit, desktopDone, settingsDone, closeReadServices())
           : waitForShutdownServices(coordinated, localExit, desktopDone, settingsDone);
-        const drained = await settleWithin(core, 10000);
+        const draining = settleWithin(core, 10000);
+        await featureDrain;
+        const drained = await draining;
         if (!drained.settled) throw new Error('GStreamer 与数据服务尚未完全退出。');
         if (drained.error) throw drained.error;
         const result = await localExit;
@@ -600,4 +635,4 @@ async function run({runtimeBoundary} = {}) {
   }
   } catch (error) {await handleStartupError(error);}
 }
-module.exports = {publishMigratedBookmark, createHandlers, invokeSafely, mapPlayer, mapQueue, safeCoverPath, revealBeforeBackend, settleWithin, shutdownStartupServices, createDesktopPlaybackCallbacks, withSmokeLyricsFixture, windowSize, validateDiagnosticLayout, validateSmokePlan, runDesktopSmoke, registerApplicationSchemes, createOnlineArtworkIntegration, createLyricsTrackResolver, isTrustedApplicationSender, isApprovedPublicRequest, createPublicFetchService, run};
+module.exports = {suspendHifi, suspendReports, publishMigratedBookmark, createHandlers, invokeSafely, mapPlayer, mapQueue, safeCoverPath, revealBeforeBackend, settleWithin, shutdownStartupServices, createDesktopPlaybackCallbacks, withSmokeLyricsFixture, windowSize, validateDiagnosticLayout, validateSmokePlan, runDesktopSmoke, registerApplicationSchemes, createOnlineArtworkIntegration, createLyricsTrackResolver, isTrustedApplicationSender, isApprovedPublicRequest, createPublicFetchService, run};

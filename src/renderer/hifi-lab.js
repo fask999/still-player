@@ -8,6 +8,108 @@
   }
 
   const fmtDb = (val, unit) => Number.isFinite(val) ? `${val.toFixed(2)} ${unit}` : '未知';
+  const fmtScalarDb = val => Number.isFinite(val) ? `${val.toFixed(2)} dB` : '—';
+  const CURRENT_ANALYSIS_VERSION = 'still-pcm-analysis-v2';
+  const DR_CUSTOM_LABEL = '本应用自定义动态跨度（3s P95–P10，非标准 TT DR）';
+  const DEFAULT_COMPARE_MAX_OFFSET = 4096;
+  const DEFAULT_ABX_MAX_OFFSET = 16384;
+  const MAX_OFFSET_FRAMES = 16384;
+  const MEASUREMENT_REF_RE = /^ref1_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
+  const STFT_RULE_LABELS = Object.freeze({
+    'channel-mean-power-max-per-bucket': '声道平均功率后按时间桶取最大值'
+  });
+
+  function readChartPalette() {
+    const body = document.body;
+    const theme = body?.dataset?.theme || 'obsidian';
+    const isLight = theme === 'paper-light' && !body?.classList?.contains?.('listening');
+    const computed = typeof window.getComputedStyle === 'function' && body ? window.getComputedStyle(body) : null;
+    const readVar = name => (body?.style?.getPropertyValue?.(name) || computed?.getPropertyValue?.(name) || '').trim();
+    const surfaceCanvas = readVar('--surface-canvas') || (isLight ? '#f4f2ed' : theme === 'warm-studio' ? '#121110' : '#0b0d11');
+    const accent = readVar('--accent-readable') || (isLight ? '#3B56C2' : '#A8B9FF');
+    const accentRgb = readVar('--accent-readable-rgb') || (isLight ? '59, 86, 194' : '168, 185, 255');
+    const inkPrimary = readVar('--ink-primary') || (isLight ? 'rgba(23, 25, 31, 0.94)' : 'rgba(236, 240, 248, 0.92)');
+    const inkSecondary = readVar('--ink-secondary') || (isLight ? 'rgba(28, 32, 42, 0.78)' : 'rgba(214, 219, 229, 0.78)');
+    return {theme, isLight, surfaceCanvas, accent, accentRgb, inkPrimary, inkSecondary};
+  }
+
+  function parseRgbTuple(rgbText, fallback) {
+    const parts = String(rgbText || '').split(',').map(part => Number(part.trim()));
+    if (parts.length === 3 && parts.every(n => Number.isFinite(n) && n >= 0 && n <= 255)) {
+      return parts.map(n => Math.round(n));
+    }
+    return fallback;
+  }
+
+  function stftColorChannels(norm, palette) {
+    const t = Math.max(0, Math.min(1, Number.isFinite(norm) ? norm : 0));
+    const accent = parseRgbTuple(palette.accentRgb, palette.isLight ? [59, 86, 194] : [168, 185, 255]);
+    if (palette.isLight) {
+      if (t < 0.55) {
+        const k = t / 0.55;
+        return [
+          Math.round(240 + (accent[0] - 240) * k),
+          Math.round(237 + (accent[1] - 237) * k),
+          Math.round(230 + (accent[2] - 230) * k)
+        ];
+      }
+      const k = (t - 0.55) / 0.45;
+      return [
+        Math.round(accent[0] + (23 - accent[0]) * k),
+        Math.round(accent[1] + (28 - accent[1]) * k),
+        Math.round(accent[2] + (68 - accent[2]) * k)
+      ];
+    }
+    const base = palette.theme === 'warm-studio' ? [22, 19, 17] : [12, 15, 22];
+    const peak = palette.theme === 'warm-studio' ? [246, 222, 180] : [245, 248, 255];
+    if (t < 0.65) {
+      const k = t / 0.65;
+      return [
+        Math.round(base[0] + (accent[0] - base[0]) * k),
+        Math.round(base[1] + (accent[1] - base[1]) * k),
+        Math.round(base[2] + (accent[2] - base[2]) * k)
+      ];
+    }
+    const k = (t - 0.65) / 0.35;
+    return [
+      Math.round(accent[0] + (peak[0] - accent[0]) * k),
+      Math.round(accent[1] + (peak[1] - accent[1]) * k),
+      Math.round(accent[2] + (peak[2] - accent[2]) * k)
+    ];
+  }
+
+  function isValidStft(stft) {
+    if (!stft || typeof stft !== 'object') return false;
+    const bands = Number(stft.freqBands);
+    const buckets = Number(stft.timeBuckets);
+    const values = stft.values;
+    if (!Number.isSafeInteger(bands) || bands < 1 || !Number.isSafeInteger(buckets) || buckets < 1) return false;
+    if (!values || typeof values.length !== 'number' || values.length < bands * buckets) return false;
+    return true;
+  }
+
+  function formatHzShort(hz) {
+    const num = Number(hz);
+    if (!Number.isFinite(num) || num < 0) return '—';
+    return num >= 1000 ? `${(num / 1000).toFixed(num % 1000 === 0 ? 0 : 1)}k` : `${Math.round(num)}`;
+  }
+
+  function formatStftSummary(stft) {
+    const win = Number.isFinite(Number(stft.windowFrames)) ? Number(stft.windowFrames) : 2048;
+    const hop = Number.isFinite(Number(stft.hopFrames)) ? Number(stft.hopFrames) : 512;
+    const nyquist = Number.isFinite(Number(stft.nyquistHz))
+      ? Number(stft.nyquistHz)
+      : (Array.isArray(stft.freqBoundsHz) && stft.freqBoundsHz.length ? Number(stft.freqBoundsHz.at(-1)?.[1]) : NaN);
+    const freqRange = Number.isFinite(nyquist) ? `0–${Math.round(nyquist)} Hz` : '未知';
+    const minDb = Number.isFinite(Number(stft.scaleRangeDb?.[0])) ? Number(stft.scaleRangeDb[0]) : -120;
+    const maxDb = Number.isFinite(Number(stft.scaleRangeDb?.[1])) ? Number(stft.scaleRangeDb[1]) : 0;
+    const unit = typeof stft.unit === 'string' && stft.unit.trim() ? stft.unit.trim() : 'dBFS';
+    const rawRule = typeof stft.aggregationRule === 'string' && stft.aggregationRule.trim() ? stft.aggregationRule.trim() : 'channel-mean-power-max-per-bucket';
+    const ruleLabel = STFT_RULE_LABELS[rawRule] ? `${STFT_RULE_LABELS[rawRule]} (${rawRule})` : rawRule;
+    const endSec = Array.isArray(stft.timeBoundsSec) && stft.timeBoundsSec.length ? Number(stft.timeBoundsSec.at(-1)?.[1]) : NaN;
+    const timeText = Number.isFinite(endSec) ? ` · 时长 0–${endSec.toFixed(2)} s` : '';
+    return `STFT 频谱摘要：窗长 ${win} · 步长 ${hop} · 频率范围 ${freqRange} · 频带 ${stft.freqBands} × 时间桶 ${stft.timeBuckets}${timeText} · 单位 ${unit} · 固定标尺 [${minDb}, ${maxDb}] ${unit} · 聚合规则：${ruleLabel}`;
+  }
 
   function drawBandEnergyChart(canvas, bands) {
     if (!canvas || !Array.isArray(bands) || !bands.length) return;
@@ -20,11 +122,8 @@
     const ctx = canvas.getContext?.('2d');
     if (!ctx) return;
 
-    const isLight = document.body?.dataset?.theme === 'paper-light' && !document.body.classList.contains('listening');
-    const accent = document.body?.style?.getPropertyValue?.('--accent-readable')?.trim() || (isLight ? '#3B56C2' : '#A8B9FF');
-    const accentRgb = document.body?.style?.getPropertyValue?.('--accent-readable-rgb')?.trim() || (isLight ? '59, 86, 194' : '168, 185, 255');
-    const inkPrimary = isLight ? 'rgba(20, 24, 34, 0.9)' : 'rgba(236, 240, 248, 0.9)';
-    const inkSecondary = isLight ? 'rgba(20, 24, 34, 0.72)' : 'rgba(178, 186, 200, 0.78)';
+    const palette = readChartPalette();
+    const {isLight, surfaceCanvas, accent, accentRgb, inkPrimary, inkSecondary} = palette;
     const padL = 44, padR = 16, padT = 22, padB = 34;
     const plotW = Math.max(40, cssW - padL - padR);
     const plotH = Math.max(40, cssH - padT - padB);
@@ -33,6 +132,9 @@
     ctx.save();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cssW, cssH);
+    ctx.fillStyle = surfaceCanvas;
+    ctx.fillRect(0, 0, cssW, cssH);
+
     // Horizontal grid
     ctx.strokeStyle = isLight ? 'rgba(20, 24, 34, 0.14)' : 'rgba(155, 165, 182, 0.16)';
     ctx.lineWidth = 1;
@@ -71,15 +173,169 @@
 
       // Band frequency label below bar
       ctx.fillStyle = inkSecondary;
-      const lo = band.minHz >= 1000 ? `${(band.minHz / 1000).toFixed(band.minHz % 1000 === 0 ? 0 : 1)}k` : `${band.minHz}`;
-      const hi = band.maxHz >= 1000 ? `${(band.maxHz / 1000).toFixed(band.maxHz % 1000 === 0 ? 0 : 1)}k` : `${band.maxHz}`;
+      const lo = formatHzShort(band.minHz);
+      const hi = formatHzShort(band.maxHz);
       ctx.fillText(`${lo}–${hi}`, cx, cssH - 12);
     });
     ctx.restore();
   }
 
+  function drawStftSpectrogram(canvas, stft) {
+    if (!canvas || !isValidStft(stft)) return;
+    const rect = canvas.getBoundingClientRect?.();
+    const cssW = Number(rect?.width) || canvas.clientWidth || 560;
+    const cssH = Number(rect?.height) || canvas.clientHeight || 220;
+    const dpr = Math.max(1, Math.min(3, Number(window.devicePixelRatio) || 1));
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+    const ctx = canvas.getContext?.('2d');
+    if (!ctx) return;
+
+    const palette = readChartPalette();
+    const {isLight, surfaceCanvas, inkPrimary, inkSecondary} = palette;
+    const padL = 48, padR = 56, padT = 18, padB = 30;
+    const plotW = Math.max(40, cssW - padL - padR);
+    const plotH = Math.max(40, cssH - padT - padB);
+    const minDb = Number.isFinite(Number(stft.scaleRangeDb?.[0])) ? Number(stft.scaleRangeDb[0]) : -120;
+    const maxDb = Number.isFinite(Number(stft.scaleRangeDb?.[1])) ? Number(stft.scaleRangeDb[1]) : 0;
+    const spanDb = Math.max(1, maxDb - minDb);
+    const freqBands = stft.freqBands;
+    const timeBuckets = stft.timeBuckets;
+    const values = stft.values;
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+    ctx.fillStyle = surfaceCanvas;
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    let drewImage = false;
+    if (typeof ctx.drawImage === 'function' && typeof document.createElement === 'function') {
+      const off = document.createElement('canvas');
+      off.width = timeBuckets;
+      off.height = freqBands;
+      const offCtx = off.getContext?.('2d');
+      if (typeof offCtx?.createImageData === 'function' && typeof offCtx?.putImageData === 'function') {
+        const image = offCtx.createImageData(timeBuckets, freqBands);
+        const pixels = image.data;
+        for (let t = 0; t < timeBuckets; t++) {
+          for (let f = 0; f < freqBands; f++) {
+            const db = Number(values[t * freqBands + f]);
+            const norm = Number.isFinite(db) ? (db - minDb) / spanDb : 0;
+            const [r, g, b] = stftColorChannels(norm, palette);
+            const row = freqBands - 1 - f;
+            const pos = (row * timeBuckets + t) * 4;
+            pixels[pos] = r;
+            pixels[pos + 1] = g;
+            pixels[pos + 2] = b;
+            pixels[pos + 3] = 255;
+          }
+        }
+        offCtx.putImageData(image, 0, 0);
+        if ('imageSmoothingEnabled' in ctx) ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(off, padL, padT, plotW, plotH);
+        drewImage = true;
+      }
+    }
+
+    if (!drewImage) {
+      const cols = Math.min(timeBuckets, Math.max(1, Math.min(48, Math.floor(plotW / 6))));
+      const rows = Math.min(freqBands, Math.max(1, Math.min(24, Math.floor(plotH / 6))));
+      const cellW = plotW / cols;
+      const cellH = plotH / rows;
+      for (let c = 0; c < cols; c++) {
+        const t0 = Math.floor(c * timeBuckets / cols);
+        const t1 = Math.max(t0 + 1, Math.floor((c + 1) * timeBuckets / cols));
+        for (let r = 0; r < rows; r++) {
+          const f0 = Math.floor(r * freqBands / rows);
+          const f1 = Math.max(f0 + 1, Math.floor((r + 1) * freqBands / rows));
+          let peak = minDb;
+          for (let t = t0; t < t1; t++) {
+            for (let f = f0; f < f1; f++) {
+              const db = Number(values[t * freqBands + f]);
+              if (Number.isFinite(db) && db > peak) peak = db;
+            }
+          }
+          const [cr, cg, cb] = stftColorChannels((peak - minDb) / spanDb, palette);
+          ctx.fillStyle = `rgb(${cr}, ${cg}, ${cb})`;
+          const y = padT + plotH - (r + 1) * cellH;
+          ctx.fillRect(padL + c * cellW, y, cellW, cellH);
+        }
+      }
+    }
+
+    // Plot border
+    ctx.strokeStyle = isLight ? 'rgba(20, 24, 34, 0.24)' : 'rgba(214, 219, 229, 0.24)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(padL, padT);
+    ctx.lineTo(padL, padT + plotH);
+    ctx.lineTo(padL + plotW, padT + plotH);
+    ctx.stroke();
+
+    // Frequency axis labels
+    const nyquist = Number.isFinite(Number(stft.nyquistHz))
+      ? Number(stft.nyquistHz)
+      : (Array.isArray(stft.freqBoundsHz) && stft.freqBoundsHz.length ? Number(stft.freqBoundsHz.at(-1)?.[1]) : NaN);
+    ctx.font = '10.5px "Cascadia Mono", Consolas, monospace';
+    ctx.fillStyle = inkSecondary;
+    ctx.textAlign = 'right';
+    ctx.fillText(Number.isFinite(nyquist) ? `${formatHzShort(nyquist)}` : '—', padL - 6, padT + 8);
+    ctx.fillText(Number.isFinite(nyquist) ? `${formatHzShort(nyquist / 2)}` : '—', padL - 6, padT + plotH / 2 + 3);
+    ctx.fillText('0 Hz', padL - 6, padT + plotH);
+
+    // Time axis labels
+    const endSec = Array.isArray(stft.timeBoundsSec) && stft.timeBoundsSec.length ? Number(stft.timeBoundsSec.at(-1)?.[1]) : NaN;
+    ctx.textAlign = 'left';
+    ctx.fillText('0s', padL, cssH - 10);
+    if (Number.isFinite(endSec) && endSec > 0) {
+      ctx.textAlign = 'center';
+      ctx.fillText(`${(endSec / 2).toFixed(1)}s`, padL + plotW / 2, cssH - 10);
+      ctx.textAlign = 'right';
+      ctx.fillText(`${endSec.toFixed(1)}s`, padL + plotW, cssH - 10);
+    }
+
+    // Colorbar legend (dBFS)
+    const barX = padL + plotW + 10;
+    const barW = 10;
+    const barGrad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+    for (const stop of [0, 0.35, 0.7, 1]) {
+      const [cr, cg, cb] = stftColorChannels(1 - stop, palette);
+      barGrad.addColorStop(stop, `rgb(${cr}, ${cg}, ${cb})`);
+    }
+    ctx.fillStyle = barGrad;
+    ctx.fillRect(barX, padT, barW, plotH);
+    ctx.fillStyle = inkPrimary;
+    ctx.textAlign = 'left';
+    ctx.fillText(`${maxDb}`, barX + barW + 5, padT + 8);
+    ctx.fillStyle = inkSecondary;
+    ctx.fillText(`${Math.round((maxDb + minDb) / 2)}`, barX + barW + 5, padT + plotH / 2 + 3);
+    ctx.fillText(`${minDb}`, barX + barW + 5, padT + plotH);
+    ctx.restore();
+  }
+
+  function sanitizeBlindMessage(errorText, fallback = '无法确认两段公平对齐。请检查同采样率、同声道布局且裁后重叠不少于 0.2 秒。') {
+    const msg = typeof errorText === 'string' ? errorText.trim() : '';
+    if (!msg) return fallback;
+    if (/[a-z]:[\\/]|file:\/\/|\\\\|[0-9a-f]{32,}|offsetFrames|gainDb|commonTrimDb|\.tmp\b/iu.test(msg)) return fallback;
+    return msg;
+  }
+
+  function parseOffsetFrames(rawValue) {
+    const raw = String(rawValue ?? '').trim();
+    if (!/^\d+$/.test(raw)) return null;
+    const parsed = Number(raw);
+    return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= MAX_OFFSET_FRAMES ? parsed : null;
+  }
+
   function createHifiLab({app, extensions}) {
     const {$, node, button, clean, invoke, notify} = app;
+    const tryInvoke = typeof app.tryInvoke === 'function'
+      ? app.tryInvoke
+      : async (channel, payload = {}) => {
+        const value = await invoke(channel, payload, {quiet: true});
+        return value == null ? {ok: false, error: '操作未完成，请稍后重试。', code: null, canceled: false} : {ok: true, value};
+      };
     const lifecycle = typeof AbortController === 'function' ? new AbortController() : null;
     const opts = lifecycle ? {signal: lifecycle.signal} : undefined;
 
@@ -87,7 +343,9 @@
     const MAX_ABX_SECONDS = 10;
 
     let mounted = false;
+    let mountGeneration = 0;
     let unsubscribeLibrary = null;
+    let unsubscribeError = null;
     let activeTab = 'analyzer'; // 'analyzer' | 'compare' | 'abx'
     let outputsCache = null;
     let analysisRevision = 0;
@@ -112,14 +370,148 @@
     let abxStarting = false;
     let abxBusy = false;
     let abxDisposed = false;
+    let abxReleaseUnverified = false;
     let abxLastChoice = '';
-    const isAbxLocked = () => Boolean(abxStarting || abx?.status === 'active' || abx?.status === 'closing');
+    const isAbxLocked = () => Boolean(abxStarting || abx?.status === 'preparing' || abx?.status === 'active' || abx?.status === 'closing');
     let abxStartSec = 0;
     let abxEndSec = MAX_ABX_SECONDS;
     let abxOverlapSec = null;
     let abxRangeError = '';
     let abxTrials = 16;
     let abxLevelMatch = 'original';
+    let abxMaxOffsetFrames = DEFAULT_ABX_MAX_OFFSET;
+    let compareMaxOffsetFrames = DEFAULT_COMPARE_MAX_OFFSET;
+    let compareOffsetError = '';
+    let includeStft = false;
+    const expiredReportRefs = new Set();
+    const reportFeedback = new Map();
+    let activeCharts = [];
+    let pendingChartFrame = null;
+    let themeObserver = null;
+    let chartResizeObserver = null;
+    let dprMediaQuery = null;
+    let dprHandler = null;
+
+    const isStftSupported = () => app.state.capabilities?.stftEnabled !== false;
+    const isAbxAlignmentSupported = () => app.state.capabilities?.abxAlignmentEnabled !== false;
+    const isExportEnvironmentAllowed = () => {
+      const caps = app.state.capabilities || {};
+      const libStatus = app.state.library?.status || {};
+      const player = app.state.player || {};
+      if (caps.persistUIState === false || caps.reportExportEnabled === false) return false;
+      if (caps.smoke === true || caps.smokeMode === true || caps.recovery === true || caps.recovered === true || caps.readOnly === true) return false;
+      if (libStatus.readOnly === true || libStatus.recovered === true || player.readOnly === true) return false;
+      return true;
+    };
+    const hasValidMeasurementRefValue = measurementRef => typeof measurementRef === 'string' &&
+      MEASUREMENT_REF_RE.test(measurementRef) && !expiredReportRefs.has(measurementRef);
+
+    function clearToastForBlindSession() {
+      const toast = $('toast');
+      if (!toast) return;
+      // Drain queued app toasts through the app's own click handler so delayed
+      // timers cannot re-surface earlier sample-selection messages during ABX.
+      for (let i = 0; i < 6 && !toast.hidden && typeof toast.click === 'function'; i++) {
+        toast.click();
+      }
+      toast.textContent = '';
+      toast.hidden = true;
+      if (toast.dataset) delete toast.dataset.tone;
+    }
+
+    function cancelPendingChartFrame() {
+      if (pendingChartFrame !== null) {
+        if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(pendingChartFrame);
+        pendingChartFrame = null;
+      }
+    }
+
+    function clearActiveCharts() {
+      cancelPendingChartFrame();
+      activeCharts = [];
+      if (chartResizeObserver) {
+        try { chartResizeObserver.disconnect(); } catch {}
+      }
+    }
+
+    function detachDprListener() {
+      if (dprMediaQuery && dprHandler) {
+        try {
+          if (typeof dprMediaQuery.removeEventListener === 'function') dprMediaQuery.removeEventListener('change', dprHandler);
+          else if (typeof dprMediaQuery.removeListener === 'function') dprMediaQuery.removeListener(dprHandler);
+        } catch {}
+      }
+      dprMediaQuery = null;
+      dprHandler = null;
+    }
+
+    function teardownChartObservers() {
+      clearActiveCharts();
+      if (themeObserver) {
+        try { themeObserver.disconnect(); } catch {}
+        themeObserver = null;
+      }
+      chartResizeObserver = null;
+      detachDprListener();
+    }
+
+    function redrawActiveCharts() {
+      if (!mounted || activeTab !== 'analyzer' || analysisBusy) return;
+      activeCharts = activeCharts.filter(entry => entry.canvas && entry.canvas.isConnected !== false);
+      if (!activeCharts.length) return;
+      for (const entry of activeCharts) entry.redraw();
+    }
+
+    function watchDpr() {
+      detachDprListener();
+      if (!mounted || !activeCharts.length || typeof window.matchMedia !== 'function') return;
+      const dpr = Number(window.devicePixelRatio) || 1;
+      const mq = window.matchMedia(`(resolution: ${dpr}dppx)`);
+      if (!mq) return;
+      dprMediaQuery = mq;
+      dprHandler = () => {
+        if (!mounted || !activeCharts.length) return;
+        watchDpr();
+        redrawActiveCharts();
+      };
+      try {
+        if (typeof mq.addEventListener === 'function') mq.addEventListener('change', dprHandler);
+        else if (typeof mq.addListener === 'function') mq.addListener(dprHandler);
+      } catch {}
+    }
+
+    function syncChartObservers() {
+      if (!mounted || !activeCharts.length) {
+        teardownChartObservers();
+        return;
+      }
+      if (!themeObserver && typeof MutationObserver === 'function' && document.body) {
+        themeObserver = new MutationObserver(() => {
+          if (mounted) redrawActiveCharts();
+        });
+        try {
+          themeObserver.observe(document.body, {attributes: true, attributeFilter: ['data-theme', 'class']});
+        } catch {}
+      }
+      if (typeof ResizeObserver === 'function') {
+        if (!chartResizeObserver) {
+          chartResizeObserver = new ResizeObserver(() => {
+            if (mounted) redrawActiveCharts();
+          });
+        }
+        for (const entry of activeCharts) {
+          try { chartResizeObserver.observe(entry.canvas); } catch {}
+        }
+      }
+      watchDpr();
+    }
+
+    function dropAnalysisStft() {
+      if (analysisResult && Object.hasOwn(analysisResult, 'stft')) {
+        const {stft: _stft, ...rest} = analysisResult;
+        analysisResult = rest;
+      }
+    }
 
     const host = () => $('hifiLabView');
     const eligible = track => track?.id && track.supported !== false && track.valid !== false;
@@ -150,7 +542,7 @@
       const existing = normalizeRate(sample?.sampleRate);
       if (existing) return existing;
       if (!sample?.source) return null;
-      const analyzed = await invoke('hifi:analyze', {source: sample.source}, {quiet: true});
+      const analyzed = await invoke('hifi:analyze', {source: sample.source, probeOnly: true}, {quiet: true});
       const detected = normalizeRate(analyzed?.source?.rate);
       if (!detected) return null;
       sample.sampleRate = detected;
@@ -176,17 +568,26 @@
       const wasLocked = isAbxLocked();
       if (['preparing', 'active', 'closing'].includes(current.status)) {
         abx = current;
+        abxReleaseUnverified = current.status === 'closing';
         activeTab = 'abx';
         if (mounted) render();
       } else if (['idle', 'aborted'].includes(current.status) && abx && ['preparing', 'active', 'closing'].includes(abx.status)) {
         abx = null;
+        abxReleaseUnverified = false;
         abxRequestedTrial = null;
         abxPaused = false;
         abxLastChoice = '';
         if (mounted && (activeTab === 'abx' || wasLocked)) render();
       } else if (['finished', 'failed'].includes(current.status) && abx && ['preparing', 'active', 'closing'].includes(abx.status)) {
         abx = current;
+        abxReleaseUnverified = false;
         if (mounted && (activeTab === 'abx' || wasLocked)) render();
+      }
+    }
+
+    function onStillError(error) {
+      if (mounted && error?.channel === 'hifi:abxPreview') {
+        void syncAbxState();
       }
     }
 
@@ -220,6 +621,8 @@
       invalidateHistoryRequests();
       trackHistoryLoadedFor = '';
       albumHistoryLoadedFor = '';
+      if (trackHistoryResult?.measurementRef) reportFeedback.delete(trackHistoryResult.measurementRef);
+      if (albumHistoryResult?.measurementRef) reportFeedback.delete(albumHistoryResult.measurementRef);
       trackHistoryResult = null;
       albumHistoryResult = null;
     }
@@ -296,8 +699,10 @@
     function invalidateStaleLibraryAnalysis({cancelRemote = true} = {}) {
       let changed = false;
       if (analysisResult && isLibraryScope(activeResultScope) && !isScopeCurrent(activeResultScope)) {
+        if (analysisResult.measurementRef) reportFeedback.delete(analysisResult.measurementRef);
         analysisResult = null;
         activeResultScope = null;
+        clearActiveCharts();
         changed = true;
       }
       if (analysisBusy && isLibraryScope(inFlightTaskScope) && !isScopeCurrent(inFlightTaskScope)) {
@@ -321,7 +726,10 @@
     }
 
     async function runAnalysis(channel, payload, target = 'analyzer') {
-      const requestPayload = payload;
+      const dropStft = channel !== 'hifi:analyze' || payload?.historyOnly === true || !isStftSupported();
+      const requestPayload = dropStft && payload && Object.hasOwn(payload, 'includeStft')
+        ? (() => { const {includeStft: _drop, ...rest} = payload; return rest; })()
+        : payload;
       const scope = buildTaskScope(channel, requestPayload, target);
       const req = ++analysisRevision;
       invalidateHistoryRequests();
@@ -332,8 +740,10 @@
       analysisBusy = true;
       inFlightTaskScope = scope;
       if (target === 'analyzer') {
+        if (analysisResult?.measurementRef) reportFeedback.delete(analysisResult.measurementRef);
         analysisResult = null;
         activeResultScope = null;
+        clearActiveCharts();
       } else {
         compareResult = null;
       }
@@ -382,6 +792,8 @@
       analysisRevision++;
       analysisBusy = false;
       inFlightTaskScope = null;
+      dropAnalysisStft();
+      clearActiveCharts();
       await invoke('hifi:cancelAnalysis', {}, {quiet: true});
       render();
     }
@@ -402,12 +814,174 @@
       return card;
     }
 
+    function getAlgorithmVersion(row) {
+      const value = row?.algorithmVersion ?? row?.measurement?.version;
+      return typeof value === 'string' && value.trim() ? value.trim() : '';
+    }
+
+    function isLegacyAlgorithm(row) {
+      const version = getAlgorithmVersion(row);
+      return Boolean(version && version !== CURRENT_ANALYSIS_VERSION);
+    }
+
     function formatHistoryNote(label, row) {
       const ts = row.measuredAt ? (() => {
         const d = new Date(row.measuredAt);
         return Number.isNaN(d.getTime()) ? String(row.measuredAt) : d.toLocaleString('zh-CN', {hour12: false});
       })() : '';
-      return [label, ts, row.stale ? '文件已变更，建议重测' : ''].filter(Boolean).join(' · ');
+      const legacy = isLegacyAlgorithm(row);
+      const statusText = row.stale === true
+        ? '文件已变更，建议重测'
+        : (legacy ? '旧算法历史记录，建议重测' : (row.historical ? '历史测量记录' : ''));
+      return [
+        label,
+        ts,
+        statusText
+      ].filter(Boolean).join(' · ');
+    }
+
+    function appendObjectiveMetrics(container, row, history = false) {
+      const group = node('div', 'lab-meters');
+      group.dataset.objectiveMetrics = 'true';
+      const buildScalarCard = (label, metricKey, valueText) => {
+        const card = node('div', 'lab-meter');
+        const labelEl = node('div', 'dialog-note', label);
+        const valEl = node('div', 'signal-node-value', valueText);
+        valEl.dataset.metric = metricKey;
+        card.append(labelEl, valEl);
+        return card;
+      };
+      group.append(
+        buildScalarCard('PLR', 'plr', fmtScalarDb(parseFiniteMetric(row?.plr))),
+        buildScalarCard('自定义 DR', 'dr', fmtScalarDb(parseFiniteMetric(row?.drScore)))
+      );
+      const algo = getAlgorithmVersion(row);
+      const drVer = typeof row?.drAlgorithmVersion === 'string' && row.drAlgorithmVersion.trim() ? row.drAlgorithmVersion.trim() : '';
+      const legacy = isLegacyAlgorithm(row);
+      const statusFlag = row?.stale === true
+        ? '文件已变更，建议重测'
+        : (legacy ? '旧算法历史记录，建议重测' : (row?.historical || history ? '历史测量记录' : ''));
+      const noteText = [
+        DR_CUSTOM_LABEL,
+        drVer ? `DR 版本：${drVer}` : '',
+        algo ? `分析版本：${algo}` : '',
+        statusFlag
+      ].filter(Boolean).join(' · ');
+      const noteEl = node('p', `lab-history-note${row?.stale === true || legacy ? ' is-stale' : ''}`, noteText);
+      noteEl.dataset.drNote = 'true';
+      container.append(group, noteEl);
+    }
+
+    async function triggerReportExport(measurementRef, format, slotKind) {
+      if (!isExportEnvironmentAllowed() || !hasValidMeasurementRefValue(measurementRef)) {
+        if (mounted) render();
+        return;
+      }
+      const res = await tryInvoke('hifi:exportReport', {measurementRef, format}, {quiet: true});
+      const currentRoot = host();
+      const slotSelector = slotKind === 'track' || slotKind === 'album'
+        ? `[data-history-slot="${slotKind}"]`
+        : '[data-result-slot="active"]';
+      const slotEl = currentRoot?.querySelector?.(slotSelector) || null;
+      const actionsEl = slotEl?.querySelector?.('[data-report-actions="true"]') || null;
+      const matchesCurrentRef = actionsEl?.dataset?.measurementRef === measurementRef;
+      const statusEl = matchesCurrentRef ? (slotEl?.querySelector?.('[data-report-status="true"]') || null) : null;
+      const updateStatusDom = info => {
+        if (!statusEl) return;
+        if (!info || !info.text) {
+          statusEl.textContent = '';
+          statusEl.className = 'lab-history-note';
+          statusEl.hidden = true;
+          return;
+        }
+        statusEl.textContent = info.text;
+        statusEl.className = `lab-history-note${info.isError ? ' is-stale' : ''}`;
+        statusEl.hidden = false;
+      };
+      if (res.ok && res.value?.saved === true) {
+        const info = {text: format === 'md' ? 'Markdown 报告已保存。' : 'JSON 报告已保存。', isError: false};
+        reportFeedback.set(measurementRef, info);
+        updateStatusDom(info);
+        notify(info.text);
+      } else if (res.ok && res.value?.cancelled === true) {
+        reportFeedback.delete(measurementRef);
+        updateStatusDom(null);
+      } else {
+        let message = res.error || '报告导出失败，请稍后重试。';
+        if (res.code === 'ERR_REPORT_REFERENCE') {
+          expiredReportRefs.add(measurementRef);
+          if (matchesCurrentRef) {
+            for (const btn of slotEl?.querySelectorAll?.('[data-export-format]') || []) {
+              btn.disabled = true;
+              btn.setAttribute('aria-disabled', 'true');
+            }
+          }
+          message = '测量引用已过期，请重新读取历史或重新测量后再导出。';
+        } else if (res.code === 'ERR_REPORT_DESTINATION') {
+          message = '保存路径不可用或不支持，请选择其他可写位置（仅支持 .md / .json）。';
+        } else if (res.code === 'ERR_REPORT_WRITE') {
+          message = '报告写入失败，临时文件已清理，请重试或更换保存位置。';
+        }
+        const info = {text: message, isError: true};
+        reportFeedback.set(measurementRef, info);
+        updateStatusDom(info);
+        notify(message, {tone: 'error'});
+      }
+    }
+
+    function makeReportClickHandler(measurementRef, format, slotKind) {
+      return () => { void triggerReportExport(measurementRef, format, slotKind); };
+    }
+
+    function makeBandRedraw(canvas, bands) {
+      return () => drawBandEnergyChart(canvas, bands);
+    }
+
+    function makeStftRedraw(canvas, stft) {
+      return () => drawStftSpectrogram(canvas, stft);
+    }
+
+    function appendReportActions(container, row, slotKind = 'active') {
+      const measurementRef = typeof row?.measurementRef === 'string' ? row.measurementRef : '';
+      const envAllowed = isExportEnvironmentAllowed();
+      const canExport = Boolean(envAllowed && hasValidMeasurementRefValue(measurementRef));
+      const actions = node('div', 'dialog-row');
+      actions.dataset.reportActions = 'true';
+      if (measurementRef) actions.dataset.measurementRef = measurementRef;
+      actions.style.flexWrap = 'wrap';
+      const statusEl = node('p', 'lab-history-note');
+      statusEl.dataset.reportStatus = 'true';
+      const info = measurementRef ? reportFeedback.get(measurementRef) : null;
+      if (!info || !info.text) {
+        statusEl.textContent = '';
+        statusEl.className = 'lab-history-note';
+        statusEl.hidden = true;
+      } else {
+        statusEl.textContent = info.text;
+        statusEl.className = `lab-history-note${info.isError ? ' is-stale' : ''}`;
+        statusEl.hidden = false;
+      }
+
+      const disabledHint = app.state.capabilities?.reportExportEnabled === false
+        ? '当前模式已禁用报告导出（.md / .json）'
+        : (!envAllowed
+          ? '当前为只读、恢复或检查模式，报告导出已禁用'
+          : '当前结果无有效测量引用，请重新读取或测量');
+      const mdBtn = button('导出 Markdown', 'button', makeReportClickHandler(measurementRef, 'md', slotKind));
+      const jsonBtn = button('导出 JSON', 'button', makeReportClickHandler(measurementRef, 'json', slotKind));
+      mdBtn.dataset.exportFormat = 'md';
+      jsonBtn.dataset.exportFormat = 'json';
+      mdBtn.disabled = !canExport;
+      jsonBtn.disabled = !canExport;
+      if (!canExport) {
+        mdBtn.setAttribute('aria-disabled', 'true');
+        jsonBtn.setAttribute('aria-disabled', 'true');
+        mdBtn.title = disabledHint;
+        jsonBtn.title = disabledHint;
+      }
+
+      actions.append(mdBtn, jsonBtn);
+      container.append(actions, statusEl);
     }
 
     function measurementMeters(row, history = false) {
@@ -441,6 +1015,10 @@
         const lufs = fmtDb(parseFiniteMetric(tr?.integratedLufs), 'LUFS');
         const peak = fmtDb(parseFiniteMetric(tr?.truePeakDbtp), 'dBTP');
         const parts = [lufs, peak];
+        if (tr && typeof tr === 'object' && (Object.hasOwn(tr, 'plr') || Object.hasOwn(tr, 'drScore'))) {
+          parts.push(`PLR ${fmtScalarDb(parseFiniteMetric(tr.plr))}`);
+          parts.push(`自定义 DR ${fmtScalarDb(parseFiniteMetric(tr.drScore))}`);
+        }
         dl.append(node('dt', '', `#${i + 1} ${clean(tr?.title || tr?.trackId, '曲目')}`), node('dd', '', parts.join(' · ')));
       });
       container.append(dl);
@@ -449,8 +1027,11 @@
     function renderHistorySlot(slotKind, label, row) {
       const slot = node('div', 'lab-history-slot');
       slot.dataset.historySlot = slotKind;
-      slot.append(node('p', `lab-history-note${row.stale ? ' is-stale' : ''}`, formatHistoryNote(label, row)));
+      const staleTone = row.stale === true || isLegacyAlgorithm(row);
+      slot.append(node('p', `lab-history-note${staleTone ? ' is-stale' : ''}`, formatHistoryNote(label, row)));
       slot.append(measurementMeters(row, true));
+      appendObjectiveMetrics(slot, row, true);
+      appendReportActions(slot, row, slotKind);
       appendTrackMeasurements(slot, row.tracks);
       return slot;
     }
@@ -502,21 +1083,51 @@
 
       const analyzeTrackBtn = button('分析', 'button primary', () => {
         if (!selectedTrackId) { notify('请选择曲目'); return; }
-        void runAnalysis('hifi:analyze', {source: {kind: 'track', id: selectedTrackId}}, 'analyzer');
+        const req = {source: {kind: 'track', id: selectedTrackId}};
+        if (includeStft && isStftSupported()) req.includeStft = true;
+        void runAnalysis('hifi:analyze', req, 'analyzer');
       });
       const analyzeAlbumBtn = button('测专辑', 'button', () => {
         if (!selectedTrackId) { notify('请选择曲目'); return; }
         void runAnalysis('hifi:album', {trackId: selectedTrackId}, 'analyzer');
       });
       const chooseFileBtn = button('本地文件', 'button', async () => {
+        const gen = mountGeneration;
         const file = await invoke('hifi:choose', {});
-        if (file) void runAnalysis('hifi:analyze', {source: {kind: file.kind, id: file.id}}, 'analyzer');
+        if (!mounted || gen !== mountGeneration) return;
+        if (file) {
+          const req = {source: {kind: file.kind, id: file.id}};
+          if (includeStft && isStftSupported()) req.includeStft = true;
+          void runAnalysis('hifi:analyze', req, 'analyzer');
+        }
       }, 'folder');
       const cancelBtn = button('取消', 'button quiet', cancelAnalysis);
       cancelBtn.hidden = !analysisBusy;
 
       bar.append(search, select, analyzeTrackBtn, analyzeAlbumBtn, chooseFileBtn, cancelBtn);
       card.append(bar);
+
+      const stftRow = node('div', 'dialog-row');
+      stftRow.dataset.stftControl = 'true';
+      stftRow.style.flexWrap = 'wrap';
+      const stftLabel = node('label', 'switch-row');
+      const stftCheck = node('input');
+      stftCheck.type = 'checkbox';
+      const stftAllowed = isStftSupported();
+      if (!stftAllowed) includeStft = false;
+      stftCheck.checked = Boolean(stftAllowed && includeStft);
+      stftCheck.disabled = analysisBusy || !stftAllowed;
+      stftCheck.setAttribute('aria-label', '包含 STFT 频谱图');
+      if (!stftAllowed) {
+        stftCheck.setAttribute('aria-disabled', 'true');
+        stftCheck.title = '当前模式已禁用 STFT 频谱图';
+      }
+      stftCheck.addEventListener('change', () => {
+        includeStft = Boolean(stftAllowed && stftCheck.checked);
+      });
+      stftLabel.append(stftCheck, node('span', '', '包含 STFT 频谱图'));
+      stftRow.append(stftLabel, node('span', 'dialog-note', stftAllowed ? '仅实时单曲分析按需生成，与历史只读模式互斥；专辑分析不包含频谱图。' : '当前模式已禁用 STFT 频谱图，常规响度与动态分析仍可用。'));
+      card.append(stftRow);
 
       if (analysisBusy) {
         card.append(node('p', 'dialog-note', '测量中…'));
@@ -530,14 +1141,34 @@
             activeBox.append(node('p', 'dialog-note', [fmt.container, fmt.format, `${fmt.rate} Hz`, `${fmt.validBits}b`, `${fmt.channels}ch`].filter(Boolean).join(' · ')));
           }
           activeBox.append(measurementMeters(row));
+          appendObjectiveMetrics(activeBox, row, Boolean(row.historical));
+          appendReportActions(activeBox, row, 'active');
+
           if (Array.isArray(row.spectrum?.bands) && row.spectrum.bands.length) {
             const canvas = document.createElement('canvas');
             canvas.className = 'lab-chart-canvas';
+            canvas.dataset.chart = 'spectrum';
             canvas.setAttribute('aria-label', '频段能量分布图');
             activeBox.append(canvas);
-            const paintChart = () => drawBandEnergyChart(canvas, row.spectrum.bands);
-            if (typeof requestAnimationFrame === 'function') requestAnimationFrame(paintChart);
-            else paintChart();
+            activeCharts.push({canvas, redraw: makeBandRedraw(canvas, row.spectrum.bands)});
+          }
+          if (isValidStft(row.stft)) {
+            const stftCanvas = document.createElement('canvas');
+            stftCanvas.className = 'lab-chart-canvas';
+            stftCanvas.dataset.chart = 'stft';
+            stftCanvas.setAttribute('aria-label', 'STFT 频谱图');
+            const summary = node('p', 'dialog-note', formatStftSummary(row.stft));
+            summary.dataset.chartSummary = 'stft';
+            activeBox.append(stftCanvas, summary);
+            activeCharts.push({canvas: stftCanvas, redraw: makeStftRedraw(stftCanvas, row.stft)});
+          }
+          if (activeCharts.length) {
+            const paintAll = () => {
+              pendingChartFrame = null;
+              redrawActiveCharts();
+            };
+            if (typeof requestAnimationFrame === 'function') pendingChartFrame = requestAnimationFrame(paintAll);
+            else paintAll();
           }
           appendTrackMeasurements(activeBox, row.tracks);
           card.append(activeBox);
@@ -550,11 +1181,18 @@
         }
       }
       container.append(card);
+      syncChartObservers();
     }
 
     function renderSamplePickerCard(side) {
       const upper = side.toUpperCase();
       const locked = isAbxLocked();
+      if (locked) {
+        const card = node('div', 'lab-card');
+        card.dataset.blindIdentityHidden = 'true';
+        card.append(node('h3', '', `样本 ${upper}`), node('p', 'dialog-note', '盲测期间已隐藏身份'));
+        return card;
+      }
       const currentSample = samples[side];
       const card = node('div', 'lab-card');
       const head = node('h3', '', `样本 ${upper}`);
@@ -569,7 +1207,9 @@
       const actions = node('div', 'settings-shortcuts');
       const chooseBtn = button('文件', 'button', async () => {
         if (isAbxLocked()) return;
+        const gen = mountGeneration;
         const file = await invoke('hifi:choose', {});
+        if (!mounted || gen !== mountGeneration) return;
         if (file && !isAbxLocked()) {
           setSample(side, {
             source: {kind: file.kind, id: file.id},
@@ -610,15 +1250,51 @@
       container.append(pair);
 
       const resultCard = node('div', 'lab-card');
+      const offsetRow = node('div', 'dialog-row');
+      offsetRow.style.flexWrap = 'wrap';
+      const offsetInput = node('input');
+      offsetInput.type = 'number';
+      offsetInput.min = '0';
+      offsetInput.max = String(MAX_OFFSET_FRAMES);
+      offsetInput.step = '1';
+      offsetInput.value = String(compareMaxOffsetFrames);
+      offsetInput.setAttribute('aria-label', '对比对齐容差帧数');
+      offsetInput.dataset.compareOffset = 'true';
+      const offsetHint = node('p', 'lab-history-note is-stale', compareOffsetError);
+      offsetHint.hidden = !compareOffsetError;
+      offsetInput.addEventListener('input', () => {
+        const parsed = parseOffsetFrames(offsetInput.value);
+        if (parsed !== null) {
+          compareMaxOffsetFrames = parsed;
+          if (compareOffsetError) {
+            compareOffsetError = '';
+            offsetHint.textContent = '';
+            offsetHint.hidden = true;
+          }
+        }
+      });
+      offsetRow.append(node('label', '', `对齐容差 (帧，0–${MAX_OFFSET_FRAMES})`), offsetInput);
+
       const actions = node('div', 'settings-shortcuts');
       actions.append(
         button('逐帧对比 A / B', 'button primary', () => {
           if (!samples.a || !samples.b) { notify('请先选择样本 A 和 B'); return; }
-          void runAnalysis('hifi:compare', {a: samples.a.source, b: samples.b.source}, 'compare');
+          const parsed = parseOffsetFrames(offsetInput.value);
+          if (parsed === null) {
+            compareOffsetError = `对齐容差须为 0 至 ${MAX_OFFSET_FRAMES} 之间的整数帧数。`;
+            offsetHint.textContent = compareOffsetError;
+            offsetHint.hidden = false;
+            notify(compareOffsetError, {tone: 'error'});
+            return;
+          }
+          compareMaxOffsetFrames = parsed;
+          compareOffsetError = '';
+          offsetHint.hidden = true;
+          void runAnalysis('hifi:compare', {a: samples.a.source, b: samples.b.source, maxOffsetFrames: compareMaxOffsetFrames}, 'compare');
         }),
         button('ABX', 'button', () => { activeTab = 'abx'; render(); })
       );
-      resultCard.append(actions);
+      resultCard.append(offsetRow, offsetHint, actions);
 
       if (analysisBusy) {
         resultCard.append(node('p', 'dialog-note', '对比中…'));
@@ -663,9 +1339,44 @@
       if (abxBusy || !abx || abx.sessionId !== sessionId) return;
       abxBusy = true;
       try {
-        const score = await invoke('hifi:abxFinish', {sessionId});
+        const res = await tryInvoke('hifi:abxFinish', {sessionId}, {quiet: true});
         if (!abx || abx.sessionId !== sessionId) return;
-        abx = score ?? {status: 'failed', sessionId};
+        if (res.ok && res.value) {
+          if (['idle', 'aborted'].includes(res.value.status)) {
+            abx = null;
+            abxReleaseUnverified = false;
+            abxRequestedTrial = null;
+            abxPaused = false;
+            abxLastChoice = '';
+          } else {
+            abx = res.value;
+            abxReleaseUnverified = res.value.status === 'closing';
+          }
+        } else if (res.code === 'ABX_RELEASE_UNVERIFIED') {
+          abx = {...abx, status: 'closing', sessionId};
+          abxReleaseUnverified = true;
+        } else if (res.code === 'ABX_PREVIEW_FAILED') {
+          abx = {status: 'failed', sessionId};
+          abxReleaseUnverified = false;
+        } else {
+          const latest = await invoke('hifi:abxState', {}, {quiet: true});
+          if (!abx || abx.sessionId !== sessionId) return;
+          if (latest && ['idle', 'aborted'].includes(latest.status)) {
+            abx = null;
+            abxReleaseUnverified = false;
+            abxRequestedTrial = null;
+            abxPaused = false;
+            abxLastChoice = '';
+          } else if (latest && ['preparing', 'active', 'closing', 'finished', 'failed'].includes(latest.status)) {
+            abx = latest;
+            abxReleaseUnverified = latest.status === 'closing';
+          } else if (abx.status === 'closing') {
+            abxReleaseUnverified = true;
+          } else {
+            abx = {status: 'failed', sessionId};
+            abxReleaseUnverified = false;
+          }
+        }
       } finally {
         abxBusy = false;
         if (mounted) render();
@@ -676,12 +1387,33 @@
       if (abxBusy || !abx || abx.sessionId !== sessionId) return;
       abxBusy = true;
       try {
-        const reply = await invoke('hifi:abxCancel', {sessionId}, {quiet: true});
-        if (reply?.released === true || !abx || abx.sessionId !== sessionId) {
+        const res = await tryInvoke('hifi:abxCancel', {sessionId}, {quiet: true});
+        if (!abx || abx.sessionId !== sessionId) return;
+        if ((res.ok && (res.value?.released === true || ['idle', 'aborted'].includes(res.value?.status))) || res.code === 'ABX_STALE') {
           abx = null;
+          abxReleaseUnverified = false;
           abxRequestedTrial = null;
           abxPaused = false;
           abxLastChoice = '';
+        } else if (res.code === 'ABX_RELEASE_UNVERIFIED' || (res.ok && res.value?.status === 'closing')) {
+          abx = {...abx, status: 'closing', sessionId};
+          abxReleaseUnverified = true;
+        } else {
+          const latest = await invoke('hifi:abxState', {}, {quiet: true});
+          if (!abx || abx.sessionId !== sessionId) return;
+          if (latest && ['idle', 'aborted'].includes(latest.status)) {
+            abx = null;
+            abxReleaseUnverified = false;
+            abxRequestedTrial = null;
+            abxPaused = false;
+            abxLastChoice = '';
+          } else if (latest && ['preparing', 'active', 'closing', 'finished', 'failed'].includes(latest.status)) {
+            abx = latest;
+            abxReleaseUnverified = latest.status === 'closing';
+          } else {
+            abx = {...abx, status: 'closing', sessionId};
+            abxReleaseUnverified = true;
+          }
         }
       } finally {
         abxBusy = false;
@@ -738,9 +1470,19 @@
 
     function renderAbxTab(container) {
       const locked = isAbxLocked();
-      const pair = node('div', 'lab-grid-2');
-      pair.append(renderSamplePickerCard('a'), renderSamplePickerCard('b'));
-      container.append(pair);
+      if (locked) {
+        const blindCard = node('div', 'lab-card');
+        blindCard.dataset.blindIdentityHidden = 'true';
+        blindCard.append(
+          node('h3', '', '盲测进行中'),
+          node('p', 'dialog-note', '样本身份已隐藏（匿名 A / B），结束或取消并确认释放后恢复显示。')
+        );
+        container.append(blindCard);
+      } else {
+        const pair = node('div', 'lab-grid-2');
+        pair.append(renderSamplePickerCard('a'), renderSamplePickerCard('b'));
+        container.append(pair);
+      }
 
       const bench = node('div', 'lab-card');
       if (!locked && outputsCache && outputsCache.abxSupported !== true) {
@@ -750,6 +1492,8 @@
       }
 
       if (!locked && (!abx || abx.status === 'idle' || abx.status === 'aborted')) {
+        const alignmentSupported = isAbxAlignmentSupported();
+        if (!alignmentSupported) abxMaxOffsetFrames = 0;
         const startRow = node('div', 'dialog-row');
         const startInput = node('input');
         startInput.type = 'number'; startInput.min = '0'; startInput.step = '0.1'; startInput.value = String(abxStartSec);
@@ -786,11 +1530,46 @@
         levelSelect.addEventListener('change', () => { abxLevelMatch = levelSelect.value; });
         optRow.append(node('label', '', '轮数 / 电平'), trialsInput, levelSelect);
 
+        const offsetRow = node('div', 'dialog-row');
+        offsetRow.style.flexWrap = 'wrap';
+        const offsetInput = node('input');
+        offsetInput.type = 'number';
+        offsetInput.min = '0';
+        offsetInput.max = String(alignmentSupported ? MAX_OFFSET_FRAMES : 0);
+        offsetInput.step = '1';
+        offsetInput.value = alignmentSupported ? String(abxMaxOffsetFrames) : '0';
+        offsetInput.disabled = !alignmentSupported;
+        offsetInput.setAttribute('aria-label', 'ABX 对齐容差帧数');
+        offsetInput.dataset.abxOffset = 'true';
+        if (!alignmentSupported) {
+          offsetInput.setAttribute('aria-disabled', 'true');
+          offsetInput.title = '当前模式已禁用偏移补偿，仅支持零偏移模式（0 帧）';
+        }
+        offsetInput.addEventListener('input', () => {
+          if (!isAbxAlignmentSupported()) {
+            offsetInput.value = '0';
+            abxMaxOffsetFrames = 0;
+            return;
+          }
+          const parsed = parseOffsetFrames(offsetInput.value);
+          if (parsed !== null) {
+            abxMaxOffsetFrames = parsed;
+            if (abxRangeError) setRangeError('');
+          }
+        });
+        offsetRow.append(node('label', '', `对齐容差 (帧，0–${alignmentSupported ? MAX_OFFSET_FRAMES : 0})`), offsetInput);
+
         const beginBtn = button('开始 ABX', 'button primary', async () => {
           if (!samples.a || !samples.b) { notify('请先选择样本 A 和 B'); return; }
           if (abxStarting) return;
           const startSec = Number(startInput.value);
           const endSec = Number(endInput.value);
+          const allowOffset = isAbxAlignmentSupported();
+          const parsedOffset = allowOffset ? parseOffsetFrames(offsetInput.value) : 0;
+          if (parsedOffset === null) {
+            setRangeError(`对齐容差须为 0 至 ${MAX_OFFSET_FRAMES} 之间的整数帧数。`);
+            return;
+          }
           if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || startSec < 0 || endSec <= startSec) {
             setRangeError('请输入有效的 ABX 起止时间区间。');
             return;
@@ -814,7 +1593,10 @@
           abxRangeError = '';
           abxStartSec = startSec;
           abxEndSec = endSec;
+          abxMaxOffsetFrames = allowOffset ? parsedOffset : 0;
+          abxReleaseUnverified = false;
           abxStarting = true;
+          clearToastForBlindSession();
           if (mounted) render();
           try {
             const rateA = await ensureSampleRate(sampleA);
@@ -840,14 +1622,20 @@
               pendingError = `ABX 片段最长 ${MAX_ABX_SECONDS} 秒，请缩短所选区间。`;
               return;
             }
-            const reply = await invoke('hifi:abxStart', {
+            const startResult = await tryInvoke('hifi:abxStart', {
               a: sampleA.source,
               b: sampleB.source,
               startFrame,
               endFrame,
               trials: abxTrials,
-              levelMatch: abxLevelMatch
-            });
+              levelMatch: abxLevelMatch,
+              maxOffsetFrames: allowOffset ? abxMaxOffsetFrames : 0
+            }, {quiet: true});
+            if (!startResult.ok) {
+              if (!startResult.canceled) pendingError = sanitizeBlindMessage(startResult.error);
+              return;
+            }
+            const reply = startResult.value;
             if (reply) {
               if (abxDisposed) {
                 if (reply.sessionId) void invoke('hifi:abxCancel', {sessionId: reply.sessionId}, {quiet: true});
@@ -860,16 +1648,20 @@
                 abx = null;
               } else {
                 abx = reply;
-                }
+                abxReleaseUnverified = reply.status === 'closing';
+              }
             }
           } finally {
             abxStarting = false;
             if (pendingError) abxRangeError = pendingError;
             if (mounted) render();
-            if (pendingError) notify(pendingError, {tone: 'error'});
+            if (pendingError && !isAbxLocked()) notify(pendingError, {tone: 'error'});
           }
         });
-        bench.append(startRow, rangeHint, optRow, beginBtn);
+        const offsetNote = alignmentSupported
+          ? '设为 0 可关闭偏移补偿，仅执行零偏移验证。'
+          : '当前模式已锁定零偏移模式（仅支持 0 帧，不执行偏移补偿）。';
+        bench.append(startRow, rangeHint, optRow, offsetRow, node('p', 'dialog-note', offsetNote), beginBtn);
       } else {
         const consoleWrap = node('div', 'abx-console');
         if (abxStarting || !abx || abx.status === 'idle' || abx.status === 'preparing') {
@@ -911,7 +1703,42 @@
           ctrlRow.append(pauseBtn, finishBtn, cancelBtn);
           consoleWrap.append(progressHead, dots, pads, answerRow, ctrlRow);
         } else if (abx.status === 'closing') {
-          consoleWrap.append(node('p', 'dialog-note', '结算中，正在确认盲听预览释放…'));
+          const closingMsg = abxReleaseUnverified
+            ? '盲听预览的释放尚未确认，请重试结束或取消。'
+            : '结算中，正在确认盲听预览释放…';
+          consoleWrap.append(node('p', 'dialog-note', closingMsg));
+          const pads = node('div', 'abx-audition-grid');
+          for (const [choice, keyHint] of [['A', '1'], ['B', '2'], ['X', '3']]) {
+            const pad = node('button', 'abx-pad');
+            pad.type = 'button';
+            pad.disabled = true;
+            pad.setAttribute('aria-disabled', 'true');
+            pad.dataset.abxControl = 'preview';
+            pad.append(node('span', '', choice), node('small', '', keyHint));
+            pads.append(pad);
+          }
+          const answerRow = node('div', 'abx-answer-row');
+          for (const choice of ['A', 'B']) {
+            const btn = button(`X = ${choice}`, 'button primary', () => {});
+            btn.disabled = true;
+            btn.setAttribute('aria-disabled', 'true');
+            btn.dataset.abxControl = 'answer';
+            answerRow.append(btn);
+          }
+          const ctrlRow = node('div', 'settings-shortcuts');
+          const restartBtn = button('重新开始', 'button', () => {});
+          restartBtn.disabled = true;
+          restartBtn.setAttribute('aria-disabled', 'true');
+          restartBtn.dataset.abxControl = 'restart';
+          ctrlRow.append(restartBtn);
+          if (abx.sessionId) {
+            const retryFinishBtn = button('重试结算', 'button', () => finishAbx(abx.sessionId));
+            const retryCancelBtn = button('取消', 'button danger', () => cancelAbx(abx.sessionId));
+            retryFinishBtn.disabled = abxBusy;
+            retryCancelBtn.disabled = abxBusy;
+            ctrlRow.append(retryFinishBtn, retryCancelBtn);
+          }
+          consoleWrap.append(pads, answerRow, ctrlRow);
         } else if (abx.result) {
           const score = abx.result;
           const completed = Number(score.completedTrials) || 0;
@@ -920,7 +1747,7 @@
           if (completed === 0 || !hasValidP) {
             consoleWrap.append(
               node('p', 'dialog-note', '未作答，无统计结果'),
-              button('再来一轮', 'button primary', () => { abx = null; render(); })
+              button('再来一轮', 'button primary', () => { abx = null; abxReleaseUnverified = false; render(); })
             );
           } else {
             const pVal = Number(score.pValue);
@@ -939,12 +1766,12 @@
             (score.trials || []).forEach((r, idx) => {
               rounds.append(node('dt', '', `#${idx + 1}`), node('dd', '', `${r.answer} / ${r.x} · ${r.answer === r.x ? '✓' : '✕'}`));
             });
-            consoleWrap.append(meters, rounds, button('再来一轮', 'button primary', () => { abx = null; render(); }));
+            consoleWrap.append(meters, rounds, button('再来一轮', 'button primary', () => { abx = null; abxReleaseUnverified = false; render(); }));
           }
         } else {
           consoleWrap.append(button('重置', 'button', () => {
             if (abx?.sessionId) void cancelAbx(abx.sessionId);
-            else { abx = null; render(); }
+            else { abx = null; abxReleaseUnverified = false; render(); }
           }));
         }
         bench.append(consoleWrap);
@@ -955,10 +1782,14 @@
     function render() {
       const root = host();
       if (!root || !mounted) return;
+      clearActiveCharts();
       root.replaceChildren();
 
       const locked = isAbxLocked();
-      if (locked) activeTab = 'abx';
+      if (locked) {
+        clearToastForBlindSession();
+        activeTab = 'abx';
+      }
 
       const header = node('div', 'lab-header');
       const titleBox = node('div', 'lab-header-left');
@@ -981,9 +1812,15 @@
 
       invalidateChangedHistory(historyKeys(selectedTrackId));
       invalidateStaleLibraryAnalysis();
-      if (locked || activeTab === 'abx') renderAbxTab(root);
-      else if (activeTab === 'compare') renderCompareTab(root);
-      else renderAnalyzerTab(root);
+      if (locked || activeTab === 'abx') {
+        teardownChartObservers();
+        renderAbxTab(root);
+      } else if (activeTab === 'compare') {
+        teardownChartObservers();
+        renderCompareTab(root);
+      } else {
+        renderAnalyzerTab(root);
+      }
     }
 
     function mount() {
@@ -991,6 +1828,7 @@
       if (!root) return;
       if (!mounted) {
         unsubscribeLibrary = window.still?.on?.('library', onLibraryChanged);
+        unsubscribeError = window.still?.on?.('error', onStillError);
       }
       mounted = true;
       root.hidden = false;
@@ -1001,11 +1839,22 @@
 
     function unmount() {
       mounted = false;
+      mountGeneration++;
+      const hadInFlightAnalysis = analysisBusy;
+      analysisRevision++;
+      analysisBusy = false;
+      inFlightTaskScope = null;
+      dropAnalysisStft();
+      teardownChartObservers();
+      reportFeedback.clear();
       if (typeof unsubscribeLibrary === 'function') unsubscribeLibrary();
       unsubscribeLibrary = null;
+      if (typeof unsubscribeError === 'function') unsubscribeError();
+      unsubscribeError = null;
       invalidateHistoryRequests();
       if (!trackHistoryResult) trackHistoryLoadedFor = '';
       if (!albumHistoryResult) albumHistoryLoadedFor = '';
+      if (hadInFlightAnalysis) void invoke('hifi:cancelAnalysis', {}, {quiet: true});
       const root = host();
       if (root) {
         root.replaceChildren();
@@ -1019,6 +1868,9 @@
 
     $('dialog')?.addEventListener('close', () => {
       if (mounted) void refreshOutputs();
+    }, opts);
+    window.addEventListener?.('resize', () => {
+      if (mounted) redrawActiveCharts();
     }, opts);
 
     function analyzeTrack(track) {

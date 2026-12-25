@@ -25,14 +25,15 @@ function createAnalysisStore({dataDir, persistUIState = true, record = () => {}}
       disabled = true;
       try {record('analysis-store-disabled', {level: 'warning', code});} catch {}
     }
-    for (const resolve of pending.values()) resolve(null);
+    for (const {resolve} of pending.values()) resolve(null);
     pending.clear();
   }
   function start() {
     worker = new Worker(require.resolve('./analysis-store-worker'), {workerData: {file: path.join(dataDir, 'analysis.sqlite')}});
-    worker.on('message', ({id, result, error}) => {
-      if (error) return disable(error);
-      pending.get(id)?.(result);
+    worker.on('message', ({id, result, error, fatal}) => {
+      if (error && fatal !== false && error !== 'ERR_ANALYSIS_WORKER_OP') return disable(error);
+      if (error) pending.get(id)?.reject(Object.assign(new Error(error), {code: error}));
+      else pending.get(id)?.resolve(result);
       pending.delete(id);
     });
     worker.once('error', error => disable(error.code || 'ERR_ANALYSIS_WORKER'));
@@ -50,8 +51,8 @@ function createAnalysisStore({dataDir, persistUIState = true, record = () => {}}
       if (pending.size >= 72) throw Object.assign(new Error(), {code: 'ERR_ANALYSIS_QUEUE_FULL'});
       if (!worker) start();
       const id = ++sequence;
-      const {promise, resolve} = Promise.withResolvers();
-      pending.set(id, resolve);
+      const {promise, resolve, reject} = Promise.withResolvers();
+      pending.set(id, {resolve, reject});
       worker.postMessage({id, op, value});
       return promise;
     } catch (error) {
@@ -96,6 +97,7 @@ function createAnalysisStore({dataDir, persistUIState = true, record = () => {}}
             hash(segment.witness) !== members[i].identityHash || rangeHash(segment) !== members[i].rangeHash);
         } catch {row.stale = true;}
       }
+      row.historical ||= row.stale;
       return row;
     },
     close() {

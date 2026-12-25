@@ -2,7 +2,12 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
 const {createAbxService, binomialTail} = require('../src/main/hifi-abx');
+const {createLibraryService} = require('../src/main/library');
+const {suspendHifi, createHandlers} = require('../src/main/main');
 
 const routeKey = 'private-endpoint-32in32:event:pcm:q10';
 const range = Object.freeze({startFrame: 0, endFrame: 14700});
@@ -14,7 +19,7 @@ function fixture({bits = [0, 1, 1], peakLimitDbfs = -60, targetRate = 44100, ...
   const assets = {a: {path: 'private-asset-amber.wav'}, b: {path: 'private-asset-indigo.wav'}};
   let drawn = 0;
   const service = createAbxService({
-    peakLimitDbfs,
+    peakLimitDbfs, onPreviewFailure: behavior.onPreviewFailure,
     chooseX() {return bits[drawn++ % bits.length];},
     async analyzePair(input) {
       const {a, b, range: selected} = input;
@@ -36,7 +41,7 @@ function fixture({bits = [0, 1, 1], peakLimitDbfs = -60, targetRate = 44100, ...
       const pair = {a: clip('a'), b: clip('b'), dispose() {events.push(['dispose']);}};
       return behavior.prepare ? behavior.prepare(pair, input) : pair;
     },
-    async acquireOutput({leaseId, signal}) {
+    async acquireOutput({leaseId, signal, onFailure}) {
       events.push(['acquire', leaseId]);
       const lease = {
         leaseId,
@@ -57,7 +62,7 @@ function fixture({bits = [0, 1, 1], peakLimitDbfs = -60, targetRate = 44100, ...
           return behavior.release ? behavior.release(proof) : proof;
         }
       };
-      return behavior.acquire ? behavior.acquire(lease, signal) : lease;
+      return behavior.acquire ? behavior.acquire(lease, signal, onFailure) : lease;
     }
   });
   const order = () => events.map(([event]) => event);
@@ -68,6 +73,21 @@ function fixture({bits = [0, 1, 1], peakLimitDbfs = -60, targetRate = 44100, ...
 function expectedActive(sessionId, trial, levelMatch = 'original') {
   return {status: 'active', sessionId, plannedTrials: 3, answered: trial - 1, trial, levelMatch};
 }
+
+test('private offset limit reaches analysis and the trimmed effective range governs both level and asset checks', async () => {
+  for (const maxOffsetFrames of [undefined, 0, 4096, 16384]) {
+    const effectiveRange = {startFrame: 0, endFrame: 10000};
+    const {service, events} = fixture({analyze: analysis => {
+      const trim = clip => ({...clip, range: effectiveRange, frameCount: effectiveRange.endFrame});
+      return {...analysis, effectiveRange, a: trim(analysis.a), b: trim(analysis.b), previewFrameCount: effectiveRange.endFrame};
+    }});
+    const {sessionId} = await service.start({...startInput, maxOffsetFrames});
+    assert.equal(events[0][1].maxOffsetFrames, maxOffsetFrames ?? 16384);
+    assert.deepEqual(events[1][1].range, effectiveRange);
+    await service.cancel(sessionId);
+    assert.equal(events.at(-1)[0], 'dispose');
+  }
+});
 
 test('IPC projections stay identical under different X assignments until a released result', async t => {
   const outputs = [];
@@ -292,6 +312,121 @@ test('preemption during preparation disposes a late asset pair before clearing t
   assert.equal(draws(), 0);
 });
 
+test('a failed library save waits for report rollback and proven preview release while fencing live and history jobs', async t => {
+  for (const verified of [true, false]) {
+    const dataDir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'still-abx-readonly-'));
+    const playing = Promise.withResolvers(), releasing = Promise.withResolvers(), release = Promise.withResolvers();
+    const dialog = Promise.withResolvers(), saving = Promise.withResolvers(), history = Promise.withResolvers();
+    const reading = Promise.withResolvers(), analyzing = Promise.withResolvers();
+    let fail = false, retry = false, settled = false, handlers;
+    const {service, order} = fixture({
+      play(proof) {playing.resolve(); return proof;},
+      async release(proof) {
+        releasing.resolve(); await release.promise;
+        return verified || retry ? proof : {...proof, leaseId: 'wrong-lease'};
+      }
+    });
+    const library = createLibraryService({dataDir, gstreamerCue: true, metadataParser: () => ({common: {}}),
+      fileSystem: {...fs, async rename(from, to) {
+        if (fail && to === path.join(dataDir, 'library.json')) throw Object.assign(new Error('save failed'), {code: 'EIO'});
+        return fs.rename(from, to);
+      }},
+      onAvailability: () => suspendHifi({cancelHifi: handlers.cancelHifi, reportService: handlers.reportService, abxPreview: service})});
+    t.after(async () => {
+      await handlers?.closePlaybackContext(); await library.close();
+      await fs.rm(dataDir, {recursive: true, force: true, maxRetries: 4});
+    });
+    await library.initialize();
+    const file = path.join(dataDir, 'sample.wav');
+    await fs.writeFile(file, 'sample');
+    const {tracks: [track]} = await library.importFiles([file]);
+    const source = {kind: 'track', id: track.id}, caller = {id: 13};
+    handlers = createHandlers({library, abxPreview: service, localEngine: {capabilities: () => ({hifiAnalysis: 1})},
+      analysisStore: {history: () => {reading.resolve(); return history.promise;}},
+      hifiAnalysis: {analyze(_, {signal, includeStft}) {
+        if (!includeStft) return {integratedLufs: -14};
+        analyzing.resolve(signal);
+        return new Promise(resolve => signal.addEventListener('abort', () => resolve({stft: {}}), {once: true}));
+      }}, showSaveDialog: () => {saving.resolve(); return dialog.promise;}});
+    const {sessionId} = await service.start(startInput);
+    service.preview({sessionId, trial: 1, choice: 'X'}); await playing.promise;
+    const analyze = extra => handlers['hifi:analyze']({source, ...extra}, caller);
+    const {measurementRef} = await analyze({});
+    const save = () => handlers['hifi:exportReport']({format: 'json', measurementRef}, caller);
+    const exporting = assert.rejects(save(), {code: 'ERR_REPORT_WRITE'});
+    await saving.promise;
+    const chart = assert.rejects(analyze({includeStft: true}), {code: 'ERR_HIFI_CANCELLED'});
+    const pendingHistory = assert.rejects(analyze({historyOnly: true}), {code: 'ERR_HIFI_UNAVAILABLE'});
+    const signal = await analyzing.promise; await reading.promise;
+    fail = true;
+    const mutation = assert.rejects(library.createPlaylist('new'), {code: 'EIO', message: 'save failed'})
+      .then(() => {settled = true;});
+    await releasing.promise;
+    assert.equal(library.getStatus().readOnly, true);
+    assert.equal(signal.aborted, true); assert.equal(service.state().status, 'closing');
+    assert.throws(() => analyze({}), {code: 'ERR_HIFI_UNAVAILABLE'});
+    assert.throws(() => handlers['hifi:abxStart']({}), {code: 'ERR_HIFI_UNAVAILABLE'});
+    await assert.rejects(save(), {code: 'ERR_REPORT_REFERENCE'});
+    await Promise.all([chart, pendingHistory]);
+    history.resolve({integratedLufs: -12});
+    assert.equal(settled, false);
+    if (verified) {
+      dialog.resolve({canceled: true}); await exporting;
+      assert.equal(settled, false); release.resolve();
+    } else {
+      release.resolve();
+      await assert.rejects(service.preempt(), {code: 'ABX_RELEASE_UNVERIFIED'});
+      assert.equal(settled, false); dialog.resolve({canceled: true});
+    }
+    await Promise.all([mutation, exporting]);
+    if (!verified) {
+      assert.equal(library.getStatus().suspensionError, 'ABX_RELEASE_UNVERIFIED');
+      assert.equal(service.state().status, 'closing');
+      await assert.rejects(service.start(startInput), {code: 'ABX_BUSY'});
+      retry = true;
+      assert.deepEqual(await service.preempt(), {released: true});
+    }
+    assert.equal(service.state().status, 'idle');
+    assert.equal(order().filter(event => event === 'dispose').length, 1);
+  }
+});
+
+test('partial preflight assets stay locked through failed removal and retry after cancellation or route expiry', async t => {
+  for (const fault of ['cancel', 'route']) {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'still-abx-partial-'));
+    t.after(() => fs.rm(root, {recursive: true, force: true, maxRetries: 4}));
+    const ready = Promise.withResolvers(), resume = Promise.withResolvers();
+    let attempts = 0, directory;
+    const remove = async name => {
+      if (++attempts === 1) throw Object.assign(new Error('WAV in use'), {code: 'EBUSY'});
+      await fs.rm(name, {recursive: true, force: true});
+    };
+    const {service} = fixture({async prepare(pair, {signal, onPreviewDirCreated}) {
+      if (directory) return pair;
+      directory = await fs.mkdtemp(path.join(root, 'gstreamer-preview-'));
+      onPreviewDirCreated(() => remove(directory));
+      await fs.writeFile(path.join(directory, 'a.wav'), 'private');
+      ready.resolve(); await resume.promise;
+      if (signal.aborted || fault === 'route') throw new Error('invalidated preflight');
+      return pair;
+    }});
+    const failed = assert.rejects(service.start(startInput), {code: 'ABX_RELEASE_UNVERIFIED'});
+    await ready.promise;
+    const cancel = fault === 'cancel' ? assert.rejects(service.preempt(), {code: 'ABX_RELEASE_UNVERIFIED'}) : null;
+    resume.resolve(); await Promise.all([failed, cancel]);
+    assert.equal(attempts, 1);
+    assert.equal(service.state().status, 'closing');
+    await assert.rejects(service.start(startInput), {code: 'ABX_BUSY'});
+    assert.deepEqual(await fs.readdir(directory), ['a.wav']);
+    assert.deepEqual(await service.preempt(), {released: true});
+    assert.equal(attempts, 2);
+    assert.deepEqual(await fs.readdir(root), []);
+    const next = await service.start(startInput);
+    assert.equal(next.status, 'active');
+    await service.cancel(next.sessionId);
+  }
+});
+
 test('does not accept previous-session play or release receipts for a new session', async () => {
   let earlyPlay, earlyRelease, staleRelease = false;
   const {service, order} = fixture({
@@ -334,22 +469,52 @@ test('rejects a stale clip stop and keeps the output fenced until confirmed rele
   assert.deepEqual(service.state(), {status: 'idle'});
 });
 
-test('hides the preview exception and keeps pre-answer state neutral', async () => {
+test('hides the preview exception and closes without allowing further answers', async () => {
   const failedPlay = Promise.withResolvers();
-  const {service} = fixture({play() {
-    failedPlay.resolve();
+  const {service} = fixture({onPreviewFailure: failedPlay.resolve, play() {
     throw new Error('private-source-amber.wav endpoint token 42');
   }});
   const {sessionId} = await service.start(startInput);
   assert.deepEqual(service.preview({sessionId, trial: 1, choice: 'X'}), {sessionId, trial: 1, accepted: true});
-  await failedPlay.promise;
-  assert.deepEqual(service.state(), expectedActive(sessionId, 1));
-  assert.deepEqual(service.answer({sessionId, trial: 1, choice: 'A'}), expectedActive(sessionId, 2));
+  assert.equal((await failedPlay.promise).status, 'closing');
+  assert.throws(() => service.answer({sessionId, trial: 1, choice: 'A'}), {code: 'ABX_STALE'});
+  assert.throws(() => service.preview({sessionId, trial: 1, choice: 'X'}), {code: 'ABX_STALE'});
   await assert.rejects(service.finish(sessionId), error => {
     assert.equal(error.code, 'ABX_PREVIEW_FAILED');
     assert.doesNotMatch(String(error.stack), /private-source|token 42/);
     return true;
   });
+});
+
+test('asynchronous helper faults immediately fence the trial until release and disposal', async () => {
+  const playing = Promise.withResolvers(), release = Promise.withResolvers(), events = [];
+  let fault;
+  const {service, order} = fixture({
+    acquire(lease, signal, onFailure) {fault = onFailure; return lease;},
+    play(proof) {playing.resolve(); return proof;},
+    onPreviewFailure: state => events.push(state),
+    async release(proof) {await release.promise; return proof;}
+  });
+  const {sessionId} = await service.start(startInput);
+  const input = {sessionId, trial: 1, choice: 'X'};
+  service.preview(input);
+  await playing.promise;
+  fault(); fault();
+  assert.equal(service.state().status, 'closing');
+  assert.deepEqual(events, [service.state()]);
+  await assert.rejects(service.start(startInput), {code: 'ABX_BUSY'});
+  assert.throws(() => service.preview(input), {code: 'ABX_STALE'});
+  assert.throws(() => service.answer({...input, choice: 'A'}), {code: 'ABX_STALE'});
+  assert.ok(!order().includes('dispose'));
+  release.resolve();
+  await assert.rejects(service.finish(sessionId), {code: 'ABX_PREVIEW_FAILED'});
+  assert.equal(order().at(-1), 'dispose');
+  assert.throws(() => service.preview(input), {code: 'ABX_STALE'});
+  assert.throws(() => service.answer({...input, choice: 'A'}), {code: 'ABX_STALE'});
+  const next = await service.start(startInput);
+  fault();
+  assert.deepEqual(service.state(), expectedActive(next.sessionId, 1));
+  await service.cancel(next.sessionId);
 });
 
 test('requires affirmative proof that the normal route was released before private play', async () => {

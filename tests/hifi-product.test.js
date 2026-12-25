@@ -7,6 +7,9 @@ const {createHash} = require('node:crypto');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const {PassThrough} = require('node:stream');
+const {EventEmitter} = require('node:events');
+const {existsSync} = require('node:fs');
+const {gstreamerRuntime} = require('../src/main/gstreamer-runtime');
 const {createInterface} = require('node:readline');
 const path = require('node:path');
 const {setTimeout: delay} = require('node:timers/promises');
@@ -161,6 +164,141 @@ test('actual selected PCM SRC produces verified reference output and the no-rule
   }
 });
 
+const appRoot = path.resolve(__dirname, '..');
+const runtimeRoot = process.env.STILL_HIFI_TEST_RUNTIME || path.resolve(appRoot, '../gstreamer/win32-x64');
+const localHelper = process.env.STILL_HIFI_TEST_EXECUTABLE || ['still-gstreamer.exe', 'win32-x64/still-gstreamer.exe']
+  .map(name => path.join(appRoot, 'native/gstreamer/bin', name)).find(file => existsSync(file));
+const localNative = {timeout: 120000,
+  skip: !(localHelper && existsSync(localHelper) && existsSync(runtimeRoot)) && 'Local GStreamer helper and runtime required'};
+
+async function localPair(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'still-preview-wire-'));
+  t.after(() => fs.rm(dir, {recursive: true, force: true, maxRetries: 4}));
+  const {runtimeEnvironment} = gstreamerRuntime({appRoot, dataDir: dir, env: {...process.env, STILL_GSTREAMER_ROOT: runtimeRoot}});
+  const frames = 48000, wave = Buffer.alloc(44 + frames * 4);
+  wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8);
+  wave.writeUInt32LE(16, 16); wave.writeUInt16LE(1, 20); wave.writeUInt16LE(2, 22);
+  wave.writeUInt32LE(48000, 24); wave.writeUInt32LE(192000, 28); wave.writeUInt16LE(4, 32);
+  wave.writeUInt16LE(16, 34); wave.write('data', 36); wave.writeUInt32LE(frames * 4, 40);
+  let seed = 81;
+  for (let i = 44; i < wave.length; i += 2) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    wave.writeInt16LE((seed >>> 20) - 2048, i);
+  }
+  const file = path.join(dir, 'pair.wav'); await fs.writeFile(file, wave);
+  const source = {path: file, witness: (await reader.inspect(file)).identity};
+  return {dir, input: {a: source, b: source, range: {startFrame: 0, endFrame: 9600}, trials: 1},
+    engine: {dataDir: dir, executable: localHelper, runtimeEnvironment, chooseX: () => 0,
+      readRoute: () => ({id: fixtureOutput, mode: 'wasapi-exclusive', volume: 1, version: 1})}};
+}
+
+test('synthetic 24-bit preview uses the local helper test sink and proves release', localNative, async t => {
+  const {dir, input, engine} = await localPair(t), stages = [];
+  const adapter = createGStreamerAbxPreview({...engine, offlineTest: true,
+    previewSpawn: (exe, _, options) => spawn(exe, ['--test-exclusive-audio-sink'], options),
+    reserveOutput: () => () => stages.push('released'), onPreviewProof: row => stages.push(row.stage)});
+  const {sessionId} = await adapter.start(input);
+  adapter.preview({sessionId, choice: 'X', trial: 1});
+  adapter.answer({sessionId, choice: 'A', trial: 1});
+  assert.equal((await adapter.finish(sessionId)).result.correctCount, 1);
+  assert.ok(stages.includes('start-offline')); assert.deepEqual(stages.slice(-2), ['owned-exit', 'released']);
+  assert.equal((await fs.readdir(dir)).some(name => name.startsWith('gstreamer-preview-')), false);
+});
+
+test('preemption after the first WAV retains the private directory until a failed rm can be retried', localNative, async t => {
+  const {dir, input, engine} = await localPair(t);
+  const adapter = createGStreamerAbxPreview({...engine, offlineTest: true});
+  const {open, rm} = fs;
+  let cancellation, directory, attempts = 0;
+  t.mock.method(fs, 'open', async (name, ...args) => {
+    const handle = await open(name, ...args);
+    if (!directory && args[0] === 'wx' && path.basename(path.dirname(name)).startsWith('gstreamer-preview-')) {
+      directory = path.dirname(name);
+      const close = handle.close.bind(handle);
+      handle.close = async () => {
+        await close();
+        cancellation = assert.rejects(adapter.preempt(), {code: 'ABX_RELEASE_UNVERIFIED'});
+      };
+    }
+    return handle;
+  });
+  t.mock.method(fs, 'rm', async (name, options) => {
+    if (name === directory && ++attempts === 1) throw Object.assign(new Error('still open'), {code: 'EBUSY'});
+    return rm(name, options);
+  });
+  await assert.rejects(adapter.start(input), {code: 'ABX_RELEASE_UNVERIFIED'});
+  await cancellation;
+  assert.equal(adapter.state().status, 'closing');
+  assert.equal((await fs.readdir(directory)).length, 1);
+  await assert.rejects(adapter.start(input), {code: 'ABX_BUSY'});
+  assert.deepEqual(await adapter.preempt(), {released: true});
+  assert.equal(attempts, 2);
+  assert.equal((await fs.readdir(dir)).some(name => name.startsWith('gstreamer-preview-')), false);
+  const next = await adapter.start(input);
+  await adapter.cancel(next.sessionId);
+});
+
+function receiptHost(fault) {
+  const child = Object.assign(new EventEmitter(), {pid: 123, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough()});
+  const pcm = {format: 'S24LE', bitsPerSample: 24, containerBits: 24, channels: 2, sampleRate: 48000, layout: 'interleaved'};
+  const signalPath = {mode: 'wasapi-exclusive', output: pcm, hardware: pcm};
+  const send = row => child.stdout.write(JSON.stringify(row) + '\n');
+  child.stdin.on('data', bytes => {
+    const [id, command] = String(bytes).trim().split('\t');
+    const base = {id: Number(id), ok: true, token: 1, released: false};
+    if (command === 'open') return send({...base, epoch: 1, state: 'paused', signalPath});
+    if (command === 'resume') {
+      const submittedSignalPath = {...signalPath, token: 1, epoch: 2, source: null, precisionPolicy: 'preserve', precisionLoss: 'none',
+        hardware: {...pcm, channelMask: 3, sampleRate: fault === 'hardware' ? 44100 : 48000},
+        submission: {generation: '1', qpc: '1', qpcFrequency: '1', validFrames: '48', fillFrames: '0', releaseFlags: 0,
+          gainFirst: 1, gainLast: fault === 'gain' ? 0.5 : 1, gainRamp: false, silent: false, prefill: false,
+          quantization: 'none', tpdfSamples: '0'}};
+      if (fault === 'stale') submittedSignalPath.epoch = 1;
+      if (fault === 'device') submittedSignalPath.deviceId = 'different';
+      send({...base, epoch: 2, state: 'playing', submittedSignalPath: ['missing', 'stopped'].includes(fault) ? null : submittedSignalPath});
+      if (fault === 'async') setImmediate(() => send({event: 'error', token: 1, epoch: 3, released: false}));
+      else if (fault !== 'stopped') send({event: 'end', token: 1, epoch: 3, released: true});
+      return;
+    }
+    send({...base, state: 'stopped', epoch: 4, released: true});
+    if (command === 'quit') setImmediate(() => child.emit('close', 0, null));
+  });
+  return child;
+}
+
+test('exclusive transport requires a valid submission even when resume and end arrive together', localNative, async t => {
+  const {input, engine, dir} = await localPair(t);
+  for (const fault of ['none', 'missing', 'hardware', 'gain', 'stale', 'device', 'stopped']) {
+    const stages = [];
+    const adapter = createGStreamerAbxPreview({...engine, previewSpawn: () => receiptHost(fault),
+      reserveOutput: () => () => stages.push('released'), onPreviewProof: row => stages.push(row.stage)});
+    const {sessionId} = await adapter.start(input);
+    adapter.preview({sessionId, choice: 'X', trial: 1});
+    adapter.answer({sessionId, choice: 'A', trial: 1});
+    if (fault === 'none') assert.equal((await adapter.finish(sessionId)).result.correctCount, 1);
+    else {
+      await assert.rejects(adapter.finish(sessionId), {code: 'ABX_PREVIEW_FAILED'});
+      assert.equal(adapter.state().result, undefined);
+    }
+    assert.equal(stages.includes('start-submitted'), fault === 'none');
+    assert.deepEqual(stages.slice(-2), ['owned-exit', 'released']);
+    assert.equal((await fs.readdir(dir)).some(name => name.startsWith('gstreamer-preview-')), false);
+  }
+});
+
+test('an unsolicited helper error closes the active session without waiting for a command', localNative, async t => {
+  const {input, engine} = await localPair(t), failed = Promise.withResolvers(), stages = [];
+  const adapter = createGStreamerAbxPreview({...engine, previewSpawn: () => receiptHost('async'),
+    onPreviewFailure: failed.resolve, reserveOutput: () => () => stages.push('released'), onPreviewProof: row => stages.push(row.stage)});
+  const {sessionId} = await adapter.start(input);
+  adapter.preview({sessionId, choice: 'X', trial: 1});
+  assert.equal((await failed.promise).status, 'closing');
+  assert.ok(stages.includes('start-submitted'));
+  assert.throws(() => adapter.answer({sessionId, choice: 'A', trial: 1}), {code: 'ABX_STALE'});
+  await assert.rejects(adapter.finish(sessionId), {code: 'ABX_PREVIEW_FAILED'});
+  assert.deepEqual(stages.slice(-2), ['owned-exit', 'released']);
+});
+
 async function application(t, dir) {
   const choose = [];
   const sources = new Map();
@@ -257,6 +395,7 @@ test('normal typed preload and handlers authorize local analysis and keep GStrea
     const finished = await invoke('hifi:abxFinish', {sessionId});
     assert.equal(finished.result.correctCount, 2);
     assert.equal(finished.result.pValue, 0.25);
+    assert.doesNotMatch(JSON.stringify(finished), /gainDb|offsetFrames|measurementRef|pcmSha256|gstreamer-preview-/iu);
     assert.equal((await fs.readdir(dir)).filter(entry => entry.startsWith('gstreamer-preview-')).length, 0);
     await fs.writeFile(path.join(dir, 'typed-ipc.json'), JSON.stringify({first, ordinaryState, proofs, finished,
       compareFrames: 3, album: album.measurement, retainedPreviewDirectories: 0}, null, 2));

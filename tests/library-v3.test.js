@@ -1022,8 +1022,8 @@ test('PR1 channel counts and recovery gates and smoke minimum are aligned', asyn
   const general = [...preload.split('const channels = new Set([')[1].split(']);')[0].matchAll(/'([^']+)'/gu)].map(match => match[1]);
   const watch = ['library:watchStatus', 'edition:listOverrides'];
   const write = ['edition:updateOverride', 'library:relocatePreview', 'library:relocateApply'];
-  assert.equal(new Set(general).size, 75);
-  assert.equal(new Set([...general, 'library:importDropped', 'app:window', 'playlist:setTracks', 'playlist:removeTracks']).size, 79);
+  assert.equal(new Set(general).size, 76);
+  assert.equal(new Set([...general, 'library:importDropped', 'app:window', 'playlist:setTracks', 'playlist:removeTracks']).size, 80);
   assert.equal(SMOKE_READ_CHANNELS.size, 18);
   assert.equal(RECOVERY_READ_CHANNELS.size, 19);
   const handlers = createHandlers({library, persistUIState: false});

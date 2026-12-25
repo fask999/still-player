@@ -21,7 +21,7 @@ const {createDesktopArtworkReader} = require('../src/main/desktop-artwork');
 const {createDesktopIntegration} = require('../src/main/desktop-integration');
 const {runDesktopSmoke} = require('../src/main/smoke');
 const {createHandlers, createLibraryView, resolveHifiAlbum} = require('../src/main/ipc-handlers');
-const {shutdownStartupServices} = require('../src/main/main');
+const {shutdownStartupServices, suspendReports} = require('../src/main/main');
 const {createLibraryService} = require('../src/main/library');
 const {emptySpectrum} = require('../src/main/empty-spectrum');
 const {createSettingsService} = require('../src/main/settings');
@@ -752,6 +752,27 @@ test('local-covers does not cache directories with errors, links or invalid imag
   }
 });
 
+test('main availability and shutdown barrier revoke IPC reports and await the open save dialog', async t => {
+  const entered = Promise.withResolvers(), dialog = Promise.withResolvers();
+  const caller = {id: 7};
+  const handlers = createHandlers({library: {getTrack: () => ({id: 't'})},
+    analysisStore: {history: () => ({integratedLufs: -12})},
+    showSaveDialog: () => {entered.resolve(); return dialog.promise;}});
+  t.after(() => handlers.closePlaybackContext());
+  assert.equal(Object.keys(handlers).includes('reportService'), false);
+  const {measurementRef} = await handlers['hifi:analyze']({source: {kind: 'track', id: 't'}, historyOnly: true}, caller);
+  const save = () => handlers['hifi:exportReport']({measurementRef, format: 'json'}, caller);
+  const saving = assert.rejects(save(), {code: 'ERR_REPORT_WRITE'});
+  await entered.promise;
+  let drained = false;
+  const closing = suspendReports(handlers.reportService).then(() => {drained = true;});
+  await assert.rejects(save(), {code: 'ERR_REPORT_REFERENCE'});
+  assert.equal(drained, false);
+  dialog.resolve({canceled: true});
+  await Promise.all([saving, closing]);
+  assert.equal(drained, true);
+});
+
 test('H3: desktop-integration beginShutdown starts placement flush before subsequent settings.close()', async () => {
   let settingsClosed = false;
   let flushedBeforeClose = false;
@@ -1006,6 +1027,42 @@ function writeTypedWav(filePath, {sampleRate = 48000, channels = 2, durationSec 
   fs.writeFileSync(filePath, buf);
 }
 
+function writeComplexFloatWav(filePath, {sampleRate = 44100, channels = 2, durationSec = 1.0, scale = 1.0} = {}) {
+  const frames = Math.round(sampleRate * durationSec);
+  const bytesPerSample = 4;
+  const blockAlign = channels * bytesPerSample;
+  const dataSize = frames * blockAlign;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(3, 20);
+  buf.writeUInt16LE(channels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * blockAlign, 28);
+  buf.writeUInt16LE(blockAlign, 32);
+  buf.writeUInt16LE(32, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(dataSize, 40);
+  let offset = 44;
+  for (let i = 0; i < frames; i++) {
+    const t = i / sampleRate;
+    const env = 0.25 + 0.75 * Math.sin(Math.PI * t / durationSec);
+    const sample = env * (
+      0.32 * Math.sin(2 * Math.PI * (220 + 600 * t) * t) +
+      0.18 * Math.sin(2 * Math.PI * 1117 * t) +
+      0.12 * Math.cos(2 * Math.PI * 2630 * t)
+    ) * scale;
+    for (let c = 0; c < channels; c++) {
+      buf.writeFloatLE(sample, offset);
+      offset += bytesPerSample;
+    }
+  }
+  fs.writeFileSync(filePath, buf);
+}
+
 test('M2 + H13 + C1 offline integration: real still-gstreamer probes/analyzes synthetic WAVs and streams equal-loudness ABX preview WAVs', async t => {
   const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-m2-offline-'));
   t.after(() => fsp.rm(dir, {recursive: true, force: true}));
@@ -1019,18 +1076,24 @@ test('M2 + H13 + C1 offline integration: real still-gstreamer probes/analyzes sy
   const wav24 = path.join(dir, 'sine-48k-24b.wav');
   const wavF32 = path.join(dir, 'sine-44k-f32.wav');
   const wavF32b = path.join(dir, 'sine-44k-f32-b.wav');
+  const wavComplexF32 = path.join(dir, 'complex-44k-f32.wav');
+  const wavComplexF32b = path.join(dir, 'complex-44k-f32-b.wav');
   const abxA = path.join(dir, 'abx-a.wav');
   const abxB = path.join(dir, 'abx-b-6db.wav');
   // 1 kHz stereo sine at -18 dBFS peak -> BS.1770 integrated LUFS is ~-18.0 LUFS for dual-channel 1 kHz sine
   writeTypedWav(wav24, {sampleRate: 48000, bitsPerSample: 24, durationSec: 1.0, amplitude: 10 ** (-18 / 20)});
   writeTypedWav(wavF32, {sampleRate: 44100, bitsPerSample: 32, floating: true, durationSec: 1.0, amplitude: 10 ** (-20 / 20)});
   writeTypedWav(wavF32b, {sampleRate: 44100, bitsPerSample: 32, floating: true, durationSec: 1.0, amplitude: 10 ** (-23 / 20)});
+  writeComplexFloatWav(wavComplexF32, {sampleRate: 44100, durationSec: 1.0, scale: 10 ** (-18 / 20)});
+  writeComplexFloatWav(wavComplexF32b, {sampleRate: 44100, durationSec: 1.0, scale: 10 ** (-21 / 20)});
   writeComplexPcmWav(abxA, {sampleRate: 48000, durationSec: 1.0, scale: 1.0});
   writeComplexPcmWav(abxB, {sampleRate: 48000, durationSec: 1.0, scale: 0.5});
 
   const reader = createMediaFileReader();
   const seg = async p => ({path: p, witness: (await reader.inspect(p)).identity});
-  const [seg24, segF32, segF32b, segA, segB] = await Promise.all([seg(wav24), seg(wavF32), seg(wavF32b), seg(abxA), seg(abxB)]);
+  const [seg24, segF32, segF32b, segComplexF32, segComplexF32b, segA, segB] = await Promise.all([
+    seg(wav24), seg(wavF32), seg(wavF32b), seg(wavComplexF32), seg(wavComplexF32b), seg(abxA), seg(abxB)
+  ]);
   const analysis = createHifiAnalysis({executable: rt.executable, runtimeEnvironment: rt.runtimeEnvironment});
 
   // 1. Probe 24-bit PCM and 32-bit float WAVs
@@ -1043,6 +1106,7 @@ test('M2 + H13 + C1 offline integration: real still-gstreamer probes/analyzes sy
   const pF32 = await analysis.probe(segF32);
   assert.equal(pF32.source.rate, 44100);
   assert.equal(pF32.source.sampleType, 'float');
+  assert.equal((await analysis.probe(segComplexF32)).source.sampleType, 'float');
 
   // 2. Single-track BS.1770 analysis + resampling to 96 kHz
   const analyzed = await analysis.analyze(seg24, {dsp: {targetRate: 96000}});
@@ -1081,9 +1145,15 @@ test('M2 + H13 + C1 offline integration: real still-gstreamer probes/analyzes sy
   assert.equal(cancelled.released, true);
 
   // 5. Float WAV ABX preview (exercises F64LE width=8 streaming path)
+  // Periodic tones cannot establish a unique alignment peak, even at zero offset.
+  await assert.rejects(abxService.start({a: segF32, b: segF32b, range: {startFrame: 0, endFrame: 44100},
+    trials: 2, levelMatch: 'equal-loudness'}), {code: 'ABX_ALIGNMENT'});
+  await assert.rejects(abxService.start({maxOffsetFrames: 0, a: segF32, b: segF32b, range: {startFrame: 0, endFrame: 44100},
+    trials: 2, levelMatch: 'equal-loudness'}), {code: 'ABX_ALIGNMENT'});
   const startedFloat = await abxService.start({
-    a: segF32,
-    b: segF32b,
+    maxOffsetFrames: 0,
+    a: segComplexF32,
+    b: segComplexF32b,
     range: {startFrame: 0, endFrame: 44100},
     trials: 2,
     levelMatch: 'equal-loudness'

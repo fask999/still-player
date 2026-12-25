@@ -3,6 +3,7 @@ const path = require('node:path');
 const fs = require('node:fs/promises');
 const {randomUUID} = require('node:crypto');
 const {createMediaFileReader} = require('./media-file-safety');
+const {createReportService} = require('./hifi-report');
 const {emptySpectrum} = require('./empty-spectrum');
 const {qualityInput, emptyQuality} = require('./quality-query');
 const {createPlaybackCoordinator} = require('./playback-coordinator');
@@ -295,6 +296,17 @@ function hifiUuid(value) {
   return value;
 }
 
+function publicAbx(value) {
+  const pick = (row, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(row, key) &&
+    (row[key] === null || ['string', 'number', 'boolean'].includes(typeof row[key]))).map(key => [key, row[key]]));
+  const out = pick(value, ['status', 'sessionId', 'plannedTrials', 'answered', 'levelMatch', 'trial', 'accepted', 'released']);
+  if (value.result && value.status === 'finished') {
+    out.result = pick(value.result, ['kind', 'plannedTrials', 'completedTrials', 'correctCount', 'pValue']);
+    out.result.trials = (value.result.trials ?? []).map(t => pick(t, ['trial', 'answer', 'x', 'correct']));
+  }
+  return out;
+}
+
 function publicAnalysis(value) {
   const {identity, fileWitness, key, tracks, ...row} = value;
   return tracks ? {...row, tracks: tracks.map(publicAnalysis)} : row;
@@ -336,13 +348,38 @@ async function resolveHifiAlbum(library, track, {libraryView} = {}) {
 }
 
 function createHandlers({library, localEngine, lyrics, settings, dialog, shell, dataDir, emit = () => {}, window, version, getRestoreInfo, getLibrarySnapshot, getLibraryTracks, findLibraryTrackByLocation, getPlayerTracks, getQueueTracks, getLibraryPlaylist, libraryReturnsDeltas = false, onSettingsChanged, coordinator, getBackendInfo, retryBackend, prepareLibraryPaths, persistUIState = true, getRuntimeState = () => ({}), getSafeOwnedExitTarget, canRequestSafeOwnedExit, requestSafeOwnedExit,
-  libraryView, resumeBookmark, libraryWatcher, libraryRelocate, runEditionEdit = action => action(), exportDiagnostics, observeDiagnosticPlayer, observeDiagnosticSources, getLyricsTrack, decorateLibrarySnapshot = value => value, decorateTrack, decorateLibraryTrack = decorateTrack, readSpectrum, spectrumSupported = false, hifiAnalysis, analysisStore, abxPreview}) {
+  libraryView, resumeBookmark, libraryWatcher, libraryRelocate, runEditionEdit = action => action(), exportDiagnostics, observeDiagnosticPlayer, observeDiagnosticSources, getLyricsTrack, decorateLibrarySnapshot = value => value, decorateTrack, decorateLibraryTrack = decorateTrack, readSpectrum, spectrumSupported = false, hifiAnalysis, analysisStore, abxPreview,
+  abxAlignmentEnabled = true, stftEnabled = true, reportExportEnabled = true, showSaveDialog}) {
   const localPlayback = localEngine || {};
   const playback = coordinator || createPlaybackCoordinator({engines: {local: localPlayback}});
   const withNormalOutput = action => playback.withNormalOutput ? playback.withNormalOutput(action) : action();
   const chosenMedia = new Map();
   const mediaReader = createMediaFileReader();
-  let hifiRead = null;
+  const hifiReads = new Map();
+  const revision = () => library?.getSnapshotState?.()?.revision;
+  let hifiSuspended = false;
+  function hifiAllowed() {
+    const state = getRuntimeState(), status = library?.getStatus?.();
+    return !hifiSuspended && !state.shuttingDown && !state.shutdown && !state.fatal && !state.readOnly &&
+      !state.smoke && !state.smokeMode && !state.recovery && !state.recovered && !status?.readOnly && !status?.recovered;
+  }
+  const reportAllowed = () => reportExportEnabled && persistUIState && hifiAllowed();
+  function requireHifi() {
+    if (!hifiAllowed()) throw Object.assign(new Error('当前模式已停用音频分析与盲听。'), {code: 'ERR_HIFI_UNAVAILABLE'});
+  }
+  const reports = createReportService({dataDir, allowed: reportAllowed, revision,
+    showSaveDialog: showSaveDialog ?? (options => dialog.showSaveDialog(window?.(), options))});
+  function reportJob(caller, kind, dependent, read, slot = 'live') {
+    const before = dependent ? revision() : null;
+    return hifiJob(dependent, async signal => {
+      const {value, name, titles} = await read(signal);
+      if (signal.aborted || (dependent && revision() !== before)) {
+        if (value?.stft) throw Object.assign(new Error('已取消分析。'), {code: 'ERR_HIFI_CANCELLED'});
+        return value;
+      }
+      return reports.issue(caller, kind, value, dependent, name, titles);
+    }, slot);
+  }
   function needAnalysis() {
     if (!hifiAnalysis || localPlayback.capabilities?.()?.hifiAnalysis !== 1)
       throw Object.assign(new Error('当前内核没有音频分析能力。'), {code: 'ERR_HIFI_UNAVAILABLE'});
@@ -353,15 +390,29 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     if (!abxPreview) throw new Error('当前模式未启用盲听预览。');
     return abxPreview;
   }
-  function cancelHifi({libraryOnly = false} = {}) {
-    if (!libraryOnly || hifiRead?.libraryDependent) hifiRead?.controller.abort();
+  function cancelHifi({libraryOnly = false, suspend = false} = {}) {
+    if (suspend) hifiSuspended = true;
+    reports.revoke(libraryOnly);
+    for (const job of hifiReads.values()) if (!libraryOnly || job.libraryDependent) {
+      job.controller.abort();
+      if (suspend) job.stopHistory?.resolve();
+    }
   }
-  function hifiJob(libraryDependent, run) {
-    cancelHifi();
-    const job = {controller: new AbortController(), libraryDependent};
-    hifiRead = job;
-    return Promise.resolve().then(() => run(job.controller.signal)).finally(() => {
-      if (hifiRead === job) hifiRead = null;
+  function hifiJob(libraryDependent, run, slot = 'live') {
+    hifiReads.get(slot)?.controller.abort();
+    // SQLite reads already posted to the worker cannot be recalled. Stop
+    // waiting immediately on suspension and fence any later file validation.
+    const job = {controller: new AbortController(), libraryDependent,
+      stopHistory: ['track', 'album'].includes(slot) ? Promise.withResolvers() : null};
+    hifiReads.set(slot, job);
+    return Promise.resolve().then(async () => {
+      requireHifi();
+      const work = run(job.controller.signal);
+      const value = await (job.stopHistory ? Promise.race([work, job.stopHistory.promise]) : work);
+      requireHifi();
+      return value;
+    }).finally(() => {
+      if (hifiReads.get(slot) === job) hifiReads.delete(slot);
     });
   }
   async function librarySegment(id) {
@@ -373,13 +424,17 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     if (Object.hasOwn(p, 'historyOnly') && typeof p.historyOnly !== 'boolean') throw new TypeError('历史测量参数无效。');
     return p.historyOnly === true;
   }
-  async function readHistory(kind, id) {
+  async function readHistory(kind, id, signal) {
     const track = await library.getTrack(string(id, 'track ID'));
-    if (!track || !persistUIState || !analysisStore) return null;
+    if (!track || !persistUIState || !analysisStore || hifiSuspended) return null;
     return analysisStore.history(kind, id, async () => {
+      signal.throwIfAborted();
       const members = kind === 'track' ? [track] : (await resolveHifiAlbum(library, track, {libraryView})).members;
       const current = [];
-      for (const member of members) current.push({id: member.id, segment: await librarySegment(member.id)});
+      for (const member of members) {
+        signal.throwIfAborted();
+        current.push({id: member.id, segment: await librarySegment(member.id)});
+      }
       return current;
     });
   }
@@ -639,7 +694,8 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
         capabilities: {...(localEngine ? {engine: 'GStreamer', transport: 'owned-stdio'} : {}), nativeDialogs: true,
           ...(typeof localPlayback.capabilities === 'function' ? await localPlayback.capabilities() : {}),
           persistUIState, exportDiagnostics: persistUIState && typeof exportDiagnostics === 'function', externalLyrics: true,
-          spectrum: spectrumSupported === true},
+          stftEnabled: Boolean(stftEnabled), reportExportEnabled: Boolean(reportExportEnabled),
+          abxAlignmentEnabled: Boolean(abxAlignmentEnabled), spectrum: spectrumSupported === true},
         safeOwnedExit: {label: '安全退出遗留后台', ...await h['app:safeOwnedExitStatus']({})}, version};
     },
     'source:status': sourceStatus,
@@ -928,16 +984,18 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       const {canceled, filePaths} = await dialog.showOpenDialog(window(), {title: '选择音频样本',
         properties: ['openFile'], filters: [{name: 'WAV / FLAC', extensions: ['wav', 'flac']}]});
       if (canceled) return null;
+      requireHifi();
+      hifiReads.get('live')?.controller.abort();
       if (!filePaths?.[0] || !/^\.(?:wav|flac)$/iu.test(path.extname(filePaths[0]))) throw new Error('请选择 WAV 或 FLAC 音频文件。');
       const file = await mediaReader.inspect(filePaths[0]).catch(() => {throw new Error('无法安全打开此音频文件。');});
       const segment = {path: file.path, witness: file.identity, startNs: 0, stopNs: -1};
-      const probeController = new AbortController();
-      const probeTimer = setTimeout(() => probeController.abort(), 15000);
-      probeTimer.unref?.();
-      let probed = null;
-      try {
-        probed = typeof analysis.probe === 'function' ? await analysis.probe(segment, {signal: probeController.signal}).catch(() => null) : null;
-      } finally { clearTimeout(probeTimer); }
+      const probed = await hifiJob(false, async signal => {
+        if (typeof analysis.probe !== 'function') return null;
+        const bounded = AbortSignal.any([signal, AbortSignal.timeout(15000)]);
+        try {return await analysis.probe(segment, {signal: bounded, fresh: true});}
+        catch {return null;}
+      }, 'choose');
+      requireHifi();
       const sampleRate = Number.isInteger(probed?.source?.rate) && probed.source.rate > 0 ? probed.source.rate : null;
       const totalFrames = Number.isSafeInteger(probed?.range?.frames) && probed.range.frames > 0
         ? probed.range.frames
@@ -956,21 +1014,45 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       };
     },
     'hifi:cancelAnalysis': p => {hifiInput(p, []); cancelHifi(); return {cancelled: true};},
-    'hifi:analyze': p => {
-      const {source} = hifiInput(p, ['source'], ['historyOnly']);
+    'hifi:exportReport': (p, caller) => reports.save(caller, hifiInput(p, [], ['measurementRef', 'format'])),
+    'hifi:analyze': (p, caller) => {
+      const {source, includeStft = false, probeOnly = false} = hifiInput(p, ['source'], ['historyOnly', 'includeStft', 'probeOnly']);
+      if ((Object.hasOwn(p, 'probeOnly') && typeof p.probeOnly !== 'boolean') || (probeOnly && (includeStft || p.historyOnly)))
+        throw new TypeError('格式探测不能与频谱图或历史测量同时请求。');
+      if ((Object.hasOwn(p, 'includeStft') && typeof p.includeStft !== 'boolean') || (includeStft && (!stftEnabled || p.historyOnly)))
+        throw new TypeError('频谱图仅适用于实时单曲分析。');
       if (historyOnly(p)) {
         if (hifiInput(source, ['kind', 'id']).kind !== 'track') throw new TypeError('仅支持曲库曲目的历史测量。');
-        return readHistory('track', source.id);
+        return reportJob(caller, 'track', true, async signal => ({value: await readHistory('track', source.id, signal)}), 'track');
       }
       const analysis = needAnalysis();
-      return hifiJob(source.kind === 'track', async signal => publicAnalysis(await analysis.analyze(await toolSegment(source),
-        {signal, persistTrackIds: persistUIState ? [source.kind === 'track' ? source.id : null] : undefined})));
+      const dependent = source.kind === 'track';
+      if (probeOnly) return hifiJob(dependent, async signal => {
+        const segment = await toolSegment(source);
+        signal.throwIfAborted();
+        const row = await analysis.probe(segment, {signal, fresh: true});
+        signal.throwIfAborted();
+        const {rate, channels, validBits, format, decodedFormat, sampleType, container} = row.source;
+        const encoding = format ?? decodedFormat ?? sampleType;
+        return {source: {rate: hifiInteger(rate, 8000, 768000),
+          channels: Number.isInteger(channels) ? channels : null, validBits: Number.isInteger(validBits) ? validBits : null,
+          format: typeof encoding === 'string' && /^(?:integer|float|[SUF](?:8|16|24|24_32|32|64)(?:LE|BE)?)$/u.test(encoding) ? encoding : null,
+          container: ['wave', 'flac'].includes(container) ? container : null},
+        range: {frames: hifiInteger(row.range.frames, 1, Number.MAX_SAFE_INTEGER)}};
+      }, 'probe');
+      return reportJob(caller, 'track', dependent, async signal => {
+        const segment = await toolSegment(source);
+        const value = publicAnalysis(await analysis.analyze(segment, {signal, includeStft,
+          persistTrackIds: persistUIState ? [dependent ? source.id : null] : undefined}));
+        const name = caller && dependent ? (await library.getTrack(source.id))?.title : undefined;
+        return {value, name};
+      });
     },
-    'hifi:album': p => {
+    'hifi:album': (p, caller) => {
       const {trackId} = hifiInput(p, ['trackId'], ['historyOnly']);
-      if (historyOnly(p)) return readHistory('album', trackId);
+      if (historyOnly(p)) return reportJob(caller, 'album', true, async signal => ({value: await readHistory('album', trackId, signal)}), 'album');
       const analysis = needAnalysis();
-      return hifiJob(true, async signal => {
+      return reportJob(caller, 'album', true, async signal => {
         const track = await library.getTrack(string(trackId, 'track ID'));
         const {members} = await resolveHifiAlbum(library, track, {libraryView});
         const segments = [];
@@ -978,26 +1060,33 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
           if (signal.aborted) throw Object.assign(new Error('已取消分析。'), {code: 'ERR_HIFI_CANCELLED'});
           segments.push(await librarySegment(member.id));
         }
-        return publicAnalysis(await analysis.analyzeAlbum(segments, {signal, persistTrackIds: persistUIState ? members.map(member => member.id) : undefined}));
+        const value = publicAnalysis(await analysis.analyzeAlbum(segments, {signal, persistTrackIds: persistUIState ? members.map(member => member.id) : undefined}));
+        return {value, name: track.album, titles: members.map(member => member.title)};
       });
     },
     'hifi:compare': p => {
       const {a, b, maxOffsetFrames} = hifiInput(p, ['a', 'b'], ['maxOffsetFrames']);
       const analysis = needAnalysis();
-      if (maxOffsetFrames !== undefined) hifiInteger(maxOffsetFrames, 0, 8192);
+      if (Object.hasOwn(p, 'maxOffsetFrames')) hifiInteger(maxOffsetFrames, 0, 16384);
       return hifiJob(a.kind === 'track' || b.kind === 'track', async signal => {
-        const value = await analysis.compare(await toolSegment(a), await toolSegment(b), {signal, maxOffsetFrames,
+        const value = await analysis.compare(await toolSegment(a), await toolSegment(b), {signal, maxOffsetFrames: maxOffsetFrames ?? 4096, alignmentMode: 'exact',
           persistTrackIds: persistUIState ? [a, b].map(item => item.kind === 'track' ? item.id : null) : undefined});
         return {...value, a: publicAnalysis(value.a), b: publicAnalysis(value.b)};
       });
     },
     'hifi:abxState': p => {hifiInput(p, []); return needAbx().state();},
     'hifi:abxStart': async p => {
-      const {a, b, startFrame, endFrame, trials, levelMatch} = hifiInput(p, ['a', 'b', 'startFrame', 'endFrame', 'trials', 'levelMatch']);
+      const {a, b, startFrame, endFrame, trials, levelMatch} = hifiInput(p, ['a', 'b', 'startFrame', 'endFrame', 'trials', 'levelMatch'], ['maxOffsetFrames']);
+      const limit = Object.hasOwn(p, 'maxOffsetFrames') ? hifiInteger(p.maxOffsetFrames, 0, 16384) : 16384;
       const abx = needAbx();
       hifiInteger(startFrame, 0, 2000000000); hifiInteger(endFrame, startFrame + 1, 2000000000); hifiInteger(trials, 1, 100);
       if (!['original', 'equal-loudness'].includes(levelMatch)) throw new TypeError('盲听电平选项无效。');
-      return abx.start({a: await toolSegment(a), b: await toolSegment(b), range: {startFrame, endFrame}, trials, levelMatch});
+      const resolve = input => toolSegment(input).catch(() => {
+        throw Object.assign(new Error('盲听样本不可用，请重新选择。'), {code: 'ABX_INVALID_INPUT'});
+      });
+      const left = await resolve(a), right = await resolve(b);
+      requireHifi();
+      return abx.start({a: left, b: right, range: {startFrame, endFrame}, trials, levelMatch, maxOffsetFrames: abxAlignmentEnabled ? limit : 0});
     },
     'hifi:abxPreview': p => needAbx().preview(abxTrial(p, 'preview')),
     'hifi:abxAnswer': p => needAbx().answer(abxTrial(p, 'answer')),
@@ -1040,12 +1129,17 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
   };
   for (const [channel, handler] of Object.entries(h)) h[channel] = (payload, caller) => {
     const allowed = commandAvailability(channel, getRuntimeState(), {payload, canRequestSafeOwnedExit});
-    if (!allowed.ok) throw new Error(allowed.error);
+    if (!allowed.ok) {reports.revoke(); throw new Error(allowed.error);}
+    if (channel.startsWith('hifi:') && !['hifi:cancelAnalysis', 'hifi:exportReport'].includes(channel)) requireHifi();
+    if (channel.startsWith('hifi:abx')) {
+      const value = handler(payload, caller);
+      return value?.then ? value.then(publicAbx) : publicAbx(value);
+    }
     return handler(payload, caller);
   };
-  Object.defineProperties(h, {closePlaybackContext: {value: () => playbackContext.close()},
+  Object.defineProperties(h, {closePlaybackContext: {value: () => {cancelHifi(); return playbackContext.close();}},
     invalidatePlaybackContext: {value: () => playbackContext.invalidate()}, readRuntimeStatus: {value: readRuntimeStatus},
-    cancelHifi: {value: cancelHifi}});
+    reportService: {value: reports}, cancelHifi: {value: cancelHifi}});
   return h;
 }
 async function invokeSafely(handler, payload, caller) {
