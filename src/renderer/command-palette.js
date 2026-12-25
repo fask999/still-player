@@ -20,6 +20,7 @@
       const accentMode = app.state.settings?.appearance?.accentMode || 'none';
       const canSave = app.state.capabilities?.persistUIState === true;
       const writable = typeof app.libraryWritable === 'function' ? app.libraryWritable() : canSave;
+      const hasRoots = Array.isArray(app.roots?.()) ? app.roots().length > 0 : (Array.isArray(app.state.library?.roots) && app.state.library.roots.length > 0);
       const commands = [
         {id: 'cmd:albums', group: '导航', icon: 'album', title: '专辑', sub: '', hint: '', run: () => app.setView('albums', {persist: true})},
         {id: 'cmd:library', group: '导航', icon: 'library', title: '曲目', sub: '', hint: '', run: () => app.setView('library', {persist: true})},
@@ -27,6 +28,7 @@
         {id: 'cmd:playlists', group: '导航', icon: 'playlist', title: '列表', sub: '', hint: '', run: () => app.setView('playlists', {persist: true})},
         {id: 'cmd:lab', group: '导航', icon: 'lab', title: '音频实验室', sub: '', hint: '', run: () => app.setView('lab')},
         {id: 'cmd:quality', group: '曲库', icon: 'status', title: '成色筛查', sub: '封面、年份与已有测量', hint: '', run: () => app.openQualityView?.('issues')},
+        {id: 'cmd:editions', group: '曲库', icon: 'album', title: '管理版本分组', sub: '', hint: '', run: () => extensions.features?.openEditionManagerDialog?.({})},
         {id: 'cmd:signal', group: '音频', icon: 'signal', title: '信号路径', sub: '', hint: '', run: () => extensions.drawer?.open('signal')},
         {id: 'cmd:queue', group: '音频', icon: 'queue', title: '播放队列', sub: '', hint: '', run: () => extensions.drawer?.open('queue')},
         {id: 'cmd:inspector', group: '音频', icon: 'status', title: '曲目规格', sub: '', hint: '', run: () => extensions.drawer?.open('inspector')},
@@ -49,6 +51,7 @@
           {id: 'cmd:import-folder', group: '曲库', icon: 'folder', title: '导入文件夹', sub: '', hint: '', run: () => app.importMusic('folder')},
           {id: 'cmd:import-files', group: '曲库', icon: 'plus', title: '导入文件', sub: '', hint: '', run: () => app.importMusic('files')},
           {id: 'cmd:import-m3u8', group: '曲库', icon: 'playlist', title: '导入 M3U8 播单', sub: '', hint: '', run: () => app.importM3U8?.()},
+          ...(hasRoots ? [{id: 'cmd:relocate', group: '曲库', icon: 'folder', title: '迁移曲库目录', sub: '', hint: '', run: () => extensions.features?.openRelocateDialog?.()}] : []),
           {id: 'cmd:refresh', group: '曲库', icon: 'refresh', title: '刷新曲库', sub: '', hint: '', run: () => app.refreshLibrary()}
         ] : [])
       ];
@@ -96,23 +99,29 @@
               }
             });
           }
-          if (album && albumSet.size < 5 && album.toLocaleLowerCase().includes(q)) {
+          const albumTitle = album || clean(track.editionShortLabel, '');
+          if (track.editionOrphan !== true && albumTitle && albumSet.size < 5 && albumTitle.toLocaleLowerCase().includes(q)) {
             const key = typeof app.albumKey === 'function'
               ? app.albumKey(track)
               : (track.editionKey || `${track.album || ''}\u0000${track.albumArtist || track.artist || ''}`);
             if (!albumSet.has(key)) {
               const ed = track.editionDisplay;
-              const edHint = ed ? [ed.label, ed.country, ed.catalogNumber].filter(Boolean).join(' · ') : '';
+              const artistName = clean(track.albumArtist || track.artist, '未知艺术家');
+              const shortLabel = clean(track.editionShortLabel, '');
+              const edText = extensions?.features?.formatEditionDisplay?.([track]) || app.extensions?.features?.formatEditionDisplay?.([track]) ||
+                [shortLabel, ed?.label, ed?.country, ed?.catalogNumber].filter(Boolean).join(' · ');
+              const titlePrefix = `${albumTitle} · `;
+              const edHint = edText === albumTitle ? '' : edText.startsWith(titlePrefix) ? edText.slice(titlePrefix.length) : edText;
               albumSet.set(key, {
                 id: `album:${key}`,
                 group: '专辑',
                 icon: 'album',
-                title: album,
-                sub: [clean(track.albumArtist || track.artist, '未知艺术家'), edHint].filter(Boolean).join(' · '),
+                title: albumTitle,
+                sub: [artistName, edHint].filter(Boolean).join(' · '),
                 hint: '查看',
                 run: () => {
                   app.setView('albums');
-                  app.openDetail({type: 'album', key, title: album, subtitle: clean(track.albumArtist || track.artist, '未知艺术家')});
+                  app.openDetail({type: 'album', key, title: albumTitle, subtitle: artistName});
                 }
               });
             }

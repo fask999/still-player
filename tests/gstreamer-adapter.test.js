@@ -10,6 +10,7 @@ const {setImmediate: turn} = require('node:timers/promises');
 const test = require('node:test');
 const {fileURLToPath} = require('node:url');
 const {createGStreamerService} = require('../src/main/gstreamer');
+const {createLibraryService} = require('../src/main/library');
 const {createPlaybackCoordinator} = require('../src/main/playback-coordinator');
 const {createHandlers, mapPlayer} = require('../src/main/ipc-handlers');
 const {createResumeBookmark} = require('../src/main/resume-bookmark');
@@ -69,16 +70,16 @@ function ownedChild({deviceRows = [defaultOutput, dac], capabilities, onCommand,
       queueMicrotask(() => {
         const reply = (payload = {}) => child.send({id: row.id, ok: true, ...payload});
         const fail = (code, released = true, details = {}) => child.send({id: row.id, ok: false, code, message: code, released, ...details});
-        const normal = () => {
+        const normal = (statePatch = {}) => {
           if (name === 'hello') return reply({protocol: 1, gstreamerVersion: '1.26.0', capabilities});
           if (name === 'outputs') return reply({outputs: deviceRows});
           if (name === 'open') {
             const [token, , start, stop] = fields;
             child.openStopNs = Number(stop) >= 0 ? Number(stop) : 100 * NS;
-            const plan = fields[7]?.split(',') || [];
+            const plan = fields[7] && !/^(?:pcm|dsd|paused|precision)=/u.test(fields[7]) ? fields[7].split(',') : [];
             child.continuation = plan[0] === 'files' ? plan.slice(1).map(future => [Number(future.split(':')[0]), 0, -1]) :
               plan.map(future => future.split(':').map(Number));
-            Object.assign(child.state, {token: Number(token), epoch: child.state.epoch + 1, state: 'playing',
+            Object.assign(child.state, {token: Number(token), epoch: child.state.epoch + 1, state: fields.includes('paused=1') ? 'paused' : 'playing',
               positionNs: Number(start), durationNs: 100 * NS, released: false});
           } else if (name === 'seek') {
             child.state.positionNs = Number(fields[0]); child.state.epoch++;
@@ -88,14 +89,14 @@ function ownedChild({deviceRows = [defaultOutput, dac], capabilities, onCommand,
             assert.equal(Number(fields[0]), child.state.token);
             child.continuation = [];
           } else if (name === 'append-files') {
-            assert.equal(Number(fields[0]), child.continuation.at(-1)[0]);
+            assert.equal(Number(fields[0]), child.continuation.at(-1)?.[0] ?? child.state.token);
             child.continuation.push(...fields[1].split(',').map(future => [Number(future.split(':')[0]), 0, -1]));
             return reply();
           } else if (name === 'stop' || name === 'quit') {
             Object.assign(child.state, {epoch: child.state.epoch + 1, state: 'stopped', released: true, signalPath: null});
             child.continuation = [];
           }
-          reply(child.state);
+          reply({...child.state, ...statePatch});
           if (name === 'quit') queueMicrotask(child.exit);
         };
         if (!onCommand?.({row, child, normal, reply, fail})) normal();
@@ -999,6 +1000,134 @@ test('invalid signal-path claims fail protocol verification and cannot leak to p
   }
 });
 
+test('withLibraryEdit rebuilds a verified file tail on the original occurrence', async t => {
+  const native = ownedChild({capabilities: {gapless: true, gaplessRefill: true}});
+  const {service} = await fixture(t, {native, resolveLocation: verifiedCue});
+  const album = [1, 2, 3].map(index => select(path.join(DIR, `edit-${index}.wav`)));
+  await service.play(album);
+  const [child] = native.children;
+  const original = child.continuation[0][0], token = child.state.token;
+  await service.withLibraryEdit(async () => assert.deepEqual(child.continuation, []));
+  await until(() => child.continuation.length === 2);
+  assert.equal(child.state.token, token);
+  assert.notEqual(child.continuation[0][0], original);
+  child.transition();
+  assert.equal((await service.getState()).currentTrack.path, album[1].path);
+  assert.equal(native.opens().length, 1);
+});
+
+for (const scenario of ['split', 'merge', 'revision conflict', 'write failure']) {
+  test(`album latch follows Edition commit or rollback: ${scenario}`, async t => {
+    const native = ownedChild({capabilities: {gapless: true, gaplessRefill: true}});
+    const {service, dataDir} = await fixture(t, {native, resolveLocation: verifiedCue});
+    const root = await fs.realpath(dataDir);
+    let rejectWrite = false;
+    const library = createLibraryService({dataDir: root, metadataParser: () => ({common: {}, format: {}}),
+      beforePublish: tracks => service.refreshLibraryEditions(tracks),
+      fileSystem: {...fs, async rename(from, to) {
+        if (rejectWrite && to === path.join(root, 'library.json')) throw Object.assign(new Error('write failed'), {code: 'EIO'});
+        return fs.rename(from, to);
+      }}});
+    t.after(() => library.close());
+    const files = ['first.wav', 'second.wav', 'third.wav'].map(name => path.join(root, name));
+    for (const file of files) await fs.writeFile(file, 'audio');
+    await library.initialize();
+    await library.importFiles(files);
+    const assets = library.list().tracks.map(track => track.assetId);
+    const {editionId} = await library.updateOverride({action: 'split', expectedRevision: library.list().revision,
+      assetIds: scenario === 'split' ? assets : assets.slice(0, 2)});
+    const tracks = library.list().tracks;
+    const first = await service.play(tracks);
+    const [child] = native.children;
+    const token = child.state.token;
+    const {endLatch} = await service.setEndLatch({mode: 'album', playbackOccurrence: first.playbackOccurrence});
+    assert.equal(endLatch.terminalTrackId, tracks[scenario === 'split' ? 2 : 1].id);
+    const expectedRevision = library.list().revision - (scenario === 'revision conflict' ? 1 : 0);
+    rejectWrite = scenario === 'write failure';
+    const edit = service.withLibraryEdit(guard => {
+      assert.deepEqual(child.continuation, []);
+      return library.updateOverride(scenario === 'split' ? {action: 'split', assetIds: [assets[0]], expectedRevision} :
+        {action: 'merge', editionId, assetIds: [assets[2]], expectedRevision}, guard);
+    });
+    const rollback = rejectWrite || scenario === 'revision conflict';
+    if (rollback) await assert.rejects(edit, {code: rejectWrite ? 'EIO' : 'ERR_STILL_REVISION'});
+    else await edit;
+    const state = await service.getState();
+    assert.equal(state.state, 'playing');
+    assert.equal(state.playbackOccurrence, first.playbackOccurrence);
+    assert.equal(child.state.token, token);
+    assert.deepEqual(service.playbackContext().items.map(row => row.editionKey), library.list().tracks.map(row => row.editionKey));
+    if (rollback) assert.deepEqual(state.endLatch, endLatch);
+    else {
+      assert.equal(state.endLatch.state, 'idle');
+      assert.equal(state.endLatch.terminalTrackId, null);
+      assert.equal(state.endLatch.editionKey, null);
+    }
+    await until(() => child.continuation.length === (rollback ? 1 : 2));
+    child.transition();
+    assert.equal((await service.getState()).currentTrack.id, tracks[1].id);
+    if (rollback) {
+      child.endTrack();
+      await turn();
+      assert.equal((await service.getState()).endLatch.state, 'completed');
+    } else {
+      child.transition();
+      assert.equal((await service.getState()).currentTrack.id, tracks[2].id);
+    }
+    assert.equal(native.opens().length, 1);
+  });
+}
+
+test('withLibraryEdit falls back to EOS when a cleared file sequence rejects append', async t => {
+  const native = ownedChild({capabilities: {gapless: true, gaplessRefill: true}, onCommand({row, fail}) {
+    if (row.name !== 'append-files') return false;
+    fail('CONTINUATION_UNSUPPORTED', false);
+    return true;
+  }});
+  const {service} = await fixture(t, {native, resolveLocation: verifiedCue});
+  const album = [1, 2].map(index => select(path.join(DIR, `cleared-${index}.wav`)));
+  await service.play(album);
+  await service.withLibraryEdit(async () => {});
+  await until(() => native.commands.some(row => row.name === 'append-files'));
+  native.children[0].endTrack();
+  await until(() => service.playbackContext().currentIndex === 1);
+  assert.equal((await service.getState()).currentTrack.path, album[1].path);
+  assert.equal(native.opens().length, 2);
+});
+
+for (const scenario of ['success', 'revision conflict', 'write failure', 'EOS during edit', 'stop', 'cancel']) {
+  test(`withLibraryEdit fences old continuations: ${scenario}`, async t => {
+    const native = ownedChild({capabilities: cueCapabilities});
+    const {service} = await fixture(t, {native, resolveLocation: verifiedCue});
+    await service.play(cueLocations);
+    const child = native.children[0];
+    assert.equal(child.continuation.length, 2);
+    const failure = scenario === 'revision conflict' ? 'ERR_STILL_REVISION' : scenario === 'write failure' ? 'EIO' : null;
+    const edit = service.withLibraryEdit(async () => {
+      assert.deepEqual(child.continuation, []);
+      if (failure) throw Object.assign(new Error(scenario), {code: failure});
+      if (scenario === 'EOS during edit') child.endTrack();
+      if (scenario === 'stop') await service.stop();
+      if (scenario === 'cancel') await service.cancelPending();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(native.opens().length, 1);
+      return 'saved';
+    });
+    if (failure) await assert.rejects(edit, {code: failure});
+    else assert.equal(await edit, 'saved');
+    if (scenario !== 'EOS during edit' && scenario !== 'stop') child.endTrack();
+    if (scenario === 'stop' || scenario === 'cancel') {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal((await service.getState()).state, 'stopped');
+      assert.equal(native.opens().length, 1);
+    } else {
+      await until(() => service.playbackContext().currentIndex === 1);
+      assert.equal((await service.getState()).currentTrack.subsong, 2);
+      assert.equal(native.opens().length, 2);
+    }
+  });
+}
+
 test('a physical same-file CUE run publishes each new logical occurrence without another open', async t => {
   const native = ownedChild({capabilities: cueCapabilities});
   const {service} = await fixture(t, {native, resolveLocation: verifiedCue});
@@ -1321,10 +1450,15 @@ test('confirmed gain is retained if writing a new ceiling fails', async t => {
 });
 
 for (const route of ['pcm', 'dsp', 'dop', 'asio-native']) test(`resume ${route} opens once at the witnessed offset without a zero-start seek`, async t => {
-  const native = ownedChild({capabilities: {gapless: true, pcmProcessing: 1, dsdTransport: 1, precisionPolicy: 1, outputHealth: 1},
+  const native = ownedChild({capabilities: {signalPath: true, gapless: true, pcmProcessing: 1, dsdTransport: 1, precisionPolicy: 1, outputHealth: 1},
     onCommand({row, child}) {
       if (row.name === 'open') child.state.outputHealth = {...healthEvidence(Number(row.args[0]), child.state.epoch + 1, '512'),
         wasapiMode: 'push', driverTimeouts: null};
+      if (route === 'pcm' && row.name === 'open') {
+        const source = {format: 'S16LE', sampleRate: 44100, channels: 2, bitsPerSample: 16, containerBits: 16, layout: 'interleaved'};
+        child.state.signalPath = {mode: dac.mode, source, output: source, hardware: source, volume: Number(row.args[5])};
+      }
+      if (route === 'pcm' && row.name === 'resume') child.state.outputHealth = {...child.state.outputHealth, epoch: child.state.epoch + 1};
     }});
   const {dataDir, create} = await fixture(t, {native});
   const isDsd = ['dop', 'asio-native'].includes(route);
@@ -1353,12 +1487,14 @@ for (const route of ['pcm', 'dsp', 'dop', 'asio-native']) test(`resume ${route} 
   assert.equal(boot.player.state, 'stopped');
   assert.equal(native.opens().length, 0);
   const playing = await ipc['player:resumeBookmark']({bookmarkRevision: boot.resumeBookmark.revision});
-  assert.equal(playing.position, 21.125);
+  assert.ok(Math.abs(playing.position - 21.125) < 1e-8);
   assert.equal(playing.source, 'local');
-  assert.deepEqual(native.commands.filter(row => ['open', 'resume', 'seek'].includes(row.name)).map(row => row.name), ['open']);
+  assert.deepEqual(native.commands.filter(row => ['open', 'resume', 'seek'].includes(row.name)).map(row => row.name),
+    route === 'pcm' ? ['open', 'resume'] : ['open']);
   const {args} = native.opens()[0];
   assert.equal(Number(args[2]), segment.startNs + 21125000000);
-  assert.equal(args.some(arg => arg === 'paused=1' || arg.startsWith('files,')), false);
+  assert.equal(args.includes('paused=1'), route === 'pcm');
+  assert.equal(args.some(arg => arg.startsWith('files,')), false);
   assert.equal(args.some(arg => arg.startsWith('pcm=')), route === 'dsp');
   assert.equal(args.some(arg => arg.startsWith('dsd=')), isDsd);
   assert.equal(playing.outputHealth.submittedFrames, isDsd ? null : '512');
@@ -1369,6 +1505,121 @@ for (const route of ['pcm', 'dsp', 'dop', 'asio-native']) test(`resume ${route} 
   assert.deepEqual((await ipc['player:state']()).outputHealth, stopped.outputHealth);
   assert.deepEqual((await ipc['audio:details']()).outputHealth, stopped.outputHealth);
 });
+
+for (const fault of ['none', 'device', 'cancel', 'eos']) {
+  test(`private bookmark open hides preroll and proves release on ${fault}`, async t => {
+    const deviceRows = [defaultOutput, dac];
+    const pcm = {format: 'S16LE', sampleRate: 48000, channels: 2, bitsPerSample: 16, containerBits: 16, layout: 'interleaved'};
+    const native = ownedChild({deviceRows, capabilities: {signalPath: true}, onCommand({row, child, normal}) {
+      if (row.name !== 'open') return;
+      child.state.signalPath = {mode: 'default', source: pcm, output: pcm, hardware: null, volume: Number(row.args[5])};
+      normal();
+      if (fault === 'eos') child.endTrack();
+      return true;
+    }});
+    const {dataDir, create} = await fixture(t, {native});
+    const segment = {path: OTHER, startNs: 0, stopNs: -1, witness: verifiedWitness};
+    const track = {...select(OTHER), id: 'bookmarked', duration: 100};
+    const bookmark = createResumeBookmark({dataDir, persistUIState: true});
+    await bookmark.observe({source: 'local', state: 'paused', position: 12, duration: 100, track, segment}, 'pause');
+    const {row} = await bookmark.resolve({getTrack: () => track, resolveGStreamerLocation: () => segment});
+    const entered = delayed(), finish = delayed(), controller = new AbortController(), updates = [];
+    let reads = 0;
+    const service = create({resumeBookmark: bookmark, onUpdate: value => updates.push(value), resolveLocation: async () => {
+      if (++reads === 2) {
+        entered.resolve();
+        await finish.promise;
+      }
+      return segment;
+    }});
+    const playing = service.play({locations: [track], resumeBookmark: row}, {signal: controller.signal});
+    playing.catch(() => {});
+    if (['none', 'device', 'cancel'].includes(fault)) {
+      await Promise.race([entered.promise, playing]);
+      assert.equal((await service.getState()).state, 'stopped');
+      assert.ok(updates.every(value => value.state !== 'paused' && value.state !== 'playing'));
+      bookmark.check(row);
+      if (fault === 'device') deviceRows.splice(0, 1);
+      if (fault === 'cancel') controller.abort();
+      finish.resolve();
+    }
+    if (fault === 'none') {
+      const restored = await playing;
+      assert.equal(restored.state, 'playing');
+      assert.equal(restored.position, 12);
+      assert.deepEqual(native.commands.map(({name}) => name).filter(name => name !== 'hello' && name !== 'outputs'),
+        ['open', 'state', 'resume']);
+    } else {
+      await assert.rejects(playing);
+      const details = await service.audioDetails();
+      assert.equal(details.state, 'stopped');
+      assert.equal(details.releaseEvidence?.kind, 'native-output-released');
+      assert.equal(details.releaseEvidence.command, 'stop');
+      assert.ok(updates.every(value => value.state !== 'paused' && value.state !== 'playing'));
+      assert.equal(native.commands.some(command => ['resume', 'seek'].includes(command.name)), false);
+    }
+    assert.equal(native.opens().length, 1);
+    assert.ok(native.opens()[0].args.includes('paused=1'));
+  });
+}
+
+const bookmarkSampleRate = 32000;
+const bookmarkFrameNs = NS / bookmarkSampleRate;
+for (const {label, phase, patch, accepted = false} of [
+  {label: 'paused position one frame after the start', phase: 'open', accepted: true,
+    patch: (_, args) => ({positionNs: Number(args[2]) + bookmarkFrameNs})},
+  {label: 'paused position 1 ns before the start', phase: 'open',
+    patch: (_, args) => ({positionNs: Number(args[2]) - 1})},
+  {label: 'paused position 1 ns past one frame', phase: 'open',
+    patch: (_, args) => ({positionNs: Number(args[2]) + bookmarkFrameNs + 1})},
+  {label: 'paused state with a different token', phase: 'state', patch: ({token}) => ({token: token + 1})},
+  {label: 'paused state with a different epoch', phase: 'state', patch: ({epoch}) => ({epoch: epoch + 1})},
+  {label: 'paused state reports playing', phase: 'state', patch: () => ({state: 'playing'})},
+  {label: 'playing position below the resume window', phase: 'resume',
+    patch: ({positionNs}) => ({positionNs: positionNs - bookmarkFrameNs - 1})},
+  {label: 'playing position above the resume window', phase: 'resume',
+    patch: ({positionNs}) => ({positionNs: positionNs + bookmarkFrameNs + 1})},
+  {label: 'resume retains the paused epoch', phase: 'resume', patch: ({epoch}) => ({epoch})},
+  {label: 'resume stays paused', phase: 'resume', patch: () => ({state: 'paused'})},
+]) {
+  test(`bookmark verifies ${label}`, async t => {
+    const pcm = {format: 'S16LE', sampleRate: bookmarkSampleRate, channels: 2, bitsPerSample: 16, containerBits: 16, layout: 'interleaved'};
+    const native = ownedChild({capabilities: {signalPath: true}, onCommand({row, child, normal}) {
+      if (row.name === 'open') {
+        child.state.signalPath = {mode: 'default', source: pcm, output: pcm, hardware: null, volume: Number(row.args[5])};
+      }
+      if (row.name !== phase || (phase === 'state' && child.state.state !== 'paused')) return;
+      normal(patch(child.state, row.args));
+      return true;
+    }});
+    const {dataDir, create} = await fixture(t, {native, monotonicClock: () => 0});
+    const track = {...cueLocations[1], id: 'bookmarked-cue', duration: 10};
+    const segment = {...verifiedCue(track), sampleRange: {sampleRate: bookmarkSampleRate,
+      startSample: 10 * bookmarkSampleRate, stopSample: 20 * bookmarkSampleRate}};
+    const bookmark = createResumeBookmark({dataDir, persistUIState: true});
+    await bookmark.observe({source: 'local', state: 'paused', position: 2, duration: 10, track, segment}, 'pause');
+    const {row} = await bookmark.resolve({getTrack: () => track, resolveGStreamerLocation: () => segment});
+    const service = create({resumeBookmark: bookmark, resolveLocation: () => segment});
+    const playing = service.play({locations: [track], resumeBookmark: row});
+    const playbackCommands = () => native.commands.map(({name}) => name).filter(name => name !== 'hello' && name !== 'outputs');
+    if (accepted) {
+      assert.equal((await playing).state, 'playing');
+      assert.deepEqual(playbackCommands(), ['open', 'state', 'resume']);
+    } else {
+      await assert.rejects(playing, {code: 'STILL_BOOKMARK_CHANGED'});
+      const phases = ['open', 'state', 'resume'];
+      assert.deepEqual(playbackCommands(), [...phases.slice(0, phases.indexOf(phase) + 1), 'stop']);
+      const details = await service.audioDetails();
+      assert.equal(details.state, 'stopped');
+      assert.equal(details.releaseEvidence?.kind, 'native-output-released');
+      assert.equal(details.releaseEvidence.command, 'stop');
+    }
+    assert.equal(native.opens().length, 1);
+    const {args} = native.opens()[0];
+    assert.equal(Number(args[2]), segment.startNs + 2 * NS);
+    assert.ok(args.includes('paused=1'));
+  });
+}
 
 test('pause, stop, sleep and quit capture pre-release position; EOS and new selections clear bookmarks', async t => {
   const {native, dataDir, create} = await fixture(t);

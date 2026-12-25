@@ -91,6 +91,12 @@ function settleWithin(promise, milliseconds) {
     Promise.resolve(promise).then(value => {clearTimeout(timer); resolve({settled: true, value});}, error => {clearTimeout(timer); resolve({settled: true, error});});
   });
 }
+async function publishMigratedBookmark({persistUIState, smokeMode, resumeBookmark, library, emit}, libraryRevision) {
+  if (!persistUIState || smokeMode || !resumeBookmark) return;
+  const bm = await resumeBookmark.view(library);
+  emit('library', {kind: 'bookmark', libraryRevision, resumeBookmark: bm});
+}
+
 async function run({runtimeBoundary} = {}) {
   // Install synchronously before Electron import, filesystem IO or any await.
   let runtimeApp = null, mainWindow, desktop, settings, coordinator, pollController, local, cancelCoverCollection = () => {};
@@ -207,6 +213,8 @@ async function run({runtimeBoundary} = {}) {
   settings = createSettingsService({dataDir, persistUIState: !smokeMode});
   await settings.initialize(); assertActive();
   const {createLibraryService} = require('./library');
+  const {createLibraryRelocate} = require('./library-relocate');
+  const {createLibraryWatcher} = require('./library-watcher');
   const {createGStreamerService} = require('./gstreamer');
   const {createLyricsService} = require('./lyrics');
   const {createQqLyricsClient} = require('./qq-lyrics');
@@ -220,15 +228,29 @@ async function run({runtimeBoundary} = {}) {
     onError: code => runtimeLog.record('resume-bookmark', {code, level: 'error'})});
   const analysisStore = createAnalysisStore({dataDir, persistUIState: !smokeMode, record: (event, details) => runtimeLog.record(event, details)});
   fatalServices.push(() => analysisStore.close());
-  const library = createLibraryService({dataDir, analysisStore, persistUIState: !smokeMode, coverTransform: createNativeCoverTransform(nativeImage),
+  let libraryWatcher, libraryRelocate, cancelLibraryAnalysis = () => {};
+  const persistUIState = !smokeMode;
+  const library = createLibraryService({dataDir, analysisStore, resumeBookmark, backgroundProofs: true,
+    onBookmarkMigrated: ({libraryRevision}) => publishMigratedBookmark({persistUIState, smokeMode, resumeBookmark, library, emit}, libraryRevision),
+    persistUIState, coverTransform: createNativeCoverTransform(nativeImage),
+    beforePublish: tracks => {local?.refreshLibraryEditions(tracks); invalidatePlaybackContext(); cancelLibraryAnalysis();},
     gstreamerCue: true, returnDeltas: true, onDelta: delta => {
+    updateLibraryWatcher();
+    if (delta.tracks.length || delta.removedTrackIds?.length) cancelLibraryAnalysis();
     if (!libraryView.apply(delta)) return;
     if (delta.removedTrackIds?.length) {
       metadataCovers?.forgetTracks(delta.removedTrackIds);
-      local?.discardRemovedTracks(delta.removedTrackIds);
+      local?.discardRemovedTracks(delta.removedTrackIds, library.isBookmarkMigrationSource);
     }
     emit('library', {...delta, tracks: delta.tracks.map(decorateLibraryTrack)});
   }, dialog, shell});
+  libraryWatcher = createLibraryWatcher({library});
+  const libraryFeaturesAllowed = () => !smokeMode && !shuttingDown && !shutdownFailure && !failures.isFatal() &&
+    !library.getStatus().readOnly && !library.getStatus().recovered;
+  function updateLibraryWatcher() {
+    libraryWatcher.update(settings.get().library.watchFolders, libraryFeaturesAllowed());
+  }
+  fatalServices.push(() => {libraryWatcher.update(false, false); libraryRelocate?.cancelAll();});
   fatalServices.push(() => library.close());
   const shutdownCoverGc = createShutdownCoverGc({library, record: (event, details) => runtimeLog.record(event, details)});
   cancelCoverCollection = shutdownCoverGc.cancel;
@@ -284,6 +306,22 @@ async function run({runtimeBoundary} = {}) {
   } catch {runtimeLog.record('service-unavailable');}
   coordinator = createPlaybackCoordinator({engines: {local},
     preemptPreview: () => abxPreview?.preempt() ?? {released: true}});
+  function runLibraryEdit(action, affected) {
+    return coordinator.withNormalOutput(() => local.withLibraryEdit(guard => action(() => libraryFeaturesAllowed() && guard()), affected)).catch(error => {
+      if (error.code === 'ABX_RELEASE_UNVERIFIED') {
+        throw Object.assign(new Error('Audio preview release is still pending.'), {code: 'ERR_RELOCATE_BUSY'});
+      }
+      throw error;
+    });
+  }
+  libraryRelocate = createLibraryRelocate({getRoot: library.rootSource, scan: library.scanFolder,
+    currentRevision: () => library.getSnapshotState().revision, allowed: libraryFeaturesAllowed,
+    chooseRoot: async () => {
+      const result = await dialog.showOpenDialog(mainWindow, {properties: ['openDirectory']});
+      return result.canceled ? null : result.filePaths[0];
+    },
+    apply: (entry, selected, allowed) => runLibraryEdit(guard => library.applyRelocation(entry, selected, allowed, guard),
+      new Set(entry.sourceTrackIds))});
   const {createGStreamerAbxPreview} = require('./gstreamer');
   const quietPreview = path.isAbsolute(process.env.STILL_DATA_DIR || '') && process.env.STILL_HIFI_ABX_PEAK_LIMIT_DBFS === '-60';
   if (!smokeMode) abxPreview = createGStreamerAbxPreview({dataDir, ...nativeRuntime, readRoute: local.previewRoute,
@@ -311,7 +349,9 @@ async function run({runtimeBoundary} = {}) {
   fatalServices.push(() => lyrics.close(), () => diagnosticExport.close?.());
   const reset = !smokeMode && process.argv?.includes('--reset-library') === true;
   const initialLibrary = await library.initialize({reset}); assertActive();
-  if (reset) await resumeBookmark.clear();
+  if (reset && initialLibrary.status.recovered) await resumeBookmark.clear();
+  else await library.recoverBookmarks();
+  updateLibraryWatcher();
   if (!Array.isArray(initialLibrary?.tracks) || initialLibrary.kind === 'library-delta' || !libraryView.replace(initialLibrary)) {
     const snapshot = await library.list(); assertActive();
     libraryView.replace(snapshot);
@@ -377,7 +417,8 @@ async function run({runtimeBoundary} = {}) {
     backendError: local.getInfo().error || null, managedBackend: getBackendInfo(), library: libraryView.summary()});
   const observePlayer = (state, options) => {if (rememberPlayer(state, options)) diagnosticExport.observePlayer(state);};
   const observeSources = value => {desktop?.observeSources(value); diagnosticExport.observeSources(value);};
-  let handlers = createHandlers({library, localEngine: local, coordinator, resumeBookmark, hifiAnalysis, analysisStore, abxPreview, lyrics, settings, dialog, shell, dataDir, emit,
+  let handlers = createHandlers({library, localEngine: local, coordinator, resumeBookmark, libraryWatcher, libraryRelocate,
+    runEditionEdit: runLibraryEdit, hifiAnalysis, analysisStore, abxPreview, lyrics, settings, dialog, shell, dataDir, emit,
     window: () => mainWindow, version: app.getVersion(), getRestoreInfo, libraryView,
     getLibrarySnapshot: async () => {
       if (!libraryView.matchesSnapshotState(library.getSnapshotState?.())) await refreshLibraryView(library, libraryView);
@@ -385,7 +426,7 @@ async function run({runtimeBoundary} = {}) {
     },
     getLibraryTracks: libraryView.tracks, findLibraryTrackByLocation: libraryView.findTrackByLocation, getPlayerTracks: state => libraryView.playerTracks(state),
     getQueueTracks: queue => libraryView.queueTracks(queue), getLibraryPlaylist: id => libraryView.getPlaylist(id), libraryReturnsDeltas: true,
-    onSettingsChanged: value => {metadataCovers?.setContact(value.onlineCovers?.musicBrainzContact || ''); desktop?.observeSettings(value);}, getBackendInfo,
+    onSettingsChanged: value => {metadataCovers?.setContact(value.onlineCovers?.musicBrainzContact || ''); desktop?.observeSettings(value); updateLibraryWatcher();}, getBackendInfo,
     getRuntimeState: () => ({readOnly: Boolean(shutdownFailure), fatal: failures.isFatal(), shuttingDown}), getLyricsTrack, decorateLibrarySnapshot, decorateTrack, decorateLibraryTrack,
     readSpectrum: () => shuttingDown || shutdownFailure ? emptySpectrum({reason: 'disposed'}) :
       local.readSpectrum({player: cachedPlayer, generation: coordinator.currentGeneration()}),
@@ -399,6 +440,7 @@ async function run({runtimeBoundary} = {}) {
   invalidatePlaybackContext = handlers.invalidatePlaybackContext;
   const readRuntimeStatus = handlers.readRuntimeStatus;
   const cancelHifi = handlers.cancelHifi;
+  cancelLibraryAnalysis = () => cancelHifi({libraryOnly: true});
   const getActualPlayer = handlers['player:state'];
   let mediaManifestSha256;
   if (process.platform === 'win32') {
@@ -474,6 +516,7 @@ async function run({runtimeBoundary} = {}) {
       const coordinated = coordinator.beginShutdown().settled;
       const localExit = Promise.resolve().then(() => local.close());
       shutdownWork = (async () => {
+        libraryWatcher.update(false, false); libraryRelocate?.cancelAll();
         cancelHifi?.();
         const settingsDone = Promise.resolve(desktopDone).catch(() => {}).then(() => settings.close());
         const core = forceCloseReadServices
@@ -557,4 +600,4 @@ async function run({runtimeBoundary} = {}) {
   }
   } catch (error) {await handleStartupError(error);}
 }
-module.exports = {createHandlers, invokeSafely, mapPlayer, mapQueue, safeCoverPath, revealBeforeBackend, settleWithin, shutdownStartupServices, createDesktopPlaybackCallbacks, withSmokeLyricsFixture, windowSize, validateDiagnosticLayout, validateSmokePlan, runDesktopSmoke, registerApplicationSchemes, createOnlineArtworkIntegration, createLyricsTrackResolver, isTrustedApplicationSender, isApprovedPublicRequest, createPublicFetchService, run};
+module.exports = {publishMigratedBookmark, createHandlers, invokeSafely, mapPlayer, mapQueue, safeCoverPath, revealBeforeBackend, settleWithin, shutdownStartupServices, createDesktopPlaybackCallbacks, withSmokeLyricsFixture, windowSize, validateDiagnosticLayout, validateSmokePlan, runDesktopSmoke, registerApplicationSchemes, createOnlineArtworkIntegration, createLyricsTrackResolver, isTrustedApplicationSender, isApprovedPublicRequest, createPublicFetchService, run};

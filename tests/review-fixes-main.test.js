@@ -193,6 +193,58 @@ test('#2 main: gstreamer queueRemove rejects stale selectionToken without deleti
   assert.deepEqual(finalQueue.items.map(i => i.title), ['C']);
 });
 
+test('library changes cancel dependent Hi-Fi jobs only; explicit cancellation includes local files', async t => {
+  const dir = await fsp.mkdtemp(path.join(tempRoot, 'still-review-cancel-'));
+  t.after(() => fsp.rm(dir, {recursive: true, force: true}));
+  const wav = path.join(dir, 'sample.wav');
+  writePcmWav(wav);
+  const track = {id: 'sample', path: wav, subsong: 0, album: 'Album', editionKey: 'edition', valid: true, supported: true};
+  let entered, release;
+  const capture = (...args) => new Promise(resolve => {release = resolve; entered(args.at(-1).signal);});
+  const handlers = createHandlers({library: {getTrack: () => track, list: () => ({tracks: [track]}),
+    resolveGStreamerLocation: () => ({path: wav, startNs: 0, stopNs: -1})},
+    localEngine: {capabilities: () => ({hifiAnalysis: 1})}, window: () => null,
+    dialog: {showOpenDialog: async () => ({filePaths: [wav]})},
+    hifiAnalysis: {analyze: capture, analyzeAlbum: capture, compare: capture}});
+  t.after(() => handlers.closePlaybackContext());
+  const {id} = await handlers['hifi:choose']({});
+  const file = {kind: 'file', id}, member = {kind: 'track', id: track.id};
+  for (const [channel, payload, dependent] of [
+    ['hifi:analyze', {source: file}, false], ['hifi:analyze', {source: member}, true],
+    ['hifi:album', {trackId: track.id}, true], ['hifi:compare', {a: file, b: file}, false],
+    ['hifi:compare', {a: file, b: member}, true], ['hifi:compare', {a: member, b: file}, true],
+  ]) {
+    const started = new Promise(resolve => {entered = resolve;});
+    const job = handlers[channel](payload);
+    const signal = await Promise.race([started, job]);
+    handlers.cancelHifi({libraryOnly: true});
+    assert.equal(signal.aborted, dependent);
+    handlers['hifi:cancelAnalysis']({});
+    assert.equal(signal.aborted, true);
+    release({a: {}, b: {}});
+    await job;
+  }
+});
+
+test('migration publishes only the bootstrap bookmark view through the existing library channel', async t => {
+  const {publishMigratedBookmark} = require('../src/main/main');
+  const {createResumeBookmark} = require('../src/main/resume-bookmark');
+  const dataDir = await fsp.mkdtemp(path.join(tempRoot, 'still-review-bookmark-'));
+  t.after(() => fsp.rm(dataDir, {recursive: true, force: true}));
+  const track = {id: 'target', path: path.join(dataDir, 'track.wav'), subsong: 0, title: 'Target'};
+  const segment = {path: track.path, witness: 'secret', startNs: 0, stopNs: -1};
+  const resumeBookmark = createResumeBookmark({dataDir, persistUIState: true});
+  await resumeBookmark.observe({source: 'local', state: 'paused', track, segment, position: 7, duration: 60}, 'pause');
+  const library = {getTrack: () => track, resolveGStreamerLocation: () => segment};
+  const events = [], context = {library, resumeBookmark, persistUIState: true, emit: (...args) => events.push(args)};
+  await publishMigratedBookmark({...context, smokeMode: true}, 8);
+  await publishMigratedBookmark({...context, persistUIState: false}, 8);
+  await publishMigratedBookmark(context, 9);
+  assert.deepEqual(events, [['library', {kind: 'bookmark', libraryRevision: 9, resumeBookmark: await resumeBookmark.view(library)}]]);
+  assert.equal(events[0][1].resumeBookmark.trackId, track.id);
+  assert.doesNotMatch(JSON.stringify(events), /identityHash|rangeHash|witness|secret|track\.wav/u);
+});
+
 test('#3 & #4 & #6 main: hifi:choose probes actual 96 kHz rate, ABX max duration is 10s, and compare classifies incompatible vs equal accurately', async t => {
   assert.equal(ABX_MAX_DURATION_SECONDS, 10);
   assert.equal(ABX_MIN_DURATION_SECONDS, 0.2);
@@ -595,7 +647,6 @@ for (const [kind, suffix, text, lineTranslation, plainTranslation, warning] of [
 }
 
 for (const [label, contents] of [
-  ['unsupported', JSON.stringify({version: 3, revision: 9, tracks: [], playlists: []})],
   ['malformed', '{"tracks": ['], ['invalid structure', '{"version":2,"tracks":[]}'],
   ['invalid UTF-8', Buffer.from([0xff, 0xfe, 0x41])]
 ]) {
@@ -612,7 +663,7 @@ for (const [label, contents] of [
     assert.deepEqual(await fsp.readdir(dataDir), ['library.json']);
     const reset = await library.reset();
     assert.deepEqual(await fsp.readFile(reset.status.backupPath), Buffer.from(contents));
-    assert.equal(JSON.parse(await fsp.readFile(file, 'utf8')).version, 2);
+    assert.equal(JSON.parse(await fsp.readFile(file, 'utf8')).version, 3);
     assert.equal(reset.status.readOnly, false);
   });
 }
@@ -661,6 +712,8 @@ test('unchanged playlist operations do not write, advance cursors, emit, or trig
     playlists: [{id: 'list', name: 'Saved', updatedAt: '2020-01-01', trackIds: ['one', 'one']}]});
   await fsp.writeFile(file, bytes);
   const snapshot = await library.initialize(), [first, second] = snapshot.tracks.map(track => track.id);
+  const migrated = await fsp.readFile(file, 'utf8');
+  rename.mock.resetCalls();
   const fetchSnapshot = t.mock.fn(), store = createLibraryState({fetchSnapshot});
   store.receive({...snapshot, eventCursors: {...snapshot.eventCursors, metadata: {streamId: 'meta', sequence: 0}}});
   for (const delta of await Promise.all([
@@ -675,7 +728,7 @@ test('unchanged playlist operations do not write, advance cursors, emit, or trig
   await assert.rejects(library.addPlaylistTracks('missing', []), /not found/);
   await assert.rejects(library.renamePlaylist('list', ' '), /required/);
   assert.deepEqual(library.list(), snapshot);
-  assert.equal(await fsp.readFile(file, 'utf8'), bytes);
+  assert.equal(await fsp.readFile(file, 'utf8'), migrated);
   assert.deepEqual([changes.length, rename.mock.callCount(), fetchSnapshot.mock.callCount()], [0, 0, 0]);
   const added = await library.addPlaylistTracks('list', [second, second]);
   assert.deepEqual(added.playlists[0].trackIds, [first, first, second]);

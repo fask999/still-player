@@ -46,7 +46,7 @@
   let currentLocalRow = null;
   let localRovingItems = [], localRovingGrid = null, localRovingAdapter = null;
   const rovingControllers = new WeakMap(), rovingRoots = new Set(), focusMemory = new Map();
-  const libraryWrites = new Set(), libraryWriteChannels = new Set(['library:import', 'library:remove', 'library:refresh', 'playlist:create', 'playlist:rename', 'playlist:delete', 'playlist:addTracks', 'playlist:removeItem', 'playlist:moveItem', 'playlist:importM3U8']);
+  const libraryWrites = new Set(), libraryWriteChannels = new Set(['library:import', 'library:remove', 'library:refresh', 'edition:updateOverride', 'library:relocatePreview', 'library:relocateApply', 'playlist:create', 'playlist:rename', 'playlist:delete', 'playlist:addTracks', 'playlist:removeItem', 'playlist:moveItem', 'playlist:importM3U8']);
   const libraryStore = libraryState.createLibraryState({fetchSnapshot: () => invoke('library:list', {}, {quiet: true}), onChange: acceptLibrary, onError: notify});
   const covers = coverPool.createCoverPool({
     icon,
@@ -447,7 +447,7 @@
       if (targetIndex < 0) return false;
       if (!localVirtualList.mounted.has(targetIndex)) {
         const listOffset = localVirtualList.measureListOffsetTop();
-        container.scrollTop = Math.max(0, listOffset + targetIndex * localVirtualList.rowHeight - Math.max(0, (container.clientHeight - localVirtualList.rowHeight) * 0.42));
+        container.scrollTop = Math.max(0, listOffset + localVirtualList.offsetForIndex(targetIndex) - Math.max(0, (container.clientHeight - localVirtualList.rowHeight) * 0.42));
         localVirtualList.ensureIndexMounted(targetIndex);
         paintLocalCurrent();
       }
@@ -706,7 +706,7 @@
     if (!state.immersive) $('content').hidden = false;
     if (view === 'library') requestBrowseLock('local');
     render({scrollTop: sameTopView ? 0 : (localScrollByView.get(view) ?? 0)});
-    if (options.persist && state.capabilities.persistUIState === true) invoke('settings:update', {patch: {appearance: {localView: view}}});
+    if (options.persist && view !== 'lab' && state.capabilities.persistUIState === true) invoke('settings:update', {patch: {appearance: {localView: view}}});
   }
   function leaveLab() {
     setView(labels[lastBrowseView] && lastBrowseView !== 'lab' ? lastBrowseView : 'albums');
@@ -1121,7 +1121,7 @@
     if (kind === 'albums') {
       if (!groupCache.albums) {
         const grouped = new Map();
-        for (const item of filtered) { const key = albumKey(item); (grouped.get(key) || grouped.set(key, []).get(key)).push(item); }
+        for (const item of filtered) { if (item?.editionOrphan === true) continue; const key = albumKey(item); (grouped.get(key) || grouped.set(key, []).get(key)).push(item); }
         const edText = g => extensions.features?.formatEditionDisplay?.(g) || '';
         groupCache.albums = [...grouped.entries()].sort((a, b) => {
           const rank = g => !clean(g[0].album, '') ? 2 : g.some(t => coverUrl(t, 'large')) ? 0 : 1;
@@ -1212,8 +1212,8 @@
         track: libraryStore.getTrack(id) || {id, title: '曲目不可用', valid: false}, originalIndex, missing: false
       }));
     }
-    const selected = tracks().filter(track => detail.type === 'album' ? albumKey(track) === detail.key : String(track.artist || '') === detail.key);
-    if (detail.type === 'album') selected.sort((a, b) => (Number(a.discNumber) || 0) - (Number(b.discNumber) || 0) || (Number(a.trackNumber) || 0) - (Number(b.trackNumber) || 0));
+    const selected = tracks().filter(track => detail.type === 'album' ? (!track.editionOrphan && albumKey(track) === detail.key) : String(track.artist || '') === detail.key);
+    if (detail.type === 'album') selected.sort((a, b) => (Number(a.discNumber) || 1) - (Number(b.discNumber) || 1) || (Number(a.trackNumber) || 0) - (Number(b.trackNumber) || 0) || String(a.id || '').localeCompare(String(b.id || '')));
     return selected.map((track, originalIndex) => ({track, originalIndex, missing: false}));
   }
   function buildPlayableSelection(entries, clickedIndex) {
@@ -1568,15 +1568,14 @@
       const batch = [];
       const showDiscs = state.detail?.type === 'album' && state.sort === 'order' &&
         new Set(entries.map(e => Number(e.track.discNumber) || 1)).size > 1;
-      let lastDisc = null;
+      let lastDisc = null, lastWorkKey = '';
       for (let index = 0; index < entries.length; index++) {
         if (showDiscs) {
           const disc = Number(entries[index].track.discNumber) || 1;
-          if (disc !== lastDisc) {
-            lastDisc = disc;
-            batch.push(node('div', 'disc-divider', `Disc ${disc}`));
-          }
+          if (disc !== lastDisc) { lastDisc = disc; batch.push(node('div', 'disc-divider', `Disc ${disc}`)); }
         }
+        const workHeader = state.detail?.type === 'album' && state.sort === 'order' ? extensions.features?.createWorkHeader?.(entries, index, lastWorkKey) : null;
+        if (workHeader) { lastWorkKey = workHeader.key; if (workHeader.node) batch.push(workHeader.node); }
         const rec = buildLocalTrackRow(entries[index], index);
         registerLocalRow(index, rec);
         batch.push(rec.row);
@@ -1596,7 +1595,8 @@
     wrap.append(topSpacer, windowEl, bottomSpacer);
     parent.append(wrap);
 
-    const mounted = new Map();
+    const mounted = new Map(), mountedHeaders = new Map();
+    const workLayout = state.detail?.type === 'album' && state.sort === 'order' ? (extensions.features?.createVirtualWorkLayout?.(entries) || null) : null;
     const vstate = {
       rowHeight: VIRTUAL_ROW_ESTIMATE,
       measuredRowHeight: false,
@@ -1636,8 +1636,7 @@
       const rowH = vstate.rowHeight;
       const relTop = Math.max(0, scrollTop - listOffset);
       const relBottom = Math.max(0, scrollTop + viewportHeight - listOffset);
-      const visibleStart = Math.floor(relTop / rowH);
-      const visibleEnd = Math.ceil(relBottom / rowH);
+      const [visibleStart, visibleEnd] = workLayout ? workLayout.rangeFor(relTop, relBottom, rowH) : [Math.floor(relTop / rowH), Math.ceil(relBottom / rowH)];
       let start = Math.max(0, visibleStart - VIRTUAL_OVERSCAN);
       let end = Math.min(entries.length, Math.max(visibleStart + 1, visibleEnd) + VIRTUAL_OVERSCAN);
       if (forceFocusIndex >= 0 && forceFocusIndex < entries.length && (forceFocusIndex < start || forceFocusIndex >= end)) {
@@ -1666,10 +1665,20 @@
       return rec;
     };
 
+    const mountInto = (nodes, items, index, activeIndex) => {
+      const rec = mountRowForWindow(index, activeIndex);
+      const hdr = workLayout?.createHeader(index);
+      if (hdr) { mountedHeaders.set(index, hdr); nodes.push(hdr); }
+      nodes.push(rec.row);
+      items.push({index, key: rec.rovingKey, controls: rec.controls});
+    };
+
     const unmountRowForWindow = index => {
       const rec = mounted.get(index);
       if (!rec) return;
       mounted.delete(index);
+      const hdr = mountedHeaders.get(index);
+      if (hdr) { mountedHeaders.delete(index); hdr.remove(); }
       if (playlistDragState?.dropRow === rec.row) {
         rec.row.classList.remove('drop-before', 'drop-after');
         playlistDragState.dropRow = null;
@@ -1683,18 +1692,17 @@
     };
 
     const updateSpacers = (start, end) => {
-      topSpacer.style.height = `${Math.max(0, start * vstate.rowHeight)}px`;
-      bottomSpacer.style.height = `${Math.max(0, (entries.length - end) * vstate.rowHeight)}px`;
+      const [topPx, bottomPx] = workLayout ? workLayout.spacerHeights(start, end, vstate.rowHeight) : [Math.max(0, start * vstate.rowHeight), Math.max(0, (entries.length - end) * vstate.rowHeight)];
+      topSpacer.style.height = `${topPx}px`;
+      bottomSpacer.style.height = `${bottomPx}px`;
     };
 
     const measureRowHeightIfNeeded = () => {
-      if (vstate.measuredRowHeight) return;
-      const firstRow = windowEl.firstElementChild;
-      const rectH = firstRow?.getBoundingClientRect?.().height;
-      if (Number.isFinite(rectH) && rectH > 0) {
-        vstate.rowHeight = rectH;
-        vstate.measuredRowHeight = true;
+      if (!vstate.measuredRowHeight) {
+        const rectH = mounted.values().next().value?.row?.getBoundingClientRect?.().height;
+        if (Number.isFinite(rectH) && rectH > 0) { vstate.rowHeight = rectH; vstate.measuredRowHeight = true; }
       }
+      if (workLayout) workLayout.measureHeaders(mountedHeaders);
     };
 
     const applyWindow = (nextStart, nextEnd) => {
@@ -1705,68 +1713,38 @@
         return;
       }
       const activeIndex = localCurrentIndex();
-      const unmountedIndices = [];
-      const newlyMountedItems = [];
-
+      const unmountedIndices = [], newlyMountedItems = [];
       if (prevEnd <= nextStart || nextEnd <= prevStart || (prevStart === 0 && prevEnd === 0)) {
-        for (const index of [...mounted.keys()]) {
-          unmountRowForWindow(index);
-          unmountedIndices.push(index);
-        }
+        for (const index of [...mounted.keys()]) { unmountRowForWindow(index); unmountedIndices.push(index); }
         windowEl.replaceChildren();
         const batch = [];
-        for (let i = nextStart; i < nextEnd; i++) {
-          const rec = mountRowForWindow(i, activeIndex);
-          batch.push(rec.row);
-          newlyMountedItems.push({index: i, key: rec.rovingKey, controls: rec.controls});
-        }
+        for (let i = nextStart; i < nextEnd; i++) mountInto(batch, newlyMountedItems, i, activeIndex);
         appendBatch(windowEl, batch);
       } else {
-        for (let i = prevStart; i < nextStart; i++) {
-          if (mounted.has(i)) {
-            unmountRowForWindow(i);
-            unmountedIndices.push(i);
-          }
-        }
-        for (let i = nextEnd; i < prevEnd; i++) {
-          if (mounted.has(i)) {
-            unmountRowForWindow(i);
-            unmountedIndices.push(i);
-          }
-        }
+        for (let i = prevStart; i < nextStart; i++) if (mounted.has(i)) { unmountRowForWindow(i); unmountedIndices.push(i); }
+        for (let i = nextEnd; i < prevEnd; i++) if (mounted.has(i)) { unmountRowForWindow(i); unmountedIndices.push(i); }
         if (nextStart < prevStart) {
           const prependNodes = [];
-          for (let i = nextStart; i < prevStart; i++) {
-            const rec = mountRowForWindow(i, activeIndex);
-            prependNodes.push(rec.row);
-            newlyMountedItems.push({index: i, key: rec.rovingKey, controls: rec.controls});
-          }
+          for (let i = nextStart; i < prevStart; i++) mountInto(prependNodes, newlyMountedItems, i, activeIndex);
           if (prependNodes.length) {
             if (typeof document.createDocumentFragment === 'function') {
               const frag = document.createDocumentFragment();
               frag.append(...prependNodes);
               windowEl.insertBefore(frag, windowEl.firstChild);
             } else {
-              for (let k = prependNodes.length - 1; k >= 0; k--) {
-                windowEl.insertBefore(prependNodes[k], windowEl.firstChild);
-              }
+              for (let k = prependNodes.length - 1; k >= 0; k--) windowEl.insertBefore(prependNodes[k], windowEl.firstChild);
             }
           }
         }
         if (nextEnd > prevEnd) {
           const appendNodes = [];
-          for (let i = prevEnd; i < nextEnd; i++) {
-            const rec = mountRowForWindow(i, activeIndex);
-            appendNodes.push(rec.row);
-            newlyMountedItems.push({index: i, key: rec.rovingKey, controls: rec.controls});
-          }
+          for (let i = prevEnd; i < nextEnd; i++) mountInto(appendNodes, newlyMountedItems, i, activeIndex);
           appendBatch(windowEl, appendNodes);
         }
       }
 
       vstate.start = nextStart;
       vstate.end = nextEnd;
-
       measureRowHeightIfNeeded();
       updateSpacers(nextStart, nextEnd);
       paintLocalCurrent();
@@ -1775,14 +1753,12 @@
 
     const syncWindow = (forceFocusIndex = -1) => {
       if (vstate.disposed) return;
-      const beforeRowHeight = vstate.rowHeight;
+      const beforeRowHeight = vstate.rowHeight, beforeRev = workLayout?.layoutRevision ?? 0;
       const [nextStart, nextEnd] = computeRange(forceFocusIndex);
       applyWindow(nextStart, nextEnd);
-      if (vstate.measuredRowHeight && Math.abs(vstate.rowHeight - beforeRowHeight) > 0.5) {
+      if (Math.abs(vstate.rowHeight - beforeRowHeight) > 0.5 || (workLayout?.layoutRevision ?? 0) !== beforeRev) {
         const [refinedStart, refinedEnd] = computeRange(forceFocusIndex);
-        if (refinedStart !== vstate.start || refinedEnd !== vstate.end) {
-          applyWindow(refinedStart, refinedEnd);
-        }
+        if (refinedStart !== vstate.start || refinedEnd !== vstate.end) applyWindow(refinedStart, refinedEnd);
       }
     };
 
@@ -1809,21 +1785,19 @@
       if (vstate.disposed || index < 0 || index >= entries.length) return null;
       const contentEl = $('content');
       const viewportHeight = contentEl && !contentEl.hidden ? Math.max(0, Number(contentEl.clientHeight) || 0) : 0;
-      if (viewportHeight > 0) {
+      const alignScroll = wasMounted => {
         const listTop = measureListOffsetTop();
-        const itemTop = listTop + index * vstate.rowHeight;
+        const itemTop = listTop + (workLayout ? workLayout.rowTop(index, vstate.rowHeight) : index * vstate.rowHeight);
         const itemBottom = itemTop + vstate.rowHeight;
         const viewTop = Math.max(0, Number(contentEl.scrollTop) || 0);
-        const viewBottom = viewTop + viewportHeight;
-        if (!mounted.has(index)) {
-          contentEl.scrollTop = Math.max(0, itemTop - Math.max(0, (viewportHeight - vstate.rowHeight) * 0.42));
-        } else if (itemTop < viewTop) {
-          contentEl.scrollTop = Math.max(0, itemTop);
-        } else if (itemBottom > viewBottom) {
-          contentEl.scrollTop = Math.max(0, itemBottom - viewportHeight);
-        }
-      }
+        if (!wasMounted) contentEl.scrollTop = Math.max(0, itemTop - Math.max(0, (viewportHeight - vstate.rowHeight) * 0.42));
+        else if (itemTop < viewTop) contentEl.scrollTop = Math.max(0, listTop + (workLayout ? workLayout.slotTop(index, vstate.rowHeight) : index * vstate.rowHeight));
+        else if (itemBottom > viewTop + viewportHeight) contentEl.scrollTop = Math.max(0, itemBottom - viewportHeight);
+      };
+      const wasMounted = mounted.has(index), beforeRev = workLayout?.layoutRevision ?? 0;
+      if (viewportHeight > 0) alignScroll(wasMounted);
       syncWindow(index);
+      if (viewportHeight > 0 && (workLayout?.layoutRevision ?? 0) !== beforeRev) { alignScroll(wasMounted); syncWindow(index); }
       const rec = mounted.get(index);
       return rec ? {index, key: rec.rovingKey, controls: rec.controls} : null;
     };
@@ -1838,6 +1812,7 @@
         if (currentLocalRow === rec) currentLocalRow = null;
       }
       mounted.clear();
+      mountedHeaders.clear();
     };
 
     const virtualAdapter = {
@@ -1872,12 +1847,13 @@
       get rowHeight() { return vstate.rowHeight; },
       get start() { return vstate.start; },
       get end() { return vstate.end; },
+      offsetForIndex: i => workLayout ? workLayout.rowTop(i, vstate.rowHeight) : i * vstate.rowHeight,
       measureListOffsetTop,
       syncWindow,
       ensureIndexMounted,
       scheduleSync,
       cancelScrollFrame,
-      resetRowHeightMeasure() { vstate.measuredRowHeight = false; },
+      resetRowHeightMeasure() { vstate.measuredRowHeight = false; workLayout?.resetHeaderHeight?.(); },
       getRovingItems,
       virtualAdapter,
       destroy
@@ -2034,7 +2010,7 @@
       localRovingGrid = grid;
       const canPlay = localCanPlayTarget();
       renderChunkedGrid(groups, grid, content, ([key, group]) => {
-        const name = clean(group[0].album, '未知专辑'), artist = clean(group[0].albumArtist || group[0].artist, '未知艺术家');
+        const name = clean(group[0].album, clean(group[0].editionShortLabel, '未知专辑')), artist = clean(group[0].albumArtist || group[0].artist, '未知艺术家');
         const ordered = [...group].sort((a, b) => (Number(a.discNumber) || 0) - (Number(b.discNumber) || 0) || (Number(a.trackNumber) || 0) - (Number(b.trackNumber) || 0));
         const firstPlayable = ordered.findIndex(track => track.valid !== false && track.supported !== false);
         const card = node('div', 'tile-card');
@@ -2130,6 +2106,7 @@
     appendBatch(content, listRows);
   }
   function applyLibrary(library) {
+    if (library?.kind === 'bookmark') { extensions.features?.receiveBookmark?.(library); return; }
     if (library) libraryStore.receive(library);
   }
   function acceptLibrary(library, change) {
@@ -2140,6 +2117,7 @@
     syncLocateButtons();
     refreshTrackCovers(change.coverTrackIds);
     if (extensions.features) extensions.features.libraryChanged(change);
+    extensions.features?.flushPendingBookmark?.();
   }
   function applySettings(settings) {
     if (!settings) return;
@@ -2155,9 +2133,9 @@
     for (const [id, label] of [['previous', '上一曲'], ['toggle', player.state === 'playing' ? '暂停' : '播放'], ['next', '下一曲']]) {
       const startsLocalPlayback = id !== 'toggle' || player.state !== 'playing';
       const blockedLocal = startsLocalPlayback && !localAvailable();
+      const tip = blockedLocal ? state.sources.local?.message || '请先检查原音频设备与播放内核' : (id === 'toggle' && hasBookmark ? '从上次位置继续播放' : label);
       $(id).disabled = id === 'toggle' && hasBookmark ? !localAvailable() : (!available || blockedLocal);
-      setTooltip($(id), blockedLocal ?
-        state.sources.local?.message || '请先检查原音频设备与播放内核' : (id === 'toggle' && hasBookmark ? '从上次位置继续播放' : label));
+      setTooltip($(id), tip); if (id === 'toggle') $(id).setAttribute('aria-label', tip);
     }
     $('seek').disabled = !available || !(Number(player.duration) > 0);
     $('waveSeek').classList.toggle('disabled', $('seek').disabled);
@@ -2204,7 +2182,7 @@
     if (previous.source !== player.source) clearVolumeWheelTimer();
     if (seekOwner && seekOwner !== playbackIdentity(player)) { seeking = false; seekOwner = null; seekCanceled = true; }
     if (volumeOwner && volumeOwner !== volumeOwnerKey(player)) { clearVolumeWheelTimer(); volumeEditing = false; volumeOwner = null; volumeCanceled = true; syncVolumeReadout(false); }
-    if (player.source === 'local' || player.currentTrack || player.currentTrackId) state.resumeBookmark = null;
+    if (player.source === 'local' || player.currentTrack || player.currentTrackId) { extensions.features?.suppressBookmark?.(true, state.resumeBookmark?.revision || 0); state.resumeBookmark = null; }
     const availabilityChanged = (previous.available === true) !== (player.available === true);
     const trackChanged = browseTrackKey(previous) !== browseTrackKey(player);
     state.player = player;
@@ -2509,6 +2487,7 @@
         {label: '导入文件夹…', icon: 'folder', disabled: !writable, run: () => importMusic('folder')},
         {label: '导入音频文件…', icon: 'plus', disabled: !writable, run: () => importMusic('files')},
         {label: '导入 M3U8 播单…', icon: 'playlist', disabled: !writable, run: () => importM3U8()},
+        ...(libraryStore.snapshot().roots?.length ? [{label: '迁移曲库目录…', icon: 'folder', disabled: !writable, run: () => extensions.features?.openRelocateDialog?.()}] : []),
         {label: '刷新音乐库', icon: 'refresh', dividerBefore: true, disabled: !writable, run: () => refreshLibrary()}
       ]
     });
@@ -3333,17 +3312,17 @@
     const data = await invoke('app:bootstrap');
     if (data) {
       applyLibrary(data.library || state.library); state.sources = data.sources || {}; state.capabilities = data.capabilities || {}; state.resumeBookmark = data.resumeBookmark && typeof data.resumeBookmark === 'object' ? data.resumeBookmark : null; state.ready = true;
-      if (labels[data.settings?.appearance?.localView]) state.view = data.settings.appearance.localView;
+      const bootView = data.settings?.appearance?.localView; if (labels[bootView]) state.view = bootView === 'lab' ? 'albums' : bootView;
       document.querySelectorAll('.nav-item[data-view]').forEach(item => {
         const active = item.dataset.view === state.view; item.classList.toggle('active', active);
         if (active) item.setAttribute('aria-current', 'page'); else item.removeAttribute('aria-current');
       });
-      applySettings(data.settings || {}); updatePlayer(data.player);
+      applySettings(data.settings || {}); extensions.features?.syncBookmarkBootstrap?.(data.library?.revision, state.resumeBookmark); updatePlayer(data.player);
       if (data.lyricsWarning) notify(data.lyricsWarning, {tone: 'error'});
       if (data.selectedSource === 'local') setBrowseSource('local');
     }
     else { state.ready = true; updatePlayer(state.player); }
-    render(); paintBrowseSource(); syncSlidingPills();
+    extensions.features?.flushPendingBookmark?.(); render(); paintBrowseSource(); syncSlidingPills();
   }
   function dispose() {
     lifecycleController?.abort();
@@ -3378,10 +3357,11 @@
     acceptMusicBrainzContact(contact) { if (typeof contact !== 'string' || contact.length > 200) return false; state.settings = {...state.settings, onlineCovers: {...state.settings.onlineCovers, musicBrainzContact: contact}}; return true; },
     setListening(value) { if (typeof value !== 'boolean') return false; if (value) { if (cancelSearch(true) || trackListRenderFrame !== null) state.viewDirty = true; cancelPendingTrackList({keepVirtual: true}); releaseCovers($('viewContent'), true); restoreCovers($('immersive')); } else { releaseCovers($('immersive'), true); if (!state.viewDirty) restoreCovers($('viewContent')); } state.immersive = value; return true; },
     clearViewDirty() { state.viewDirty = false; },
-    clearResumeBookmark() { state.resumeBookmark = null; }
+    clearResumeBookmark(opts) { const prev = state.resumeBookmark?.revision || 0; state.resumeBookmark = null; extensions.features?.noteBookmarkCleared?.(prev, opts?.suppress !== false); if (state.ready) updateControlAvailability(); },
+    setResumeBookmark(bm) { state.resumeBookmark = bm && typeof bm === 'object' ? {...bm} : null; if (state.ready) updateControlAvailability(); }
   });
   for (const id of ['importFiles', 'importFolder', 'createPlaylist', 'topImportButton']) { if ($(id)) markLibraryWrite($(id)); }
-  return Object.freeze({state: readonly(state), actions, start, dispose, $, node, icon, button, titled, setTooltip, clean, time, isMotionReduced, createEqualizerIcon, paintRange, paintDuration, syncVolumeReadout, cover, coverUrl, isSafeCoverUrl, coverReference, releaseCovers, clearContent, scrollTrackIntoView, browseTrackKey, getBrowseScroll, restoreBrowseScroll, configureRoving, retryVisibleArtwork, empty, notify, tryInvoke, invoke, importMusic, importM3U8, refreshLibrary, openQualityView, albumKey, leaveLab, playlistOrderSignature, openContextMenu, closeContextMenu, attachSlidingPill, syncSlidingPills, createGlassSelect, syncFooterAudioTooltip, closeOrderMenu: () => popovers.closeAll(false), libraryWritable, markLibraryWrite, tracks: () => readonly(tracks()), playlists: () => readonly(playlists()), getTrack: id => readonly(libraryStore.getTrack(id)), localAvailable, playRequest, commandTransport, consumeTrackDirection, seekPlayer, cancelSeekPreview, isPlaybackPending: () => !!pendingRow || transportPending > 0, render, updatePlayer, applyLibrary, applySettings, openDetail, setView, selectSource, openDialog, closeDialog});
+  return Object.freeze({state: readonly(state), actions, start, dispose, $, node, icon, button, titled, setTooltip, clean, time, isMotionReduced, createEqualizerIcon, paintRange, paintDuration, syncVolumeReadout, cover, coverUrl, isSafeCoverUrl, coverReference, releaseCovers, clearContent, scrollTrackIntoView, browseTrackKey, getBrowseScroll, restoreBrowseScroll, configureRoving, retryVisibleArtwork, empty, notify, tryInvoke, invoke, importMusic, importM3U8, refreshLibrary, openQualityView, albumKey, leaveLab, playlistOrderSignature, openContextMenu, closeContextMenu, attachSlidingPill, syncSlidingPills, createGlassSelect, syncFooterAudioTooltip, closeOrderMenu: () => popovers.closeAll(false), libraryWritable, markLibraryWrite, tracks: () => readonly(tracks()), playlists: () => readonly(playlists()), roots: () => readonly(libraryStore.snapshot().roots || []), getTrack: id => readonly(libraryStore.getTrack(id)), localAvailable, playRequest, commandTransport, consumeTrackDirection, seekPlayer, cancelSeekPreview, isPlaybackPending: () => !!pendingRow || transportPending > 0, render, updatePlayer, applyLibrary, applySettings, openDetail, setView, selectSource, openDialog, closeDialog});
   }
   (window.StillModules ||= []).push({name: 'app', create: createApp});
 })();

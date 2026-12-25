@@ -6,6 +6,7 @@ const channels = new Set([
   'desktop:status', 'desktop:sleepTimer:set', 'desktop:sleepTimer:cancel',
   'source:status', 'backend:retry',
   'library:list', 'library:quality', 'library:requestCovers', 'library:import', 'library:refresh', 'library:remove', 'library:reveal',
+  'library:watchStatus', 'library:relocatePreview', 'library:relocateApply', 'edition:listOverrides', 'edition:updateOverride',
   'playlist:importM3U8', 'playlist:exportM3U8', 'playlist:create', 'playlist:rename', 'playlist:delete', 'playlist:addTracks', 'playlist:removeItem', 'playlist:moveItem',
   'player:resumeBookmark', 'player:endLatch',
   'player:state', 'player:context', 'player:spectrum', 'player:play', 'player:toggle', 'player:pause', 'player:stop', 'player:next', 'player:previous', 'player:seek', 'player:volume', 'player:order',

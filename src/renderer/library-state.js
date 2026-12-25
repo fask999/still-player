@@ -5,7 +5,9 @@
   const integer = value => Number.isSafeInteger(value) && value >= 0;
   const validId = value => typeof value === 'string' && value.length > 0;
   const record = value => value && typeof value === 'object' && !Array.isArray(value);
-  const visibleFields = ['title', 'artist', 'album', 'albumArtist', 'duration', 'discNumber', 'trackNumber', 'year', 'valid', 'supported', 'path', 'subsong', 'editionKey', 'editionAmbiguous', 'coverWidth', 'coverHeight'];
+  const visibleFields = ['title', 'artist', 'album', 'albumArtist', 'duration', 'discNumber', 'trackNumber', 'year', 'valid', 'supported', 'path', 'subsong', 'assetId', 'autoEditionKey', 'editionKey', 'editionShortLabel', 'editionOrphan', 'editionAmbiguous', 'work', 'movementName', 'movementNumber', 'movementTotal', 'workComposer', 'coverWidth', 'coverHeight'];
+  const validRoot = item => record(item) && validId(item.rootRef) && item.rootRef.trim().length > 0 && typeof item.label === 'string' && item.label.trim().length > 0;
+  const copyRoots = list => list.map(item => ({...item}));
   function cursor(value) { return record(value) && validId(value.streamId) && value.streamId.length <= 128 && integer(value.sequence) ? {streamId: value.streamId, sequence: value.sequence} : null; }
   function eventIdentity(value) {
     if (typeof value !== 'string') return null;
@@ -14,7 +16,7 @@
     const sequence = Number(parts[2]); return integer(sequence) ? {source: parts[0], streamId: parts[1], sequence} : null;
   }
   function createLibraryState({fetchSnapshot, onChange = () => {}, onError = () => {}, maxBuffered = 64} = {}) {
-    let value = {tracks: [], playlists: [], folders: []}, initialized = false, byId = new Map(), positions = new Map();
+    let value = {tracks: [], playlists: [], folders: [], roots: []}, initialized = false, byId = new Map(), positions = new Map();
     let cursors = {library: null, metadata: null}, rejected = {library: null, metadata: null}, pending = [], syncing = null, needsSync = false, disposed = false, installFailure = null;
     const revision = () => integer(value.revision) ? value.revision : null;
     const copyLists = lists => lists.map(list => ({
@@ -46,10 +48,10 @@
       }
       if (initialized && !authoritative && sources.some(source => cursors[source] && nextCursors[source] && cursors[source].streamId !== nextCursors[source].streamId)) { installFailure = 'stream'; return false; }
       byId = nextById; positions = nextPositions;
-      value = {...snapshot, tracks: nextTracks, playlists: copyLists(snapshot.playlists), folders: Array.isArray(snapshot.folders) ? [...snapshot.folders] : [], ...(record(snapshot.status) ? {status: {...snapshot.status}} : {})};
+      value = {...snapshot, tracks: nextTracks, playlists: copyLists(snapshot.playlists), folders: Array.isArray(snapshot.folders) ? [...snapshot.folders] : [], roots: Array.isArray(snapshot.roots) ? copyRoots(snapshot.roots) : [], ...(record(snapshot.status) ? {status: {...snapshot.status}} : {})};
       cursors = nextCursors; value.eventCursors = Object.fromEntries(sources.filter(source => cursors[source]).map(source => [source, {...cursors[source]}]));
       initialized = true; installFailure = null;
-      publish({full: true, structural: true, changedTrackIds: allIds, coverTrackIds: allIds, playlistsChanged: true, statusChanged: true});
+      publish({full: true, structural: true, changedTrackIds: allIds, coverTrackIds: allIds, playlistsChanged: true, rootsChanged: true, statusChanged: true});
       return true;
     }
     function buffered(event) {
@@ -101,10 +103,10 @@
       const upserts = delta.tracks, removed = delta.removedTrackIds;
       const sameRevision = delta.revision === delta.baseRevision;
       if (!Array.isArray(upserts) || !upserts.every(track => record(track) && validId(track.id)) || new Set(upserts.map(track => track.id)).size !== upserts.length || !Array.isArray(removed) || !removed.every(validId) || new Set(removed).size !== removed.length) { requestSync(); return false; }
-      if (sameRevision && (removed.length || delta.trackIds !== undefined || delta.playlists !== undefined || delta.folders !== undefined || upserts.some(track => !byId.has(track.id)))) { requestSync(); return false; }
+      if (sameRevision && (removed.length || delta.trackIds !== undefined || delta.playlists !== undefined || delta.folders !== undefined || delta.roots !== undefined || upserts.some(track => !byId.has(track.id)))) { requestSync(); return false; }
       const membershipChanged = removed.length > 0 || upserts.some(track => !byId.has(track.id));
       if (membershipChanged && !Array.isArray(delta.trackIds)) { requestSync(); return false; }
-      if ((delta.playlists !== undefined && !Array.isArray(delta.playlists)) || (delta.folders !== undefined && !Array.isArray(delta.folders)) || (delta.status !== undefined && !record(delta.status))) { requestSync(); return false; }
+      if ((delta.playlists !== undefined && !Array.isArray(delta.playlists)) || (delta.folders !== undefined && !Array.isArray(delta.folders)) || (delta.roots !== undefined && (!Array.isArray(delta.roots) || !delta.roots.every(validRoot))) || (delta.status !== undefined && !record(delta.status))) { requestSync(); return false; }
       let nextMap = byId, ordered = null;
       if (delta.trackIds !== undefined) {
         if (!Array.isArray(delta.trackIds) || !delta.trackIds.every(validId) || new Set(delta.trackIds).size !== delta.trackIds.length) { requestSync(); return false; }
@@ -127,8 +129,8 @@
       current.sequence = sequence;
       const statusChanged = delta.status !== undefined && ['status', 'readOnly', 'recovered', 'backupPath', 'message'].some(field => value.status?.[field] !== delta.status[field]);
       value = {...value, tracks: nextTracks, revision: delta.revision, eventCursors: {...value.eventCursors, [source]: {...current}},
-        ...(delta.playlists !== undefined ? {playlists: copyLists(delta.playlists)} : {}), ...(delta.folders !== undefined ? {folders: [...delta.folders]} : {}), ...(delta.status !== undefined ? {status: {...delta.status}} : {})};
-      publish({full: false, structural, changedTrackIds, coverTrackIds, playlistsChanged: delta.playlists !== undefined, foldersChanged: delta.folders !== undefined, statusChanged});
+        ...(delta.playlists !== undefined ? {playlists: copyLists(delta.playlists)} : {}), ...(delta.folders !== undefined ? {folders: [...delta.folders]} : {}), ...(delta.roots !== undefined ? {roots: copyRoots(delta.roots)} : {}), ...(delta.status !== undefined ? {status: {...delta.status}} : {})};
+      publish({full: false, structural, changedTrackIds, coverTrackIds, playlistsChanged: delta.playlists !== undefined, foldersChanged: delta.folders !== undefined, rootsChanged: delta.roots !== undefined, statusChanged});
       return true;
     }
     function playbackPayload(payload, playlistId) {

@@ -1,9 +1,8 @@
 'use strict';
 
 const fs = require('node:fs/promises');
-const path = require('node:path');
-const {createHash, randomUUID} = require('node:crypto');
-const {createMediaFileReader} = require('./media-file-safety');
+const {createHash} = require('node:crypto');
+const {createLibraryStorage} = require('./library-storage');
 const {errorWith} = require('./transport-primitives');
 
 const hash = fields => createHash('sha256').update(JSON.stringify(fields)).digest('hex');
@@ -30,45 +29,57 @@ function bookmarkStart(row, track, segment) {
   return start;
 }
 
-function createResumeBookmark({dataDir, persistUIState, now = Date.now, onError = () => {}}) {
-  const file = path.join(dataDir, 'resume-bookmark.json');
+function createResumeBookmark({dataDir, persistUIState, fileSystem = fs, now = Date.now, onError = () => {}}) {
+  const storage = createLibraryStorage({dataDir, fileSystem, filename: 'resume-bookmark.json', maxBytes: 128 * 1024});
   let disabled = persistUIState !== true || process.env.STILL_SMOKE_TEST === '1';
   let loaded = false, saved = null, revision = 0, nextProgress = null;
+  let uncertainReplacement = null, confirmedMigration = null;
   let pending = Promise.resolve();
   async function load() {
     if (loaded || disabled) return;
+    // Only a completed read can establish absence. A failed open (even ENOENT)
+    // aborts this queue item and the next item must retry the read.
+    const bytes = await storage.readDatabase();
     loaded = true;
+    if (bytes === null) return;
     try {
-      const {bytes} = await createMediaFileReader().read(file, {maxBytes: 128 * 1024});
       const row = JSON.parse(bytes.toString('utf8'));
       if (!valid(row)) throw changed();
       saved = row; revision = row.revision;
-    } catch (error) {
-      if (error.code !== 'ENOENT') {disabled = true; onError('STILL_BOOKMARK_INVALID');}
+    } catch {
+      disabled = true;
+      onError('STILL_BOOKMARK_INVALID');
     }
   }
   // Storage failures never interrupt a transport command or prevent release.
   function enqueue(task) {
     if (disabled) return Promise.resolve();
-    pending = pending.then(load).then(() => disabled ? undefined : task()).catch(() => onError('STILL_BOOKMARK_WRITE_FAILED'));
+    pending = pending.then(load).then(async () => {
+      if (uncertainReplacement) {
+        const {replacement, row} = uncertainReplacement;
+        await storage.verifyReplacement(replacement, {durable: true});
+        saved = row; revision = row.revision;
+        confirmedMigration = row._libraryMigration;
+        uncertainReplacement = null;
+      }
+      if (!disabled) return task();
+    }).catch(() => {onError('STILL_BOOKMARK_WRITE_FAILED');});
     return pending;
   }
   async function commit(row) {
-    const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
-    let handle;
     try {
-      handle = await fs.open(temp, 'wx');
-      await handle.writeFile(JSON.stringify(row) + '\n');
-      await handle.sync(); await handle.close(); handle = null;
-      await fs.rename(temp, file);
-      saved = row; revision = row.revision;
-    } finally {await handle?.close().catch(() => {}); await fs.unlink(temp).catch(() => {});}
+      await storage.writeDatabase(row, {verify: true});
+    } catch (error) {
+      if (error.replacement) uncertainReplacement = {row, replacement: error.replacement};
+      throw error;
+    }
+    saved = row; revision = row.revision;
   }
   function clear(matches = () => true) {
     return enqueue(async () => {
       if (!saved || !matches(saved.trackId)) return;
+      await storage.deleteDatabase();
       saved = null;
-      await fs.rm(file, {force: true});
     });
   }
   function observe({source, state, track, segment, position, duration}, reason = 'progress') {
@@ -92,18 +103,41 @@ function createResumeBookmark({dataDir, persistUIState, now = Date.now, onError 
   async function resolve(library, expectedRevision) {
     await enqueue(() => {});
     const row = saved;
-    if (!row || disabled || (expectedRevision !== undefined && expectedRevision !== row.revision)) throw changed();
+    if (!row || disabled || uncertainReplacement || (expectedRevision !== undefined && expectedRevision !== row.revision)) throw changed();
     const track = await library.getTrack(row.trackId);
     if (!track || track.valid === false || track.supported === false) throw changed();
     const segment = await library.resolveGStreamerLocation({path: track.path, subsong: track.subsong ?? 0});
-    if (saved !== row) throw changed();
+    if (saved !== row || uncertainReplacement) throw changed();
     bookmarkStart(row, track, segment);
     return {track, row};
   }
   return {
     observe, clear, resolve, drain: () => pending,
+    async migrationSnapshot() {
+      const result = await enqueue(() => saved ? {state: 'ready', bookmark: {...saved}} : {state: 'none', bookmark: null});
+      return result ?? {state: disabled ? 'disabled' : 'unknown', bookmark: null};
+    },
+    async migrate(record, library) {
+      const result = await enqueue(async () => {
+        if (saved?._libraryMigration === record.id) {
+          const migrated = confirmedMigration === record.id;
+          if (migrated) confirmedMigration = null;
+          return {done: true, migrated};
+        }
+        if (!saved || saved.revision !== record.old.revision ||
+            ['trackId', 'subsong', 'identityHash', 'rangeHash', 'positionMs'].some(key => saved[key] !== record.old[key])) return {done: true, migrated: false};
+        const target = await library.verifyBookmarkMigration(record);
+        const {track, segment} = target;
+        const row = {...saved, ...hashes(track, segment), revision: revision + 1, trackId: track.id,
+          subsong: track.subsong, _libraryMigration: record.id};
+        bookmarkStart(row, track, segment);
+        await commit(row);
+        return {done: true, migrated: true};
+      });
+      return result ?? {done: false, migrated: false};
+    },
     deferProgress() {nextProgress = now() + 30000;},
-    check(row) {if (row !== saved || disabled) throw changed();},
+    check(row) {if (row !== saved || disabled || uncertainReplacement) throw changed();},
     async view(library) {
       try {
         const {track, row} = await resolve(library);

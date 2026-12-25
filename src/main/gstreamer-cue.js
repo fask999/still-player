@@ -6,6 +6,7 @@ const path = require('node:path');
 const {createCueReader, cueTracks, decodeCue, localMediaPath, parseCue, CUE_LIMITS} = require('./cue-import');
 const {readFlacCuesheet} = require('./flac-cuesheet');
 const {createMediaFileReader, isWithin, normalized} = require('./media-file-safety');
+const {workTags} = require('./edition');
 
 const CUE_REVALIDATION = 'STILL_CUE_PLAYBACK_REVALIDATION_REQUIRED';
 const ALLOCATION_LIMIT = 16 * 1024 * 1024;
@@ -64,7 +65,8 @@ function cueMetadata(prepared, track, sourceDuration) {
   const duration = Number.isFinite(end) && end > startNs / NS_PER_SECOND ? end - startNs / NS_PER_SECOND : undefined;
   return {title: metadata.TITLE || `Track ${String(number).padStart(2, '0')}`, artist: metadata.PERFORMER || album.PERFORMER,
     album: album.TITLE, albumArtist: album.PERFORMER, genre: metadata.GENRE || album.GENRE, year: metadata.DATE || album.DATE,
-    discNumber: metadata.DISCNUMBER || album.DISCNUMBER, trackNumber: number, duration};
+    discNumber: metadata.DISCNUMBER || album.DISCNUMBER, trackNumber: number, duration,
+    ...(metadata.workTags ? workTags({cue: metadata.workTags}) : {})};
 }
 
 function textCueMetadata(metadata) {

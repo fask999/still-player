@@ -11,7 +11,8 @@
   const offsetWrites = new Map(), settingsSections = new Map();
   let cachedLocalOutputLabel = '';
   let lastSourceOutputName = '';
-  let volumeLimitHintTimer = null, resumePending = false, bookmarkRendered = false;
+  let volumeLimitHintTimer = null, resumePending = false, bookmarkRendered = false, relocateSession = null;
+  let bookmarkWatermark = 0, bookmarkLibRev = -1, bookmarkSuppressed = false, pendingBookmark = null;
   const lifecycleController = typeof AbortController === 'function' ? new AbortController() : null;
   const listenerOptions = lifecycleController ? {signal: lifecycleController.signal} : undefined;
   const passiveListenerOptions = lifecycleController ? {passive: true, signal: lifecycleController.signal} : {passive: true};
@@ -39,7 +40,31 @@
     const value = Math.max(0, anchorPosition + elapsed), duration = Number(player?.duration);
     return Number.isFinite(duration) && duration > 0 ? Math.min(value, duration) : value;
   }
-  function setDialog(title, body, options = {}) { lyricDialogTrack = null; dialogRevision++; openDialog(title, body, options); return dialogRevision; }
+  function makeRequestId() {
+    if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
+    return `rel-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+  function cancelRelocatePreview() {
+    const session = relocateSession;
+    relocateSession = null;
+    if (!session || session.submitting || !session.requestId) return;
+    session.cancelled = true;
+    session.loadGeneration = (session.loadGeneration || 0) + 1;
+    void invoke('library:relocatePreview', {action: 'cancel', requestId: session.requestId}, {quiet: true});
+  }
+  async function refreshLibrarySnapshot() {
+    const fresh = await invoke('library:list', {}, {quiet: true});
+    if (fresh) updateLibrary(fresh);
+    return fresh;
+  }
+  function normalizeShortLabel(raw) {
+    if (typeof raw !== 'string') return {ok: false, error: '短标签格式无效。'};
+    if (/[\p{Cc}\p{Cf}]/u.test(raw)) return {ok: false, error: '短标签不能包含控制字符。'};
+    const value = raw.normalize('NFC').replace(/\s+/gu, ' ').trim();
+    if ([...value].length > 32) return {ok: false, error: '短标签最多 32 个字符。'};
+    return {ok: true, value};
+  }
+  function setDialog(title, body, options = {}) { cancelRelocatePreview(); lyricDialogTrack = null; dialogRevision++; openDialog(title, body, options); return dialogRevision; }
   const settingsBackOptions = () => $('dialog').open && $('dialogTitle').textContent === '音频与设置' ? {onBack: () => showAudioSettings(activeSettingsTab)} : {};
   function paragraph(text, className = 'dialog-note') { return node('p', className, text); }
   function section(title, ...children) { const wrap = node('section', 'dialog-section'); wrap.append(node('h3', '', title), ...children); return wrap; }
@@ -51,9 +76,10 @@
   function writeAction(text, callback, iconName, disabled = false) { return app.markLibraryWrite(action(text, callback, iconName, disabled), disabled); }
   function writeButton(...args) { return app.markLibraryWrite(button(...args)); }
   function updateLibrary(result) { if (result) app.applyLibrary(result); }
-  function resetDialog() { lyricDialogTrack = null; syncDialogTiming = null; dialogRevision++; searchRevision++; closeDialog(); }
+  function resetDialog() { cancelRelocatePreview(); lyricDialogTrack = null; syncDialogTiming = null; dialogRevision++; searchRevision++; closeDialog(); }
   $('dialog').addEventListener('close', () => {
     if ($('dialog').open) return;
+    cancelRelocatePreview();
     lyricDialogTrack = null; syncDialogTiming = null; dialogRevision++; searchRevision++;
     stashSettingsControls();
   }, listenerOptions);
@@ -167,9 +193,13 @@
           extensions.hifiLab?.assignTrackSample?.('b', track);
         }
       },
+      ...(typeof track?.assetId === 'string' && track.assetId ? [{
+        label: '管理版本分组…', icon: 'album', dividerBefore: true,
+        run: () => openEditionManagerDialog({tracks: [track]})
+      }] : []),
       {
         label: '在文件夹中显示', icon: 'folder',
-        disabled: !hasTrackId || track.valid === false, dividerBefore: true,
+        disabled: !hasTrackId || track.valid === false, dividerBefore: !(typeof track?.assetId === 'string' && track.assetId),
         run: async () => { await invoke('library:reveal', {id: track.id}); }
       },
       {
@@ -271,13 +301,630 @@
   }
   function formatEditionDisplay(tracksOrTrack) {
     const list = Array.isArray(tracksOrTrack) ? tracksOrTrack : [tracksOrTrack];
+    let shortLabel = '', autoText = '';
     for (const item of list) {
-      const ed = item?.editionDisplay;
-      if (!ed || typeof ed !== 'object') continue;
-      const parts = [ed.label, ed.country, ed.catalogNumber].map(v => clean(v, '')).filter(Boolean);
-      if (parts.length) return parts.join(' · ');
+      if (!shortLabel && typeof item?.editionShortLabel === 'string' && item.editionShortLabel.trim()) {
+        shortLabel = clean(item.editionShortLabel, '');
+      }
+      if (!autoText) {
+        const ed = item?.editionDisplay;
+        if (ed && typeof ed === 'object') {
+          const parts = [ed.label, ed.country, ed.catalogNumber].map(v => clean(v, '')).filter(Boolean);
+          if (parts.length) autoText = parts.join(' · ');
+        }
+      }
+      if (shortLabel && autoText) break;
     }
-    return '';
+    if (shortLabel && autoText && shortLabel !== autoText) return `${shortLabel} · ${autoText}`;
+    return shortLabel || autoText;
+  }
+  function workGroupKey(track) {
+    const work = typeof track?.work === 'string' ? track.work.trim() : '';
+    const editionKey = typeof track?.editionKey === 'string' ? track.editionKey : '';
+    if (!work || !editionKey) return '';
+    const composer = typeof track?.workComposer === 'string' && track.workComposer.trim() ? track.workComposer.trim() : null;
+    return JSON.stringify([editionKey, work, composer]);
+  }
+  function buildWorkHeaderNode(track, count) {
+    const header = node('div', 'work-divider');
+    header.setAttribute('role', 'presentation');
+    header.append(node('span', 'work-divider-title', track.work.trim()));
+    const composer = typeof track?.workComposer === 'string' && track.workComposer.trim() ? track.workComposer.trim() : '';
+    const total = Number.isSafeInteger(track?.movementTotal) && track.movementTotal > 0 ? track.movementTotal : 0;
+    const meta = [composer, count > 1 ? `${count} 乐章` : (total ? `${total} 乐章` : '')].filter(Boolean).join(' · ');
+    if (meta) header.append(node('span', 'work-divider-meta', meta));
+    return header;
+  }
+  function createWorkHeader(entries, index, prevKey = '') {
+    const track = entries?.[index]?.track;
+    const key = workGroupKey(track);
+    if (!key) return {key: '', node: null};
+    if (key === prevKey) return {key, node: null};
+    let count = 1;
+    for (let i = index + 1; i < entries.length; i++) {
+      if (workGroupKey(entries[i]?.track) !== key) break;
+      count++;
+    }
+    return {key, node: buildWorkHeaderNode(track, count)};
+  }
+  function createVirtualWorkLayout(entries, {headerHeight = 36} = {}) {
+    const list = Array.isArray(entries) ? entries : [];
+    const n = list.length;
+    if (!n) return null;
+    const safeH = (value, fallback) => Number.isFinite(value) && value > 0 ? value : fallback;
+    const headerCountBefore = new Int32Array(n + 1);
+    const headerIndexByTrack = new Map();
+    const runs = new Map();
+    let prevKey = '';
+    for (let i = 0; i < n; i++) {
+      headerCountBefore[i] = runs.size;
+      const track = list[i]?.track;
+      const key = workGroupKey(track);
+      if (key && key !== prevKey) {
+        let count = 1;
+        for (let j = i + 1; j < n; j++) {
+          if (workGroupKey(list[j]?.track) !== key) break;
+          count++;
+        }
+        headerIndexByTrack.set(i, runs.size);
+        runs.set(i, {track, count});
+      }
+      prevKey = key;
+    }
+    headerCountBefore[n] = runs.size;
+    const H = runs.size;
+    if (!H) return null;
+    const defaultHdrH = safeH(headerHeight, 36);
+    const headerHeights = new Float64Array(H);
+    headerHeights.fill(defaultHdrH);
+    const headerPrefix = new Float64Array(H + 1);
+    let layoutRevision = 0;
+    const rebuildPrefix = () => {
+      headerPrefix[0] = 0;
+      for (let k = 0; k < H; k++) headerPrefix[k + 1] = headerPrefix[k] + headerHeights[k];
+    };
+    rebuildPrefix();
+    const slotTop = (index, rowH) => {
+      const r = safeH(rowH, 56);
+      const clamped = Math.max(0, Math.min(n, index));
+      return headerPrefix[headerCountBefore[clamped]] + clamped * r;
+    };
+    const rowTop = (index, rowH) => {
+      const r = safeH(rowH, 56);
+      const clamped = Math.max(0, Math.min(n - 1, index));
+      return headerPrefix[headerCountBefore[clamped + 1]] + clamped * r;
+    };
+    const totalHeight = rowH => slotTop(n, rowH);
+    const spacerHeights = (start, end, rowH) => {
+      const total = totalHeight(rowH);
+      return [Math.max(0, slotTop(start, rowH)), Math.max(0, total - slotTop(end, rowH))];
+    };
+    const rangeFor = (relTop, relBottom, rowH) => {
+      const r = safeH(rowH, 56);
+      const top = Math.max(0, Number(relTop) || 0);
+      const bottom = Math.max(top, Number(relBottom) || 0);
+      let lo = 0, hi = n - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (headerPrefix[headerCountBefore[mid + 1]] + (mid + 1) * r > top) hi = mid;
+        else lo = mid + 1;
+      }
+      const visibleStart = lo;
+      let elo = visibleStart + 1, ehi = n;
+      while (elo < ehi) {
+        const mid = (elo + ehi) >> 1;
+        if (headerPrefix[headerCountBefore[mid]] + mid * r >= bottom) ehi = mid;
+        else elo = mid + 1;
+      }
+      return [visibleStart, elo];
+    };
+    const createHeader = index => {
+      const run = runs.get(index);
+      return run ? buildWorkHeaderNode(run.track, run.count) : null;
+    };
+    const readHeaderHeight = el => {
+      const rectH = el?.getBoundingClientRect?.().height;
+      return Number.isFinite(rectH) && rectH > 0 ? rectH : NaN;
+    };
+    const measureHeader = (el, trackIndex) => {
+      const idx = headerIndexByTrack.get(trackIndex);
+      if (!el || idx === undefined) return false;
+      const rectH = readHeaderHeight(el);
+      if (!Number.isFinite(rectH) || Math.abs(rectH - headerHeights[idx]) <= 0.5) return false;
+      headerHeights[idx] = rectH;
+      rebuildPrefix();
+      layoutRevision++;
+      return true;
+    };
+    const measureHeaders = mountedHeaders => {
+      if (!mountedHeaders) return false;
+      let changed = false;
+      for (const [trackIndex, el] of mountedHeaders) {
+        const idx = headerIndexByTrack.get(trackIndex);
+        if (idx === undefined) continue;
+        const rectH = readHeaderHeight(el);
+        if (Number.isFinite(rectH) && Math.abs(rectH - headerHeights[idx]) > 0.5) {
+          headerHeights[idx] = rectH;
+          changed = true;
+        }
+      }
+      if (changed) {
+        rebuildPrefix();
+        layoutRevision++;
+      }
+      return changed;
+    };
+    return {
+      get headerHeight() { return H ? headerPrefix[H] / H : defaultHdrH; },
+      get layoutRevision() { return layoutRevision; },
+      hasHeader: index => runs.has(index),
+      slotTop,
+      rowTop,
+      totalHeight,
+      spacerHeights,
+      rangeFor,
+      createHeader,
+      measureHeader,
+      measureHeaders,
+      resetHeaderHeight() { headerHeights.fill(defaultHdrH); rebuildPrefix(); layoutRevision++; }
+    };
+  }
+  async function applyEditionMutation(payload, owner, onMutated) {
+    const res = await app.tryInvoke('edition:updateOverride', payload, {quiet: true});
+    if (!res.ok) {
+      if (res.code === 'ERR_STILL_REVISION') {
+        await refreshLibrarySnapshot();
+        notify('曲库版本已变化，已刷新，请重试。', {tone: 'error'});
+      } else if (!res.canceled) {
+        notify(res.error || '版本分组操作失败，请重试。', {tone: 'error'});
+      }
+      return false;
+    }
+    const value = res.value;
+    if (value?.invalidated === true) await refreshLibrarySnapshot();
+    else if (value?.kind === 'library-delta') updateLibrary(value);
+    else if (value) await refreshLibrarySnapshot();
+    if (owner === dialogRevision) await onMutated?.();
+    return true;
+  }
+  async function openEditionManagerDialog({tracks = [], title = '', onDone = null} = {}) {
+    const assetIds = [...new Set((Array.isArray(tracks) ? tracks : []).filter(t => typeof t?.assetId === 'string' && t.assetId).map(t => t.assetId))];
+    const body = node('div', 'edition-dialog');
+    const owner = setDialog('管理版本分组', body);
+    const current = () => owner === dialogRevision && $('dialog').open && $('dialogBody').contains(body);
+    let listRevision = state.library?.revision ?? 0;
+    let items = [];
+    let nextCursor = null;
+    let loading = false;
+
+    async function fetchOverrides({cursor = null, append = false} = {}) {
+      if (loading) return;
+      loading = true;
+      const res = await app.tryInvoke('edition:listOverrides', cursor ? {cursor, limit: 50} : {limit: 50}, {quiet: true});
+      loading = false;
+      if (!current()) return;
+      if (!res.ok) {
+        if (res.code === 'ERR_STILL_REVISION') {
+          await refreshLibrarySnapshot();
+          if (current()) notify('曲库版本已变化，已刷新列表。', {tone: 'error'});
+        } else if (!res.canceled) {
+          notify(res.error || '无法读取版本分组列表。', {tone: 'error'});
+        }
+        renderManager();
+        return;
+      }
+      const data = res.value || {};
+      if (Number.isSafeInteger(data.revision)) listRevision = data.revision;
+      const pageItems = Array.isArray(data.items) ? data.items : [];
+      items = append ? [...items, ...pageItems] : pageItems;
+      nextCursor = typeof data.nextCursor === 'string' && data.nextCursor ? data.nextCursor : null;
+      renderManager();
+    }
+
+    async function runMutation(payload) {
+      const ok = await applyEditionMutation(payload, owner, async () => {
+        onDone?.();
+        await fetchOverrides({append: false});
+      });
+      if (!ok && current()) await fetchOverrides({append: false});
+    }
+
+    function renderManager() {
+      if (!current()) return;
+      body.replaceChildren();
+      const writable = app.libraryWritable();
+      const rev = Number.isSafeInteger(listRevision) ? listRevision : (state.library?.revision ?? 0);
+      if (assetIds.length > 0) {
+        const selectedSec = section(title ? `所选曲目 · ${clean(title, '')}` : `所选 ${assetIds.length} 首曲目`);
+        const labelRow = node('div', 'dialog-row');
+        const labelInput = node('input');
+        labelInput.type = 'text';
+        labelInput.maxLength = 32;
+        labelInput.placeholder = '新版本短标签（可选，最多 32 字）';
+        labelInput.setAttribute('aria-label', '新版本短标签');
+        labelInput.disabled = !writable;
+        const splitBtn = writeButton('拆分为新版本', 'button primary', () => {
+          const parsed = normalizeShortLabel(labelInput.value);
+          if (!parsed.ok) { notify(parsed.error, {tone: 'error'}); labelInput.focus?.(); return; }
+          const payload = {action: 'split', expectedRevision: rev, assetIds, ...(parsed.value ? {shortLabel: parsed.value} : {})};
+          return runMutation(payload);
+        });
+        labelRow.append(labelInput, splitBtn);
+        selectedSec.append(labelRow);
+        if (items.length > 0) {
+          const mergeRow = node('div', 'dialog-row');
+          const targetSelect = node('select');
+          targetSelect.setAttribute('aria-label', '目标手动版本');
+          targetSelect.disabled = !writable;
+          for (const g of items) {
+            const opt = node('option', '', `${clean(g.shortLabel, '未命名版本')} (${g.memberCount ?? 0} 首)`);
+            opt.value = g.editionId;
+            targetSelect.append(opt);
+          }
+          targetSelect.value = items[0].editionId;
+          const mergeBtn = writeButton('合并到所选版本', 'button', () => {
+            if (!targetSelect.value) return;
+            return runMutation({action: 'merge', expectedRevision: rev, assetIds, editionId: targetSelect.value});
+          });
+          mergeRow.append(targetSelect, mergeBtn);
+          selectedSec.append(mergeRow);
+        }
+        const restoreRow = node('div', 'edition-actions');
+        restoreRow.append(writeButton('恢复自动归类', 'button', () => runMutation({action: 'restore-auto', expectedRevision: rev, assetIds})));
+        selectedSec.append(restoreRow);
+        body.append(selectedSec);
+      } else {
+        body.append(paragraph('可在专辑或曲目右键菜单中选择曲目，以拆分、合并或恢复自动归类。'));
+      }
+
+      const listSec = section('已有手动版本分组');
+      if (!items.length) {
+        listSec.append(paragraph('暂无手动版本分组。'));
+      } else {
+        const listEl = node('div', 'edition-list');
+        for (const item of items) {
+          const row = node('div', 'edition-item');
+          const meta = node('div', 'edition-meta');
+          const orphanText = item.orphanCount > 0 ? ` · 失联 ${item.orphanCount} 首` : '';
+          meta.append(node('strong', '', clean(item.shortLabel, '未命名版本')), node('small', '', `成员 ${item.memberCount ?? 0} 首${orphanText}`));
+          const renameRow = node('div', 'dialog-row');
+          const renameInput = node('input');
+          renameInput.type = 'text';
+          renameInput.maxLength = 32;
+          renameInput.value = item.shortLabel || '';
+          renameInput.placeholder = '短标签（留空可清除）';
+          renameInput.setAttribute('aria-label', `重命名版本 ${clean(item.shortLabel, '未命名版本')}`);
+          renameInput.disabled = !writable;
+          const renameBtn = writeButton('重命名', 'button', () => {
+            const parsed = normalizeShortLabel(renameInput.value);
+            if (!parsed.ok) { notify(parsed.error, {tone: 'error'}); renameInput.focus?.(); return; }
+            return runMutation({action: 'rename', expectedRevision: rev, editionId: item.editionId, shortLabel: parsed.value});
+          });
+          renameRow.append(renameInput, renameBtn);
+          row.append(meta, renameRow);
+          listEl.append(row);
+        }
+        listSec.append(listEl);
+        if (nextCursor) {
+          listSec.append(button('加载更多', 'button', () => fetchOverrides({cursor: nextCursor, append: true})));
+        }
+      }
+      body.append(listSec);
+    }
+
+    body.append(paragraph('正在读取版本分组…'));
+    await fetchOverrides({append: false});
+  }
+  function openRelocateDialog() {
+    const roots = Array.isArray(app.roots?.()) ? app.roots() : (Array.isArray(state.library?.roots) ? state.library.roots : []);
+    if (!app.libraryWritable()) { notify('当前为只读状态，不能迁移曲库目录。'); return; }
+    if (!roots.length) { notify('当前没有可迁移的已授权目录。'); return; }
+    const body = node('div', 'relocate-dialog');
+    const owner = setDialog('迁移曲库目录', body);
+    const current = () => owner === dialogRevision && $('dialog').open && $('dialogBody').contains(body);
+    let selectedRootRef = roots[0].rootRef;
+    const choicesMap = new Map();
+
+    function ensureChoice(item) {
+      if (!choicesMap.has(item.candidateId)) {
+        choicesMap.set(item.candidateId, {proofLevel: item.proofLevel, checked: item.proofLevel === 'verified'});
+      }
+      return choicesMap.get(item.candidateId);
+    }
+    function isActiveSession(session) {
+      return current() && relocateSession === session && !session.cancelled && !session.submitting;
+    }
+    function syncSessionCounts(session, data) {
+      if (Number.isSafeInteger(data?.sourceTrackCount) && data.sourceTrackCount >= 0) session.sourceTrackCount = data.sourceTrackCount;
+      if (Number.isSafeInteger(data?.unmatchedSourceCount) && data.unmatchedSourceCount >= 0) session.unmatchedSourceCount = data.unmatchedSourceCount;
+    }
+    function computeStats(session) {
+      let verified = 0, manual = 0;
+      const candidateTrackIds = new Set();
+      const selectedTrackIds = new Set();
+      for (const item of session.items) {
+        if (item.proofLevel === 'manual') manual++;
+        else verified++;
+        const tid = typeof item.trackId === 'string' && item.trackId ? item.trackId : item.candidateId;
+        candidateTrackIds.add(tid);
+        if (ensureChoice(item).checked) selectedTrackIds.add(tid);
+      }
+      const hasSourceTotal = Number.isSafeInteger(session.sourceTrackCount) && session.sourceTrackCount >= 0;
+      const hasUnmatched = Number.isSafeInteger(session.unmatchedSourceCount) && session.unmatchedSourceCount >= 0;
+      const unmatchedCount = hasUnmatched
+        ? session.unmatchedSourceCount
+        : (hasSourceTotal ? Math.max(0, session.sourceTrackCount - candidateTrackIds.size) : 0);
+      const sourceTrackCount = hasSourceTotal ? session.sourceTrackCount : (candidateTrackIds.size + unmatchedCount);
+      const projectedUnresolved = hasSourceTotal
+        ? Math.max(0, sourceTrackCount - selectedTrackIds.size)
+        : Math.max(0, candidateTrackIds.size - selectedTrackIds.size + unmatchedCount);
+      return {
+        total: session.items.length, verified, manual,
+        selectedTrackCount: selectedTrackIds.size,
+        sourceTrackCount, unmatchedCount, projectedUnresolved,
+        hasSourceMeta: hasSourceTotal || hasUnmatched
+      };
+    }
+    function summaryText(session) {
+      const stats = computeStats(session);
+      const srcPart = stats.hasSourceMeta ? `原目录共 ${stats.sourceTrackCount} 首（无匹配 ${stats.unmatchedCount} 首）· ` : '';
+      if (session.nextCursor !== null) {
+        return `${srcPart}已加载 ${stats.total} 项候选（已验证 ${stats.verified} 项 · 人工匹配 ${stats.manual} 项）· 当前已勾选 ${stats.selectedTrackCount} 项 · 需先加载全部候选后再确认迁移。`;
+      }
+      if (!session.items.length) {
+        if (stats.hasSourceMeta) {
+          return `原目录共 ${stats.sourceTrackCount} 首，其中 ${stats.unmatchedCount} 首无匹配候选将失联 · 预计失联/未迁移 ${stats.projectedUnresolved} 项。`;
+        }
+        return '未找到可迁移的匹配候选，无法确认迁移。';
+      }
+      const unresolvedLabel = stats.hasSourceMeta ? '预计失联/未迁移' : '未选将失联/未迁移';
+      return `${srcPart}总候选 ${stats.total} 项（已验证 ${stats.verified} 项 · 人工匹配 ${stats.manual} 项）· 已勾选迁移 ${stats.selectedTrackCount} 项 · ${unresolvedLabel} ${stats.projectedUnresolved} 项。`;
+    }
+
+    function renderStep1(noteText = '') {
+      if (!current()) return;
+      body.replaceChildren();
+      if (noteText) body.append(paragraph(noteText));
+      const sec = section('选择要迁移的原曲库目录');
+      const row = node('div', 'dialog-row');
+      const lbl = node('label', '', '来源目录');
+      const select = node('select');
+      lbl.htmlFor = 'relocateRootSelect';
+      select.id = lbl.htmlFor;
+      for (const root of roots) {
+        const opt = node('option', '', clean(root.label, '未命名目录'));
+        opt.value = root.rootRef;
+        select.append(opt);
+      }
+      select.value = selectedRootRef;
+      select.addEventListener('change', () => { selectedRootRef = select.value; });
+      row.append(lbl, select);
+      sec.append(row, paragraph('仅使用已授权目录引用，由系统对话框选择新位置并校验内容证明。'));
+      const actions = node('div', 'dialog-actions');
+      actions.append(
+        button('取消', 'button', resetDialog),
+        writeButton('选择新目录并扫描', 'button primary', async () => {
+          const requestId = makeRequestId();
+          const expectedRevision = state.library?.revision ?? 0;
+          const session = {
+            requestId, token: null, revision: expectedRevision,
+            sourceTrackCount: null, unmatchedSourceCount: null,
+            items: [], seenIds: new Set(), nextCursor: null,
+            submitting: false, cancelled: false, loadingMore: false, loadGeneration: 0
+          };
+          relocateSession = session;
+          body.replaceChildren(paragraph('正在选择目录并扫描…'));
+          const res = await app.tryInvoke('library:relocatePreview', {action: 'start', rootRef: selectedRootRef, expectedRevision, requestId}, {quiet: true});
+          if (!current() || session.cancelled) {
+            if (relocateSession === session) relocateSession = null;
+            return;
+          }
+          if (!res.ok) {
+            if (relocateSession === session) relocateSession = null;
+            if (res.code === 'ERR_STILL_REVISION') {
+              await refreshLibrarySnapshot();
+              renderStep1('曲库版本已变化，已刷新，请重新选择目录扫描。');
+            } else if (!res.canceled) {
+              notify(res.error || '无法启动迁移预览。', {tone: 'error'});
+              renderStep1();
+            } else {
+              renderStep1();
+            }
+            return;
+          }
+          if (res.value?.cancelled === true) {
+            if (relocateSession === session) relocateSession = null;
+            renderStep1();
+            return;
+          }
+          const data = res.value || {};
+          session.token = data.token;
+          session.revision = Number.isSafeInteger(data.revision) ? data.revision : expectedRevision;
+          syncSessionCounts(session, data);
+          session.items = [];
+          session.seenIds = new Set();
+          choicesMap.clear();
+          for (const item of Array.isArray(data.items) ? data.items : []) {
+            if (item?.candidateId && session.seenIds.has(item.candidateId)) continue;
+            if (item?.candidateId) session.seenIds.add(item.candidateId);
+            ensureChoice(item);
+            session.items.push(item);
+          }
+          session.nextCursor = typeof data.nextCursor === 'string' && data.nextCursor ? data.nextCursor : null;
+          renderStep2(session);
+        })
+      );
+      sec.append(actions);
+      body.append(sec);
+    }
+
+    async function loadCandidates(session, {all = false} = {}) {
+      if (!isActiveSession(session) || session.loadingMore || session.nextCursor === null) return;
+      session.loadingMore = true;
+      const gen = ++session.loadGeneration;
+      renderStep2(session);
+      const progressEl = body.querySelector('[data-relocate-progress="true"]');
+      try {
+        do {
+          const prevCursor = session.nextCursor;
+          if (progressEl) progressEl.textContent = `正在加载候选（已加载 ${session.items.length} 项）…`;
+          const res = await app.tryInvoke('library:relocatePreview', {action: 'page', token: session.token, cursor: prevCursor, limit: 100}, {quiet: true});
+          if (!isActiveSession(session) || gen !== session.loadGeneration) return;
+          if (!res.ok) {
+            if (relocateSession === session) relocateSession = null;
+            if (res.code === 'ERR_STILL_REVISION') await refreshLibrarySnapshot();
+            if (!res.canceled) notify(res.error || '预览已过期，请重新扫描。', {tone: 'error'});
+            renderStep1();
+            return;
+          }
+          if (res.value?.cancelled === true) {
+            if (relocateSession === session) relocateSession = null;
+            renderStep1();
+            return;
+          }
+          const pageData = res.value || {};
+          syncSessionCounts(session, pageData);
+          const more = Array.isArray(pageData.items) ? pageData.items : [];
+          for (const item of more) {
+            if (item?.candidateId && session.seenIds.has(item.candidateId)) continue;
+            if (item?.candidateId) session.seenIds.add(item.candidateId);
+            ensureChoice(item);
+            session.items.push(item);
+          }
+          const next = typeof pageData.nextCursor === 'string' && pageData.nextCursor ? pageData.nextCursor : null;
+          if (next && next === prevCursor) {
+            if (relocateSession === session) relocateSession = null;
+            notify('候选分页游标异常，请重新扫描。', {tone: 'error'});
+            renderStep1();
+            return;
+          }
+          session.nextCursor = next;
+        } while (all && session.nextCursor !== null && isActiveSession(session) && gen === session.loadGeneration);
+      } finally {
+        if (gen === session.loadGeneration) session.loadingMore = false;
+        if (isActiveSession(session) && gen === session.loadGeneration) renderStep2(session);
+      }
+    }
+
+    function renderStep2(session) {
+      if (!isActiveSession(session)) return;
+      body.replaceChildren();
+      const hasMore = session.nextCursor !== null;
+      const hasManual = session.items.some(item => item.proofLevel === 'manual');
+      const sec = section(hasMore ? `确认迁移候选（已加载 ${session.items.length} 项）` : `确认迁移候选（共 ${session.items.length} 项）`);
+      const summaryEl = node('p', 'relocate-summary', summaryText(session));
+      summaryEl.dataset.relocateSummary = 'true';
+      if (hasMore) {
+        const incompleteWarn = node('p', 'relocate-warn', '尚有未加载候选页，需先加载全部候选后再确认迁移（替换原目录后未选曲目将失联）。');
+        incompleteWarn.dataset.relocateIncomplete = 'true';
+        sec.append(incompleteWarn);
+      }
+      if (hasManual) {
+        sec.append(node('p', 'relocate-warn', '人工匹配缺少完整内容证明，不继承续听书签与响度历史。人工候选默认不勾选，需显式勾选确认。'));
+      }
+      if (!session.items.length) {
+        sec.append(paragraph(hasMore ? '当前页暂无匹配候选，请继续加载后续页。' : '未找到可迁移的匹配候选。'));
+      } else {
+        const listEl = node('div', 'relocate-list');
+        const checkboxById = new Map();
+        for (const item of session.items) {
+          const entry = ensureChoice(item);
+          const row = node('div', `relocate-row is-${item.proofLevel === 'manual' ? 'manual' : 'verified'}`);
+          const checkLabel = node('label', 'relocate-check');
+          const checkbox = node('input');
+          checkbox.type = 'checkbox';
+          checkbox.checked = entry.checked;
+          checkbox.dataset.candidateId = item.candidateId;
+          checkboxById.set(item.candidateId, checkbox);
+          checkbox.addEventListener('change', () => {
+            entry.checked = checkbox.checked;
+            if (checkbox.checked && item.trackId) {
+              for (const other of session.items) {
+                if (other === item || other.candidateId === item.candidateId || other.trackId !== item.trackId) continue;
+                const otherEntry = ensureChoice(other);
+                if (otherEntry.checked) {
+                  otherEntry.checked = false;
+                  const otherBox = checkboxById.get(other.candidateId);
+                  if (otherBox) otherBox.checked = false;
+                }
+              }
+            }
+            summaryEl.textContent = summaryText(session);
+          });
+          const textWrap = node('span', 'relocate-copy');
+          textWrap.append(
+            node('strong', '', `${clean(item.oldLabel, '原文件')} → ${clean(item.newLabel, '新文件')}`),
+            node('small', `relocate-badge is-${item.proofLevel === 'manual' ? 'manual' : 'verified'}`,
+              item.proofLevel === 'manual' ? '需人工确认 · 缺完整内容证明' : '已验证内容')
+          );
+          checkLabel.append(checkbox, textWrap);
+          row.append(checkLabel);
+          listEl.append(row);
+        }
+        sec.append(listEl);
+      }
+      if (hasMore) {
+        const pager = node('div', 'relocate-pager');
+        const nextBtn = button('加载下一页', 'button', () => loadCandidates(session, {all: false}));
+        const allBtn = button('加载全部候选', 'button', () => loadCandidates(session, {all: true}));
+        nextBtn.disabled = session.loadingMore;
+        allBtn.disabled = session.loadingMore;
+        pager.append(nextBtn, allBtn);
+        if (session.loadingMore) {
+          const progress = paragraph(`正在加载候选（已加载 ${session.items.length} 项）…`, 'relocate-progress');
+          progress.dataset.relocateProgress = 'true';
+          pager.append(progress);
+        }
+        sec.append(pager);
+      }
+      sec.append(summaryEl);
+      if (!hasMore && session.items.length > 0) {
+        sec.append(paragraph('替换原目录后，未匹配或未勾选的原目录曲目将转为失联。'));
+      }
+      const confirmDisabled = hasMore || session.loadingMore || !session.items.length;
+      const confirmBtn = app.markLibraryWrite(button('确认迁移', 'button primary', async () => {
+        if (!isActiveSession(session) || session.nextCursor !== null || session.loadingMore || !session.items.length) {
+          if (session.nextCursor !== null) notify('尚有未加载候选页，需先加载全部候选后再确认迁移。');
+          return;
+        }
+        const selectedItems = session.items.filter(item => ensureChoice(item).checked);
+        if (!selectedItems.length) { notify('请至少勾选一项要迁移的曲目。'); return; }
+        const choices = selectedItems.map(item => item.proofLevel === 'manual'
+          ? {candidateId: item.candidateId, confirmUnproven: true}
+          : {candidateId: item.candidateId});
+        const movedAssetIds = selectedItems.map(item => item.assetId).filter(Boolean);
+        session.submitting = true;
+        relocateSession = null;
+        const res = await app.tryInvoke('library:relocateApply', {token: session.token, expectedRevision: session.revision, choices}, {quiet: true});
+        if (!res.ok) {
+          if (res.code === 'ERR_STILL_REVISION') await refreshLibrarySnapshot();
+          if (!res.canceled) notify(res.error || '迁移未完成，请重新预览后重试。', {tone: 'error'});
+          if (current()) renderStep1('迁移未完成，请重新选择目录并扫描。');
+          return;
+        }
+        const receipt = res.value || {};
+        await refreshLibrarySnapshot();
+        if (!current()) return;
+        const trackedCount = movedAssetIds.length ? movedAssetIds.filter(id => app.tracks().some(t => t.assetId === id)).length : 0;
+        body.replaceChildren();
+        const doneSec = section('迁移完成');
+        doneSec.append(
+          paragraph(`已迁移 ${Number(receipt.moved) || 0} 首，未解决 ${Number(receipt.unresolved) || 0} 首。`),
+          ...(movedAssetIds.length ? [paragraph(`已按稳定曲目身份核对 ${trackedCount} / ${movedAssetIds.length} 项。`)] : []),
+          ...(receipt.bookmarkPending ? [paragraph('续听书签迁移正在后台校验处理。')] : [])
+        );
+        const doneActions = node('div', 'dialog-actions');
+        doneActions.append(button('完成', 'button primary', resetDialog));
+        doneSec.append(doneActions);
+        body.append(doneSec);
+      }), confirmDisabled);
+      const actions = node('div', 'dialog-actions');
+      actions.append(button('取消', 'button', resetDialog), confirmBtn);
+      sec.append(actions);
+      body.append(sec);
+    }
+
+    renderStep1();
   }
   function formatDetailQualityNote(group) {
     if (!Array.isArray(group) || !group.length) return '';
@@ -438,6 +1085,9 @@
         );
       }
     }
+    if (detail?.type !== 'playlist' && ordered.some(t => typeof t?.assetId === 'string' && t.assetId)) {
+      actions.push({label: '管理版本分组…', icon: 'album', dividerBefore: true, run: () => openEditionManagerDialog({tracks: ordered, title: menuTitle})});
+    }
     app.openContextMenu({title: menuTitle, actions, anchor});
   }
   function openMultiTrackMenu(selectedTracks = [], {anchor = null, onDone = null} = {}) {
@@ -446,15 +1096,15 @@
     const playableIds = list.filter(t => t.valid !== false && t.supported !== false && t.id).map(t => t.id);
     const validIds = list.filter(t => t.valid !== false && t.id).map(t => t.id);
     const writable = app.libraryWritable();
-    app.openContextMenu({
-      title: `已选 ${list.length} 首曲目`,
-      anchor,
-      actions: [
-        {label: '全部加入临时队列', icon: 'queue', disabled: !app.localAvailable() || !playableIds.length, run: async () => { const r = await addTracksToQueue(playableIds); if (r) onDone?.(); }},
-        {label: '全部添加到播放列表…', icon: 'playlist', disabled: !writable || !validIds.length, run: () => choosePlaylistForTracks(validIds, `已选 ${validIds.length} 首曲目`)},
-        {label: '从曲目库移除', icon: 'trash', danger: true, dividerBefore: true, disabled: !writable, run: () => confirmRemoveTracks(list, {onRemoved: onDone})}
-      ]
-    });
+    const actions = [
+      {label: '全部加入临时队列', icon: 'queue', disabled: !app.localAvailable() || !playableIds.length, run: async () => { const r = await addTracksToQueue(playableIds); if (r) onDone?.(); }},
+      {label: '全部添加到播放列表…', icon: 'playlist', disabled: !writable || !validIds.length, run: () => choosePlaylistForTracks(validIds, `已选 ${validIds.length} 首曲目`)},
+      {label: '从曲目库移除', icon: 'trash', danger: true, dividerBefore: true, disabled: !writable, run: () => confirmRemoveTracks(list, {onRemoved: onDone})}
+    ];
+    if (list.some(t => typeof t?.assetId === 'string' && t.assetId)) {
+      actions.push({label: '管理版本分组…', icon: 'album', run: () => openEditionManagerDialog({tracks: list, onDone})});
+    }
+    app.openContextMenu({title: `已选 ${list.length} 首曲目`, anchor, actions});
   }
   $('createPlaylist').addEventListener('click', () => playlistNameDialog(null), listenerOptions);
 
@@ -1242,6 +1892,62 @@
       app.markLibraryWrite(button('刷新', 'button', () => app.refreshLibrary(), 'refresh'))
     );
     librarySection.append(libraryActions);
+    const watchWrap = node('div', 'watch-settings');
+    const watchLabel = node('label', 'switch-row');
+    const watchInput = node('input');
+    watchInput.type = 'checkbox';
+    watchInput.checked = state.settings.library?.watchFolders === true;
+    watchInput.disabled = state.capabilities.persistUIState !== true || !app.libraryWritable();
+    watchLabel.append(watchInput, node('span', '', '监听已授权目录变化'));
+    const watchList = node('div', 'watch-list');
+    const watchStateLabels = {idle: '空闲', scanning: '扫描中', unavailable: '不可用', disabled: '已关闭'};
+    let watchItems = [], watchCursor = null, watchReqSeq = 0;
+    const renderWatchStatus = (statusData, append = false) => {
+      watchList.replaceChildren();
+      if (!statusData) return;
+      const rows = Array.isArray(statusData.items) ? statusData.items : [];
+      watchItems = append ? [...watchItems, ...rows] : rows;
+      watchCursor = typeof statusData.nextCursor === 'string' && statusData.nextCursor ? statusData.nextCursor : null;
+      if (!watchItems.length) {
+        watchList.append(paragraph(statusData.enabled ? '暂无已授权的监听目录。' : '目录值守已关闭；仅监听已授权的曲库目录。'));
+        return;
+      }
+      for (const item of watchItems) {
+        const wRow = node('div', 'watch-row');
+        const st = watchStateLabels[item.state] || item.state || '未知';
+        wRow.append(node('span', 'watch-label', clean(item.label, '未命名目录')), node('span', `watch-state is-${clean(item.state, 'disabled')}`, st));
+        watchList.append(wRow);
+      }
+      if (watchCursor) {
+        watchList.append(button('加载更多', 'button', () => { void loadWatchStatus({cursor: watchCursor, append: true}); }));
+      }
+    };
+    const loadWatchStatus = async ({cursor = null, append = false} = {}) => {
+      const seq = ++watchReqSeq;
+      const res = await app.tryInvoke('library:watchStatus', cursor ? {cursor, limit: 50} : {limit: 50}, {quiet: true});
+      if (!current() || seq !== watchReqSeq) return;
+      if (!res.ok) {
+        if (res.code === 'ERR_STILL_REVISION' && append) { void loadWatchStatus({append: false}); }
+        return;
+      }
+      if (res.value) renderWatchStatus(res.value, append);
+    };
+    watchInput.addEventListener('change', async () => {
+      if (watchInput.disabled) return;
+      const next = watchInput.checked;
+      watchInput.disabled = true;
+      try {
+        const updated = await settingPatch('library', 'watchFolders', next);
+        if (!current()) return;
+        watchInput.checked = updated ? updated.library?.watchFolders === true : (state.settings.library?.watchFolders === true);
+        if (updated) await loadWatchStatus({append: false});
+      } finally {
+        if (current()) watchInput.disabled = state.capabilities.persistUIState !== true || !app.libraryWritable();
+      }
+    });
+    watchWrap.append(watchLabel, watchList);
+    librarySection.append(watchWrap);
+    void loadWatchStatus({append: false});
     const outputSection = section('输出设备');
     if (outputs?.outputs?.length) {
       const row = node('div', 'dialog-row'), label = node('label', '', '本地播放输出'), select = node('select');
@@ -1439,20 +2145,36 @@
     if (!res.canceled) notify(res.error || '没能设上播完即停', {tone: 'error'});
     return null;
   }
+  const LATCH_SUFFIX_RE = /(?:\s*·\s*(?:播完这首|播完这张))+$/u;
+  function orderVisualActive(player) {
+    const orders = Array.isArray(player?.playbackOrders) ? player.playbackOrders : [];
+    const activeId = player?.playbackOrder?.id != null ? String(player.playbackOrder.id) : '';
+    const activeOrder = activeId ? (orders.find(order => String(order.id) === activeId) || player.playbackOrder) : null;
+    const text = String(activeOrder?.name || '').trim().toLowerCase();
+    return /随机|shuffle|random|重复|循环|repeat|loop|单曲|\bone\b/.test(text);
+  }
+  function resolveOrderBaseTooltip(trigger) {
+    const current = trigger.dataset.tooltip || '';
+    const stripped = current.replace(LATCH_SUFFIX_RE, '').trim();
+    const stored = (trigger.dataset.baseTooltip || '').replace(LATCH_SUFFIX_RE, '').trim();
+    const orderName = clean(state.player?.playbackOrder?.name, '');
+    const base = (stripped && !LATCH_SUFFIX_RE.test(current))
+      ? stripped
+      : (stored || (orderName ? `播放顺序：${orderName}` : (stripped || '播放顺序')));
+    trigger.dataset.baseTooltip = base;
+    return base;
+  }
   function syncOrderLatchMenu(menu, trigger, closeMenu) {
     if (!menu) return;
     for (const old of Array.from(menu.querySelectorAll('[data-latch-node="true"]'))) old.remove();
     const player = state.player, latch = player.endLatch;
     const armed = player.source === 'local' && latch?.state === 'armed' && (latch.mode === 'track' || latch.mode === 'album');
-    if (trigger && armed) {
-      trigger.classList.add('is-active');
-      const base = trigger.dataset.tooltip || '播放顺序';
-      const suffix = latch.mode === 'album' ? '播完这张' : '播完这首';
-      if (!base.includes(suffix)) {
-        const nextTip = `${base} · ${suffix}`;
-        app.setTooltip?.(trigger, nextTip);
-        trigger.setAttribute('aria-label', nextTip);
-      }
+    if (trigger) {
+      const base = resolveOrderBaseTooltip(trigger);
+      const nextTip = armed ? `${base} · ${latch.mode === 'album' ? '播完这张' : '播完这首'}` : base;
+      app.setTooltip?.(trigger, nextTip);
+      trigger.setAttribute('aria-label', nextTip);
+      trigger.classList.toggle('is-active', armed || (!trigger.disabled && orderVisualActive(player)));
     }
     if (state.capabilities.persistUIState !== true || player.readOnly === true) return;
     const divider = node('div', 'ctx-divider');
@@ -1587,9 +2309,60 @@
       flashVolumeLimit(player.volumeLimit);
     }
   }
+  function suppressBookmark(suppress = true, prevRev = 0) {
+    if (Number.isSafeInteger(prevRev) && prevRev > bookmarkWatermark) bookmarkWatermark = prevRev;
+    if (suppress) { bookmarkSuppressed = true; pendingBookmark = null; }
+  }
+  function noteBookmarkCleared(prevRev = 0, suppress = true) { suppressBookmark(suppress, prevRev); }
+  function syncBookmarkBootstrap(libRev, bm) {
+    if (Number.isSafeInteger(libRev) && libRev >= 0) bookmarkLibRev = Math.max(bookmarkLibRev, libRev);
+    if (bm && typeof bm === 'object' && Number.isSafeInteger(bm.revision) && bm.revision >= 1) bookmarkWatermark = Math.max(bookmarkWatermark, bm.revision);
+  }
+  function flushPendingBookmark() {
+    const entry = pendingBookmark;
+    if (!entry || !state.ready) return;
+    const libRev = state.library?.revision;
+    if (!Number.isSafeInteger(libRev) || libRev < entry.libraryRevision) return;
+    pendingBookmark = null;
+    const bm = entry.resumeBookmark;
+    if (bm === null) {
+      if (entry.libraryRevision < bookmarkLibRev) return;
+      bookmarkLibRev = entry.libraryRevision;
+      if (state.resumeBookmark && !state.player.currentTrack && !state.player.currentTrackId) {
+        app.actions.setResumeBookmark?.(null);
+        syncFooterAndListeningExtras(state.player, state.player);
+        if (state.immersive) updateImmersiveTrack();
+      }
+      return;
+    }
+    if (state.capabilities?.persistUIState !== true || bookmarkSuppressed || state.player.source === 'local' ||
+        state.player.currentTrack || state.player.currentTrackId || bm.revision <= bookmarkWatermark) return;
+    const track = app.getTrack(bm.trackId);
+    if (!track || track.valid === false || track.supported === false) return;
+    bookmarkWatermark = bm.revision;
+    bookmarkLibRev = entry.libraryRevision;
+    app.actions.setResumeBookmark?.(bm);
+    syncFooterAndListeningExtras(state.player, state.player);
+    if (state.immersive) updateImmersiveTrack();
+  }
+  function receiveBookmark(payload) {
+    const rev = payload?.libraryRevision, bm = payload?.resumeBookmark;
+    if (!Number.isSafeInteger(rev) || rev < 0) return;
+    if (bm !== null && (!bm || typeof bm !== 'object' || !Number.isSafeInteger(bm.revision) || bm.revision < 1 || typeof bm.trackId !== 'string' || !bm.trackId)) return;
+    if (bm && bm.revision <= bookmarkWatermark) return;
+    if (pendingBookmark) {
+      if (rev < pendingBookmark.libraryRevision) return;
+      const prevRev = pendingBookmark.resumeBookmark?.revision || 0;
+      if (bm && rev === pendingBookmark.libraryRevision && bm.revision < prevRev) return;
+      if (bm && prevRev > 0 && bm.revision < prevRev) return;
+    }
+    pendingBookmark = {libraryRevision: rev, resumeBookmark: bm ? {...bm} : null};
+    flushPendingBookmark();
+  }
   function libraryChanged() {
-    if (state.resumeBookmark?.trackId && !app.getTrack(state.resumeBookmark.trackId)) {
-      app.actions.clearResumeBookmark?.();
+    const bm = state.resumeBookmark, tr = bm?.trackId ? app.getTrack(bm.trackId) : null;
+    if (bm?.trackId && (!tr || tr.valid === false || tr.supported === false)) {
+      app.actions.clearResumeBookmark?.({suppress: false});
       syncFooterAndListeningExtras(state.player, state.player);
     }
     if (state.immersive) updateImmersiveTrack();
@@ -2220,6 +2993,7 @@
   $('importLyrics').addEventListener('click', () => { void importCurrentLyrics(); }, listenerOptions);
 
   function dispose() {
+    cancelRelocatePreview();
     mountAudioButton(false);
     refreshAudioSettings = null;
     cachedLocalOutputLabel = '';
@@ -2234,6 +3008,6 @@
     reducedMotionMedia?.removeEventListener?.('change', motionPreferenceChanged);
     document.removeEventListener?.('visibilitychange', onVisibilityChange);
   }
-  return Object.freeze({trackActions, playlistActions, openTrackMenu, openPlaylistMenu, openCollectionMenu, openMultiTrackMenu, choosePlaylistForTracks, confirmRemoveTracks, addTracksToQueue, importM3U8, renderQualityView, appendAlbumDetailMeta, formatEditionDisplay, flashVolumeLimit, setEndLatch, syncOrderLatchMenu, resumeFromBookmark, showQueue, showAudioSettings, getAudioOutputLabel, playerChanged, settingsChanged, libraryChanged, enterImmersive, leaveImmersive, openLyrics, layoutChanged, stashSettingsControls, registerSettingsSection, dispose});
+  return Object.freeze({trackActions, playlistActions, openTrackMenu, openPlaylistMenu, openCollectionMenu, openMultiTrackMenu, openEditionManagerDialog, openRelocateDialog, choosePlaylistForTracks, confirmRemoveTracks, addTracksToQueue, importM3U8, renderQualityView, appendAlbumDetailMeta, formatEditionDisplay, createWorkHeader, createVirtualWorkLayout, flashVolumeLimit, setEndLatch, syncOrderLatchMenu, resumeFromBookmark, receiveBookmark, flushPendingBookmark, syncBookmarkBootstrap, suppressBookmark, noteBookmarkCleared, showQueue, showAudioSettings, getAudioOutputLabel, playerChanged, settingsChanged, libraryChanged, enterImmersive, leaveImmersive, openLyrics, layoutChanged, stashSettingsControls, registerSettingsSection, dispose});
   }});
 })();

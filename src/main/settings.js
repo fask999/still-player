@@ -14,12 +14,14 @@ const DEFAULTS = Object.freeze({
     showOriginal: true, showTranslation: true, onlineEnabled: true, cacheEnabled: true, preferredSource: 'lrclib'}),
   appearance: Object.freeze({reducedMotion: false, localView: 'albums', accentColor: '#A8B9FF', accentMode: 'none', theme: 'obsidian', showAudioSpecs: true}),
   onlineCovers: Object.freeze({musicBrainzContact: ''}),
+  library: Object.freeze({watchFolders: false}),
   desktop: DESKTOP_DEFAULTS
 });
 const RULES = {
   lyrics: {fontSize: [14, 72], lineHeight: [1, 3], translationSize: [10, 48],
     showOriginal: 'boolean', showTranslation: 'boolean', onlineEnabled: 'boolean', cacheEnabled: 'boolean', preferredSource: ['lrclib']},
-  appearance: {reducedMotion: 'boolean', localView: ['library', 'albums', 'artists', 'playlists', 'lab'], accentColor: 'hexColor', accentMode: ['none', 'color'], theme: ['obsidian', 'warm-studio', 'paper-light'], showAudioSpecs: 'boolean'},
+  appearance: {reducedMotion: 'boolean', localView: ['library', 'albums', 'artists', 'playlists'], accentColor: 'hexColor', accentMode: ['none', 'color'], theme: ['obsidian', 'warm-studio', 'paper-light'], showAudioSpecs: 'boolean'},
+  library: {watchFolders: 'boolean'},
   onlineCovers: {musicBrainzContact: 'musicBrainzContact'}
 };
 const clone = value => JSON.parse(JSON.stringify(value));

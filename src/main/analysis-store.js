@@ -66,7 +66,10 @@ function createAnalysisStore({dataDir, persistUIState = true, record = () => {}}
       const tracks = [], removed = [];
       let position = 0;
       for (const [id, track] of records) {
-        if (!changes || changes.orderChanged || changes.recordUndo.has(id)) tracks.push(projection(track, position));
+        if (!changes || changes.orderChanged || changes.recordUndo.has(id)) {
+          if (track.editionOrphan) removed.push(id);
+          else tracks.push(projection(track, position));
+        }
         position++;
       }
       if (changes) for (const id of changes.recordUndo.keys()) if (!records.has(id)) removed.push(id);

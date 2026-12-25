@@ -88,6 +88,13 @@ function parseCue(text) {
     } else if (command === 'TITLE' || command === 'PERFORMER' || command === 'REM') {
       const target = currentTrack?.metadata || (!hasTracks ? album : null);
       if (!target) continue;
+      const work = command === 'REM' && currentTrack &&
+        /^(WORK|MOVEMENT|MOVEMENTNAME|MOVEMENTNUMBER|MOVEMENTTOTAL|MOVEMENTCOUNT|COMPOSER)\s+(.+)$/iu.exec(value || '');
+      if (work) {
+        target.workTags ||= [];
+        target.workTags.push({id: work[1].toUpperCase(), value: work[2].replace(/^"(.*)"$/u, '$1').trim()});
+        continue;
+      }
       const rem = command === 'REM' && /^(DATE|GENRE|DISCNUMBER)\s+(.+)$/iu.exec(value || '');
       if (command === 'REM' && !rem) continue;
       const key = rem ? rem[1].toUpperCase() : command;

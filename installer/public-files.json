@@ -83,6 +83,9 @@
       "path": "src/main/diagnostics.js"
     },
     {
+      "path": "src/main/edition-overrides.js"
+    },
+    {
       "path": "src/main/edition.js"
     },
     {
@@ -134,7 +137,13 @@
       "path": "src/main/library-metadata.js"
     },
     {
+      "path": "src/main/library-relocate.js"
+    },
+    {
       "path": "src/main/library-storage.js"
+    },
+    {
+      "path": "src/main/library-watcher.js"
     },
     {
       "path": "src/main/library.js"

@@ -26,6 +26,8 @@ const CONTINUATION_LOOKAHEAD_MS = 250;
 const QUEUE_CHANGED = () => errorWith('STILL_QUEUE_CHANGED', '队列已改变，请刷新后重新选择要移除的曲目。');
 const CONTEXT_CHANGED = () => errorWith('STILL_CONTEXT_CHANGED', '当前播放列表已改变，请刷新后重试。');
 const cancelled = () => errorWith('STILL_CANCELLED', '播放请求已被较新的操作取消。');
+const bookmarkUnverified = () => errorWith('STILL_BOOKMARK_CHANGED', '无法核验续听位置，请重新选择曲目。');
+const libraryBusy = () => errorWith('ERR_RELOCATE_BUSY', '当前播放或输出状态暂不允许更改曲库。');
 const orders = Object.freeze(['顺序播放', '循环列表', '单曲循环', '随机播放'].map((name, id) => Object.freeze({id, name})));
 const retainedControls = new Set(['pause', 'resume', 'toggle', 'seek', 'setVolume', 'setOrder', 'selectPlaybackContext', 'next', 'previous']);
 
@@ -45,7 +47,7 @@ function playbackTrack(value) {
   const subsong = item?.subsong === undefined ? 0 : item.subsong;
   if (typeof item?.path !== 'string' || !item.path || /[\0\r\n]/.test(item.path) || !integer(subsong)) throw new Error('曲目路径或子曲索引无效。');
   const track = {path: item.path, subsong, supported: true};
-  for (const field of ['id', 'title', 'artist', 'album', 'albumArtist', 'editionKey', 'codec']) {
+  for (const field of ['id', 'assetId', 'title', 'artist', 'album', 'albumArtist', 'editionKey', 'codec']) {
     if (typeof item[field] === 'string') track[field] = item[field];
   }
   for (const field of ['sampleRate', 'bitsPerSample', 'channels']) {
@@ -67,6 +69,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   const bookmark = enabled ? resumeBookmark : null;
   const boundary = createPlaybackBoundary();
   let releaseBoundary;
+  let editingLibrary = false;
   const selectionFile = path.join(dataDir, 'gstreamer-output.json');
   const volumes = createOutputVolumeStore({dataDir, persist: enabled && persistVolume, writePreference, report});
   const audioPreferences = createGStreamerAudioPreferences({dataDir, persist: enabled && persistOutputSelection, writePreference,
@@ -132,8 +135,9 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     if (hint.intent !== 'command' || hint.source !== 'local' || !retainedControls.has(hint.method)) disableAuto();
     return inFlight?.then(() => {}, () => {}) || Promise.resolve();
   }
-  function act(external, run, preserveAuto = false, {volumeOnly = false} = {}) {
+  function act(external, run, preserveAuto = false, {volumeOnly = false, release = false} = {}) {
     if (closed) return Promise.reject(cancelled());
+    if (editingLibrary && !release) return Promise.reject(libraryBusy());
     if (!enabled) return Promise.reject(errorWith('STILL_GSTREAMER_UNAVAILABLE', '当前模式未启动本地 GStreamer 播放进程。'));
     try {checkExternal(external);} catch (error) {return Promise.reject(error);}
     if (volumeOnly) cancelVolumeIntents();
@@ -317,7 +321,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   function retainOutputHealth(row, load, command) {
     if (!load || row.token !== load.token) return;
     const {id: outputId, mode} = load.output;
-    if (command === 'open') {
+    if (command === 'open' || command === 'resume-bookmark') {
       outputHealth = {playbackOccurrence: load.proof, openedOccurrence: load.proof, outputId, mode, stale: false,
         wasapiMode: null, state: null, submittedFrames: null, unexpectedZeroFillFrames: null, xrunCount: null, driverTimeouts: null};
     } else if (command === 'transition' && outputHealth) {
@@ -357,8 +361,11 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     if (row.state === 'stopped' && row.token === load?.token) load.remaining.length = 0;
     retainOutputHealth(row, load, command);
     native = row;
-    releaseEvidence = row.state === 'stopped' && row.released ?
-      {kind: 'native-output-released', command, sessionId: host.sessionId, token: row.token, epoch: row.epoch} : null;
+    if (row.state !== 'stopped' || !row.released) releaseEvidence = null;
+    else if (command !== 'state' || releaseEvidence?.kind !== 'native-output-released' ||
+        releaseEvidence.sessionId !== host.sessionId || releaseEvidence.token !== row.token || releaseEvidence.epoch !== row.epoch) {
+      releaseEvidence = {kind: 'native-output-released', command, sessionId: host.sessionId, token: row.token, epoch: row.epoch};
+    }
   }
   function acknowledgeError(row, host, command) {
     if (row.released) {
@@ -690,15 +697,15 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     }
     return prepared;
   }
-  function refillFilePlan(host, load) {
+  function refillFilePlan(host, load, restart = false) {
     const {fileRun, remaining} = load;
-    const tail = remaining.at(-1);
-    if (boundary.terminal(tail) || !negotiated.gaplessRefill || !fileRun || fileRun.closed || fileRun.work || !autoAllowed || !tail ||
+    const tail = remaining.at(-1) || (restart ? load : null);
+    if (editingLibrary || boundary.terminal(tail) || !negotiated.gaplessRefill || !fileRun || fileRun.closed || fileRun.work || !autoAllowed || !tail ||
         remaining.length > FILE_REFILL_THRESHOLD || tail.index + 1 >= load.playlist.entries.length) return;
 
     const context = makeContext();
     const ready = () => host === connection && current?.fileRun === fileRun && activeState(native.state) &&
-      remaining.at(-1) === tail && !fileRun.closed && autoAllowed && continuationKind(tail, tail.segment) === 'files';
+      !editingLibrary && (remaining.at(-1) || (restart ? load : null)) === tail && !fileRun.closed && autoAllowed && continuationKind(tail, tail.segment) === 'files';
     const work = (async () => {
       const next = await findContinuations('files', tail, tail.segment, context, MAX_FILE_CONTINUATIONS - remaining.length);
       if (!ready()) return;
@@ -724,7 +731,26 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       if (error.code !== 'STILL_CANCELLED') report({kind: 'gstreamer-continuation-error', code: error.code});
     }).finally(() => {if (fileRun.work === work) fileRun.work = null;}).catch(() => {});
   }
-  async function openNative(host, output, target, segment, kind, next, context, pcmPolicy = null, paused = false, openStartNs = segment.startNs) {
+  function verifyPausedBookmark(row, segment, position, output, volume) {
+    const sampleRate = segment.sampleRange?.sampleRate || row?.signalPath?.source.sampleRate;
+    if (!row?.signalPath || row.signalPath.mode !== output.mode || row.pcmProcessing || row.dsdTransport ||
+        !integer(sampleRate, 1) || row.signalPath.source.sampleRate !== sampleRate) throw bookmarkUnverified();
+    checkAppliedVolume(row, volume);
+    const stop = segment.stopNs < 0 ? row.durationNs : row.durationNs < 0 ? segment.stopNs : Math.min(segment.stopNs, row.durationNs);
+    if (row.positionNs < position) throw bookmarkUnverified();
+    const difference = BigInt(row.positionNs - position);
+    if (stop <= position || row.positionNs >= stop ||
+        difference * BigInt(sampleRate) > BigInt(NS)) throw bookmarkUnverified();
+    if (segment.sampleRange) {
+      const {startSample, stopSample} = segment.sampleRange;
+      const frame = (BigInt(row.positionNs) * BigInt(sampleRate) + BigInt(NS - 1)) / BigInt(NS);
+      if (frame < BigInt(startSample) || frame >= BigInt(stopSample)) throw bookmarkUnverified();
+    }
+    return Math.ceil(NS / sampleRate);
+  }
+
+  async function openNative(host, output, target, segment, kind, next, context, pcmPolicy = null, paused = false, openStartNs = segment.startNs,
+    restore) {
     const remaining = [];
     const dsdWire = dsdField(output, segment);
     const effectiveKind = dsdWire ? null : kind;
@@ -756,31 +782,110 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     if (dsdWire) args.push(dsdWire);
     if (paused) args.push('paused=1');
     if (policyField) args.push(policyField);
-    const attempt = {load, pendingEvent: null};
+    const attempt = {load, pendingEvent: null, private: Boolean(restore)};
+    const openingRevision = outputRevision;
+    let releaseWork, verificationTimer, rejectVerification;
+    const releaseAttempt = () => {
+      releaseWork ||= proveReleased();
+      releaseWork.catch(() => {});
+      return releaseWork;
+    };
+    const abortAttempt = () => {rejectVerification?.(cancelled()); void releaseAttempt();};
+    if (restore) attempt.abort = abortAttempt;
     opening = attempt; spectrumBlocked = true; clearFrame();
     try {
-      await request(host, 'open', args, row => {
-        if (!row.ok) return acknowledgeError(row, host, 'open-error');
+      const openingWork = request(host, 'open', args, row => {
+        if (!row.ok) {
+          if (!restore) acknowledgeError(row, host, 'open-error');
+          return;
+        }
         const observed = decodeState(row, negotiated);
         const endedDsd = dsdWire && observed.state === 'stopped' && observed.released && observed.dsdTransport?.eos;
         if (observed.token !== token || (!endedDsd && observed.state !== (paused ? 'paused' : 'playing')) || observed.epoch < 1)
           throw protocolError();
         checkAppliedVolume(observed, volume);
+        if (restore) {attempt.observed = observed; return;}
         applyNative(observed, host, 'open');
         if (!checkStillCurrent(context)) return;
         commitLoad(load); opening = null; autoAllowed = true;
         setError(null); spectrumBlocked = false;
         if (attempt.pendingEvent) receiveEvent(host, attempt.pendingEvent);
       });
+      if (restore) context.signal.addEventListener('abort', abortAttempt, {once: true});
+      await openingWork;
+      if (restore) {
+        const interrupted = new Promise((_, reject) => {rejectVerification = reject;});
+        interrupted.catch(() => {});
+        verificationTimer = setTimeout(() => {
+          rejectVerification(bookmarkUnverified());
+          void releaseAttempt();
+        }, 4000);
+        const withinBarrier = work => Promise.race([work, interrupted]);
+        const verify = () => {
+          context.check();
+          restore.verify?.();
+          bookmark.check(restore.row);
+          const device = selectedDevice();
+          if (host !== connection || host.failure() || host.exitEvidence() || outputRevision !== openingRevision ||
+              device?.id !== output.id || device.mode !== output.mode || device.device !== output.device ||
+              gain().volume !== volume || attempt.pendingEvent || releaseWork) throw bookmarkUnverified();
+        };
+        verify();
+        const pausedOpen = attempt.observed;
+        const pausedEpoch = pausedOpen.epoch;
+        // In the v1.3.0 helper, seek_paused calls range_guard_set and requires wait_state(PAUSED) to succeed.
+        // positionNs === openStartNs can come from either a paused query or the value cached by seek_paused.
+        // Recheck the paused session and require the playing window below. PR3 can extend protocol:1
+        // with optional positionObserved or pausedPositionQueryOk for independent readback evidence.
+        const frameNs = verifyPausedBookmark(pausedOpen, segment, openStartNs, output, volume);
+        let pausedSession;
+        await withinBarrier(request(host, 'state', [], row => {
+          if (row.ok) pausedSession = decodeState(row, negotiated);
+        }));
+        verify();
+        if (pausedSession?.token !== token || pausedSession.epoch !== pausedEpoch || pausedSession.state !== 'paused') {
+          throw bookmarkUnverified();
+        }
+        const checked = await withinBarrier(resolveSegment(target.entry.track));
+        if (bookmarkStart(restore.row, target.entry.track, checked) !== openStartNs) throw bookmarkUnverified();
+        await withinBarrier(readOutputs(host));
+        verify();
+        let started;
+        const resumeAt = monotonicClock();
+        await withinBarrier(request(host, 'resume', [], row => {
+          if (row.ok) started = decodeState(row, negotiated);
+        }));
+        verify();
+        const elapsedNs = Math.ceil((monotonicClock() - resumeAt) * 1e6);
+        if (started?.token !== token || started.state !== 'playing' || started.epoch !== pausedEpoch + 1 ||
+            !integer(elapsedNs) || started.signalPath?.mode !== output.mode || started.positionNs < segment.startNs ||
+            started.positionNs < openStartNs - frameNs || started.positionNs > openStartNs + elapsedNs + frameNs ||
+            (segment.stopNs >= 0 && started.positionNs >= segment.stopNs)) throw bookmarkUnverified();
+        checkAppliedVolume(started, volume);
+        applyNative(started, host, 'resume-bookmark');
+        commitLoad(load);
+        opening = null;
+        autoAllowed = true;
+        setError(null);
+        spectrumBlocked = false;
+      }
       if (!checkStillCurrent(context)) {
         // The physical occurrence can advance even before a cancelled open's compensating stop.
         if (native.token === attempt.load.token && !native.released) await stopNative(host);
         throw cancelled();
       }
       publish(); return snapshot();
-    } finally {if (opening === attempt) opening = null; spectrumBlocked = false;}
+    } catch (error) {
+      if (restore) await releaseAttempt();
+      throw error;
+    } finally {
+      clearTimeout(verificationTimer);
+      if (restore) context.signal.removeEventListener('abort', abortAttempt);
+      if (opening === attempt) opening = null;
+      spectrumBlocked = false;
+    }
   }
-  async function start(target, context, guard = () => true, resume = null) {
+  async function start(target, context, guard = () => true, resume = null, verifyResume) {
     context.check();
     const segment = await resolveSegment(target.entry.track);
     // The helper seeks before GST_STATE_PLAYING and passes start_ns to the DSD driver.
@@ -815,8 +920,11 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       }
       const planned = kind && continuationKind(target, segment) === kind ? next : [];
       try {
-        if (resume) bookmark.check(resume);
-        try {return await openNative(host, output, target, segment, kind, planned, context, pcmPolicy, false, openStartNs);}
+        if (resume) {bookmark.check(resume); verifyResume?.();}
+        const privateResume = resume && !pcmPolicy?.active && !/\.(?:dsf|dff)$/iu.test(segment.path) &&
+          !/dsd|dst/iu.test(target.entry.track.codec || '');
+        try {return await openNative(host, output, target, segment, kind, planned, context, pcmPolicy, Boolean(privateResume),
+          openStartNs, privateResume ? {row: resume, verify: verifyResume} : undefined);}
         catch (error) {
           context.check();
           if (!planned.length || error.code !== 'CONTINUATION_UNSUPPORTED' || error.released !== true) throw error;
@@ -842,7 +950,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     return snapshot();
   }
   function kickAuto() {
-    if (!autoAllowed || !ended || explicit || autoTask || closed || boundary.terminal(ended)) return;
+    if (editingLibrary || !autoAllowed || !ended || explicit || autoTask || closed || boundary.terminal(ended)) return;
     const anchor = ended, context = makeContext();
     const work = Promise.resolve().then(() => {context.check(); return advance(1, context, true);}).then(() => {
       if (checkStillCurrent(context) && ended === anchor) ended = null;
@@ -900,6 +1008,13 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   }
   function receiveEvent(host, event) {
     if (host !== connection || closed) return;
+    if (opening?.private) {
+      if (event.token === opening.load.token && ['end', 'error', 'transition'].includes(event.event)) {
+        opening.pendingEvent = event;
+        opening.abort();
+      }
+      return;
+    }
     if (event.event === 'transition') {receiveTransition(host, event); return;}
     if (!integer(event.token, 1) || !integer(event.epoch, 1)) return;
     if (event.token === opening?.load.token && current?.token !== event.token) {
@@ -1141,32 +1256,78 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
 
   return {
     initialize, retry: () => initialize({reconnect: true}), getInfo, capabilities, getState, cancelPending, readSpectrum, setEndLatch,
+    async withLibraryEdit(action, affected) {
+      if (closed || editingLibrary || uncertain()) throw libraryBusy();
+      const playlistAffected = () => affected && playlist?.entries.some(entry => affected.has(entry.track.id));
+      const blocks = () => affected && (queue.some(entry => affected.has(entry.track.id)) ||
+        (activeState(native.state) && (affected.has(current?.entry.track.id) || playlistAffected() ||
+          current?.remaining.some(load => affected.has(load.entry.track.id)))));
+      if (blocks()) throw libraryBusy();
+      const anchor = autoAllowed && current?.token === native.token && activeState(native.state) ? current : null;
+      const host = connection;
+      editingLibrary = true;
+      // Fence old lookups and drain dispatched writes, but keep EOS and user
+      // cancellation authoritative. Never turn auto back on in finally.
+      cancelIntents();
+      const generation = intent;
+      try {
+        await inFlight?.catch(() => {});
+        if (blocks() || uncertain()) throw libraryBusy();
+        await write(null, () => clearContinuations());
+        const result = await action(() => !closed && !uncertain() && !blocks());
+        if (!activeState(native.state) && playlistAffected()) {playlist = null; cursor = null; shuffle = [];}
+        publish();
+        return result;
+      } finally {
+        editingLibrary = false;
+        if (anchor && anchor === current && host === connection && generation === intent && autoAllowed &&
+            activeState(native.state) && native.token === anchor.token && anchor.fileRun?.closed && !anchor.remaining.length &&
+            negotiated.gaplessRefill && continuationKind(anchor, anchor.segment) === 'files') {
+          anchor.fileRun = {closed: false, work: null};
+          refillFilePlan(host, anchor, true);
+        }
+        // CUE and helpers without append support reopen the latest neighbor at EOS.
+        kickAuto();
+      }
+    },
+    refreshLibraryEditions(tracks) {
+      // Only the committed Edition snapshot invalidates the frozen album terminal.
+      // A track latch still refers to the same verified occurrence.
+      if (boundary.snapshot(current, order).mode === 'album') boundary.reset();
+      const updates = new Map(tracks.map(track => [track.id, track]));
+      for (const entry of new Set([current?.entry, ...(playlist?.entries || []), ...queue])) {
+        const updated = updates.get(entry?.track.id);
+        if (updated && (!entry.track.assetId || entry.track.assetId === updated.assetId)) {
+          entry.track = playbackTrack({...entry.track, editionKey: updated.editionKey});
+        }
+      }
+    },
     setBoundaryReleaseHandler(handler) {releaseBoundary = handler;},
     completeSleep() {boundary.reset(); publish();},
     play(input, external) {return act(external, async context => {
       boundary.reset();
       const tracks = locationsFrom(input), index = input?.startIndex ?? 0;
       if (!integer(index, 0, tracks.length - 1)) throw new Error('播放起始位置无效。');
-      return start(targetFor(await makePlaylist(tracks, input?.playlistName, context), index), context, undefined, input?.resumeBookmark);
+      return start(targetFor(await makePlaylist(tracks, input?.playlistName, context), index), context, undefined, input?.resumeBookmark, input?.verifyResume);
     });},
     toggle: external => act(external, context => changePlayback('toggle', context), true),
     pause: external => act(external, context => changePlayback('pause', context), true),
     resume: external => act(external, context => changePlayback('resume', context), true),
-    discardRemovedTracks(ids) {
+    discardRemovedTracks(ids, preserveBookmark = () => false) {
       if (!bookmark) return;
       const removed = new Set(ids);
       for (const load of [current, opening?.load, ...(current?.remaining || [])]) {
         if (load && removed.has(load.entry.track.id)) load.removed = true;
       }
-      return bookmark.clear(id => removed.has(id));
+      return bookmark.clear(id => removed.has(id) && !preserveBookmark(id));
     },
     stop: external => act(external, context => write(context, async () => {
       if (!external?.origin) boundary.reset();
       await proveReleased(context, external?.origin); context.check(); publish(); return snapshot();
-    })),
+    }), false, {release: true}),
     releaseOutput: external => act(external, context => write(context, async () => {
       const release = await proveReleased(context); context.check(); return release;
-    })),
+    }), false, {release: true}),
     next: external => act(external, context => {boundary.reset(); return advance(1, context);}, true),
     previous: external => act(external, context => {boundary.reset(); return advance(-1, context);}, true),
     seek(target, external) {return act(external, context => write(context, async () => {
@@ -1218,10 +1379,12 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     queueList: queueSnapshot,
     queueAdd(input) {
       if (closed) throw cancelled();
+      if (editingLibrary) throw libraryBusy();
       const tracks = locationsFrom(input).map(playbackTrack);
       boundary.reset();
       const append = () => {
         if (closed) throw cancelled();
+        if (editingLibrary) throw libraryBusy();
         boundary.reset();
         queue = [...queue, ...tracks.map(track => ({id: ++entryCounter, track}))]; queueRevision++;
         publish();

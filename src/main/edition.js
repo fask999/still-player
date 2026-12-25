@@ -2,6 +2,7 @@
 
 const path = require('node:path');
 const {createHash} = require('node:crypto');
+const {overrideMembers} = require('./edition-overrides');
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const clean = value => typeof value === 'string' ? value.normalize('NFC').replace(/\s+/gu, ' ').trim() : '';
@@ -60,7 +61,8 @@ function group(map, key, create) {
 
 // A disc tag alone on every file in an independent edition is not enough to
 // collapse sibling folders. Require distinct, non-overlapping disc numbers.
-function editionAssignments(tracks) {
+function editionAssignments(tracks, overrides = []) {
+  const manual = overrideMembers(overrides);
   const siblings = new Map(), buckets = new Map(), assignments = new Map();
   for (const track of tracks) {
     const album = normalize(track.album), artist = normalize(track.albumArtist) || normalize(track.artist);
@@ -102,10 +104,61 @@ function editionAssignments(tracks) {
       const evidence = JSON.stringify([album, artist, type, [...base, mark]]);
       const editionKey = `ed1_${createHash('sha256').update(evidence).digest('hex')}`;
       const editionDisplay = display(members), editionAmbiguous = type !== 'directory' && !mark;
-      for (const member of members) assignments.set(member.id, {editionKey, editionDisplay, editionAmbiguous});
+      for (const member of members) {
+        const override = manual.get(member.assetId);
+        assignments.set(member.id, {autoEditionKey: editionKey, editionKey: override?.editionId || editionKey, editionDisplay,
+          editionShortLabel: override?.shortLabel ?? null, editionOrphan: Boolean(override && (!member.valid || !member.supported)),
+          editionAmbiguous: !override && editionAmbiguous});
+      }
     }
   }
   return assignments;
 }
 
-module.exports = {releaseTags, editionAssignments};
+const movementTags = [['work', ['WORK']], ['movementName', ['MOVEMENT', 'MOVEMENTNAME']],
+  ['movementNumber', ['MOVEMENTNUMBER']], ['movementTotal', ['MOVEMENTTOTAL', 'MOVEMENTCOUNT']], ['workComposer', ['COMPOSER']]];
+const mp4Work = new Map([['©wrk', 'work'], ['©mvn', 'movementName'], ['©mvi', 'movementNumber'],
+  ['©mvc', 'movementTotal'], ['©wrt', 'workComposer']]);
+const id3Work = new Map([['MVNM', 'movementName'], ['MVIN', 'movementNumber'], ['TCOM', 'workComposer'],
+  ...movementTags.flatMap(([field, ids]) => ids.map(id => [`TXXX:${id}`, field]))]);
+const commentWork = new Map(movementTags.flatMap(([field, ids]) => ids.map(id => [id, field])));
+
+function workValue(field, value) {
+  if (field === 'movementNumber' || field === 'movementTotal') {
+    if (typeof value === 'string' && /^[1-9]\d*$/u.test(value.trim())) value = Number(value);
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+  }
+  return clean(typeof value === 'string' ? value.replace(/[\p{Cc}\p{Cf}]/gu, ' ') : '').slice(0, 512) || null;
+}
+
+function workTags(native, stored) {
+  const result = Object.fromEntries(movementTags.map(([field]) => [field, null]));
+  const observations = new Map();
+  function take(field, value) {
+    if (field) group(observations, field, () => new Set()).add(workValue(field, value));
+  }
+  if (stored) for (const field of Object.keys(result)) take(field, stored[field]);
+  for (const [format, tags] of Object.entries(native || {})) {
+    const mapping = /^(?:vorbis|apev2|cue)$/iu.test(format) ? commentWork :
+      /^ID3v2\.[234]$/iu.test(format) ? id3Work : /^(?:iTunes|MP4)$/iu.test(format) ? mp4Work : null;
+    if (!mapping || !Array.isArray(tags)) continue;
+    for (const {id, value} of tags) {
+      if (typeof id !== 'string') continue;
+      const key = mapping === mp4Work ? id : id.toUpperCase().replace(/[ _-]/gu, '');
+      if (key === 'MVIN' && typeof value === 'string' && /^\d+\/\d+$/u.test(value)) {
+        const [number, total] = value.split('/');
+        take('movementNumber', number);
+        take('movementTotal', total);
+      } else take(mapping.get(key), value);
+    }
+  }
+  if (observations.get('work')?.size !== 1 || ![...observations.get('work')][0]) return result;
+  for (const [field, values] of observations) if (values.size === 1) [result[field]] = values;
+  if (result.movementTotal && result.movementNumber > result.movementTotal) {
+    result.movementNumber = null;
+    result.movementTotal = null;
+  }
+  return result;
+}
+
+module.exports = {releaseTags, editionAssignments, workTags};

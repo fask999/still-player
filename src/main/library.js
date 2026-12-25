@@ -5,14 +5,19 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { performance } = require('node:perf_hooks');
 const { isDeepStrictEqual } = require('node:util');
-const { createLibraryStorage } = require('./library-storage');
-const {releaseTags, editionAssignments} = require('./edition');
+const { createLibraryStorage, restoreImportSources } = require('./library-storage');
+const {releaseTags, editionAssignments, workTags} = require('./edition');
+const {changeOverride, createPager, fields, isAssetId, newAssetId, overrideSummary, restoreOverrides, revisionError} = require('./edition-overrides');
+const {createContentReader, conflictError, label, proofError, sameProvenSelection, scopeError} = require('./library-relocate');
+const {bookmarkStart} = require('./resume-bookmark');
 const {readM3U8, writeM3U8, missingEntry} = require('./playlist-m3u8');
-const METADATA_VERSION = 2;
+const METADATA_VERSION = 3;
+const LIBRARY_VERSION = 3;
+const BOOKMARK_MIGRATION_LIMIT = 16;
 const { imageExtension, stripCoverPictures } = require('./library-metadata');
 const { createLocalCoverService, coverUrls, COVER_URL } = require('./local-covers');
 const { createCueReader, validateCueItems } = require('./cue-import');
-const { createMediaFileReader } = require('./media-file-safety');
+const { createMediaFileReader, isWithin } = require('./media-file-safety');
 const { createGStreamerCueResolver, matchCueTrack, cueMetadata: nativeCueMetadata, validateCueAuthorization,
   describeEmbeddedFlac, embeddedFlacTrackNumber } = require('./gstreamer-cue');
 
@@ -29,8 +34,9 @@ const TEXT_FIELDS = ['title', 'artist', 'album', 'albumArtist', 'genre', 'codec'
 const NUMBER_FIELDS = ['duration', 'trackNumber', 'discNumber', 'year', 'sampleRate', 'bitsPerSample', 'channels'];
 const CUE_TAG_FIELDS = ['title', 'artist', 'album', 'albumArtist', 'duration', 'trackNumber', 'discNumber', 'year', 'genre'];
 const CUE_RECORD_FIELDS = ['_cueVerified', '_cuePath', '_cueAuthorizationRoot', '_cueContentHash', '_cueSafetyHash',
-  '_cueTrackCount', '_cueTrackNumber', '_cueOrder', '_cueValidationError', '_embeddedCueWitness'];
-const CUE_PLAYBACK_FIELDS = ['path', 'subsong', 'source', 'sourceScope', 'valid', 'supported', '_fileValid', '_foobarSupported', ...CUE_RECORD_FIELDS];
+  '_cueTrackCount', '_cueTrackNumber', '_cueOrder', '_cueValidationError', '_embeddedCueWitness', '_sampleRange'];
+const CUE_PLAYBACK_FIELDS = ['path', 'subsong', 'source', 'sourceScope', 'valid', 'supported', 'assetId',
+  '_fileValid', '_foobarSupported', '_sourceIdentity', '_physicalPath', ...CUE_RECORD_FIELDS];
 const CUE_SNAPSHOT_FIELDS = ['_cueVerified', '_cuePath', '_cueAuthorizationRoot', '_cueContentHash', '_cueSafetyHash',
   '_cueTrackCount', '_cueTrackNumber', '_cueMetadata', '_embeddedCueWitness'];
 let metadataModule;
@@ -144,7 +150,7 @@ function emptyTrack(filePath, subsong = 0) {
     title: path.basename(resolved, path.extname(resolved)), artist: '', album: '', albumArtist: '',
     duration: null, trackNumber: null, discNumber: null, year: null, genre: '', codec: '',
     sampleRate: null, bitsPerSample: null, channels: null, coverUrl: '', coverThumbnailUrl: '', coverLargeUrl: '', coverSource: '', valid: false,
-    supported: true, playbackUnsupportedReason: '', error: '', metadataError: '', metadataSource: 'filename',
+    supported: true, playbackUnsupportedReason: '', error: '', metadataError: '', metadataSource: 'filename', ...workTags(),
   };
 }
 
@@ -184,7 +190,8 @@ function playableIds(items, records) {
 function reconnect(item, records) {
   if (item.kind !== 'missing') return item;
   const id = trackId(item._file, item._subsong), record = records.get(id);
-  return record?.valid && record.supported && record.subsong === item._subsong && canonicalPath(record.path) === canonicalPath(item._file) ? trackItem(id) : item;
+  return record?.valid && record.supported && (!item._assetId || item._assetId === record.assetId) &&
+    record.subsong === item._subsong && canonicalPath(record.path) === canonicalPath(item._file) ? trackItem(id) : item;
 }
 
 function selectedAudioPaths(filePaths) {
@@ -206,22 +213,28 @@ function orderedIds(ids, records) {
   return ids.filter(id => typeof id === 'string' && records.has(id));
 }
 
-function createLibraryService({ dataDir, analysisStore, persistUIState = true, onUpdate, onDelta, returnDeltas = false, shell, supportsSubsongs = true, fileSystem = fs, metadataParser, backupLimit = 5, coverTransform, cueInspector, verifyExistingContextScope, gstreamerCue = false } = {}) {
+function createLibraryService({ dataDir, analysisStore, persistUIState = true, onUpdate, onDelta, returnDeltas = false, shell, supportsSubsongs = true, fileSystem = fs, metadataParser, backupLimit = 5, coverTransform, cueInspector, verifyExistingContextScope, gstreamerCue = false,
+  resumeBookmark, onBookmarkMigrated, beforePublish, backgroundProofs = false } = {}) {
   if (!dataDir) throw new TypeError('A library dataDir is required.');
   const storage = createLibraryStorage({ dataDir, fileSystem, backupLimit });
   const { coversDir } = storage;
   const localCovers = createLocalCoverService({storage, fileSystem, coverTransform});
   const inspectCue = createCueReader({fileSystem});
   const mediaReader = createMediaFileReader({fileSystem});
+  const contentReader = createContentReader(fileSystem);
+  const editionPage = createPager();
   const nativeCue = gstreamerCue && createGStreamerCueResolver({fileSystem, inspectCue, audioExtensions: EXISTING_CONTEXT_AUDIO_EXTENSIONS});
   const cueOperations = new Map();
   let records = new Map();
   let playlists = [];
   let folders = [];
   let excludedTrackIds = new Set();
-  let importedPlaylistIds = new Set();
+  let importedPlaylistIds = new Set(), importSources = new Map();
+  let editionOverrides = [], bookmarkMigrations = [], publishedOverrideSummary = [];
+  let publishedMigrations = [];
   let initialization;
   let initializationAvailable = false;
+  let futureVersionDetected = false;
   let pending = Promise.resolve();
   let closed = false;
   let revision = 0;
@@ -231,6 +244,12 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
   let publishedRecords = new Map();
   let publishedPlaylists = [];
   let publishedFolders = [];
+  let publishedRoots = [];
+  const rootRefs = new Map();
+  const attemptedProofs = new WeakSet();
+  const proofQueue = new Map(), cueProofQueue = new Map();
+  const lifetime = new AbortController();
+  let proofTask, proofController, bookmarkTask;
   let publishedSnapshot;
   let cuePlaybackRecordTokens = new Map();
   let cuePlaybackPublication = {};
@@ -241,7 +260,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
   let coverReferences = new Map();
 
   function list() {
-    publishedSnapshot ||= { tracks: [...publishedRecords.values()].map(publicTrack), playlists: publishedPlaylists.map(publicPlaylist), folders: [...publishedFolders] };
+    publishedSnapshot ||= { tracks: [...publishedRecords.values()].map(publicTrack), playlists: publishedPlaylists.map(publicPlaylist), folders: [...publishedFolders], roots: publishedRoots.map(({rootRef, label}) => ({rootRef, label})) };
     return { ...structuredClone(publishedSnapshot), ...getSnapshotState() };
   }
 
@@ -251,8 +270,12 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     return { revision, status: getStatus(), eventCursors: { library: { streamId: eventStream, sequence: eventSequence } } };
   }
 
+
   function readOnly(error, backupPath = '') {
     status = { status: 'read-only', readOnly: true, recovered: false, backupPath, message: `The music library is read-only: ${error.message}`, error: { code: error.code || 'ERR_LIBRARY_STORAGE', message: error.message } };
+    proofController?.abort();
+    cueProofQueue.clear();
+    proofQueue.clear();
   }
 
   function publish(changes) {
@@ -290,8 +313,16 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     }
     publishedPlaylists = playlists;
     publishedFolders = folders;
+    publishedRoots = folders.map(folder => {
+      if (!rootRefs.has(folder)) rootRefs.set(folder, `root1_${crypto.randomUUID()}`);
+      return {path: folder, rootRef: rootRefs.get(folder), label: label(folder)};
+    });
+    for (const folder of rootRefs.keys()) if (!folders.includes(folder)) rootRefs.delete(folder);
+    publishedOverrideSummary = overrideSummary(editionOverrides, publishedRecords.values());
+    publishedMigrations = bookmarkMigrations;
     publishedSnapshot = undefined;
-    if (persistUIState && !status.readOnly && (!changes || changes.recordUndo.size)) analysisStore?.project(publishedRecords, changes);
+    if (persistUIState && !status.readOnly && (!changes || changes.recordUndo.size || editionOverrides !== changes.editionOverrides)) analysisStore?.project(publishedRecords, changes);
+    queueProofs(changes);
   }
 
   function changeCoverReference(url, amount) {
@@ -301,6 +332,19 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
   }
 
   function setRecord(record) {
+    const previous = records.get(record.id);
+    if (!isAssetId(record.assetId)) {
+      const same = previous?._sourceIdentity && previous._sourceIdentity === record._sourceIdentity &&
+        previous._cueContentHash === record._cueContentHash && isDeepStrictEqual(previous._analysisRange, record._analysisRange) &&
+        (!record._cuePath || !record._analysisRange || sameCueSelection(previous, record));
+      record = {...record, assetId: same ? previous.assetId : newAssetId()};
+      if (same && previous._contentProof) record._contentProof = previous._contentProof;
+      if (same && previous._legacyAsset) record._legacyAsset = true;
+    }
+    if (previous && previous.assetId !== record.assetId) {
+      transaction.replacedAssets ||= new Map();
+      transaction.replacedAssets.set(record.id, previous);
+    }
     if (!transaction.recordUndo.has(record.id)) transaction.recordUndo.set(record.id, records.get(record.id));
     if (!records.has(record.id)) transaction.orderChanged = true;
     records.set(record.id, record);
@@ -332,7 +376,10 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     }
     if (changes.orderChanged) delta.trackIds = [...records.keys()];
     if (playlists !== changes.playlists) delta.playlists = playlists.map(publicPlaylist);
-    if (folders !== changes.folders) delta.folders = [...folders];
+    if (folders !== changes.folders) {
+      delta.folders = [...folders];
+      delta.roots = publishedRoots.map(({rootRef, label}) => ({rootRef, label}));
+    }
     return delta;
   }
 
@@ -350,13 +397,38 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     notify({ kind: 'library-delta', baseRevision: revision, revision, tracks: [], removedTrackIds: [], status: getStatus() }, { result: false });
   }
 
+  function futureVersionError() {
+    return Object.assign(new Error('This library was written by a newer version.'), {code: 'ERR_LIBRARY_VERSION'});
+  }
+
+  function parseDatabase(bytes, allowCorrupt) {
+    let stored;
+    try {stored = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes));}
+    catch {
+      if (allowCorrupt) return null;
+      throw Object.assign(new Error('曲库文件无法解析，请检查原文件或从备份恢复。'), {code: 'ERR_LIBRARY_PARSE'});
+    }
+    // Lock before interpreting any fields whose shape may have changed.
+    if ((Number.isInteger(stored?.version) && stored.version > LIBRARY_VERSION) ||
+        (Number.isInteger(stored?.metadataVersion) && stored.metadataVersion > METADATA_VERSION)) futureVersionDetected = true;
+    return stored;
+  }
+
   function restoreStored(stored) {
     if (!stored || !Array.isArray(stored.tracks) || !Array.isArray(stored.playlists) || (stored.folders !== undefined && !Array.isArray(stored.folders))) throw new Error('The saved music library has an invalid structure.');
-    if (stored.version !== undefined && stored.version !== 1 && stored.version !== 2) throw Object.assign(new Error('当前版本不支持此曲库格式，请使用兼容版本打开。'), {code: 'ERR_LIBRARY_VERSION'});
+    if (stored.version !== undefined && (!Number.isSafeInteger(stored.version) || stored.version < 1)) {
+      throw Object.assign(new Error('Invalid library version.'), {code: 'ERR_LIBRARY_VERSION'});
+    }
+    const legacy = (stored.version || 1) < LIBRARY_VERSION;
+    const future = futureVersionDetected;
+    const restoredOverrides = legacy || future ? [] : restoreOverrides(stored.editionOverrides || []);
+    const restoredMigrations = legacy || future ? [] : (stored.bookmarkMigrations || []);
+    if (!Array.isArray(restoredMigrations) || restoredMigrations.length > BOOKMARK_MIGRATION_LIMIT ||
+        restoredMigrations.some(record => !record?.old || !record?.target || typeof record.id !== 'string')) throw proofError();
     for (const key of ['excludedTrackIds', 'importedPlaylistIds']) if (stored[key] !== undefined && (!Array.isArray(stored[key]) || stored[key].some(id => typeof id !== 'string'))) throw new Error(`The saved music library ${key} has an invalid structure.`);
     if (stored.revision !== undefined && (!Number.isSafeInteger(stored.revision) || stored.revision < 0)) throw new Error('The saved music library revision is invalid.');
     const restoredRecords = new Map();
-    const aliases = new Map();
+    const aliases = new Map(), assets = new Set();
     let skipped = 0;
     for (const item of stored.tracks) {
       if (typeof item?.path !== 'string' || !path.isAbsolute(item.path) || item.path.includes('\0')) {skipped++; continue;}
@@ -369,11 +441,27 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
         skipped++; continue;
       }
       Object.assign(restored, releaseTags({common: item}));
+      if (!legacy && !future && (!isAssetId(item.assetId) || assets.has(item.assetId))) {skipped++; continue;}
+      restored.assetId = !legacy && isAssetId(item.assetId) && !assets.has(item.assetId) ? item.assetId : newAssetId();
+      assets.add(restored.assetId);
+      if (legacy || item._legacyAsset === true) restored._legacyAsset = true;
+      if (!legacy && !future) {
+        const associated = cueAssociated(item);
+        const work = workTags(undefined, associated ? item._cueWork : item);
+        Object.assign(restored, work);
+        if (associated && work.work) restored._cueWork = work;
+      }
+      if (!legacy && !future && typeof item._physicalPath === 'string' && localAbsolutePath(item._physicalPath)) restored._physicalPath = item._physicalPath;
+      const proof = item._contentProof;
+      if (!legacy && !future && proof && /^[a-f0-9]{64}$/u.test(proof.sha256) && /^[a-f0-9]{64}$/u.test(proof.sample) &&
+          Number.isSafeInteger(proof.size) && proof.size >= 0 && proof.witness === item._sourceIdentity) {
+        restored._contentProof = {sha256: proof.sha256, sample: proof.sample, size: proof.size, witness: proof.witness};
+      }
       if (item._metadataVersion === METADATA_VERSION) restored._metadataVersion = METADATA_VERSION;
       if (restoredRecords.has(base.id) || (typeof item.id === 'string' && aliases.has(item.id))) {skipped++; continue;}
       if (typeof item.id === 'string') aliases.set(item.id, base.id);
       for (const key of ['error', 'metadataError', 'metadataSource', 'source', 'sourceScope', '_sourceSize', '_sourceMtime',
-        '_foobarMetadata', '_foobarSupported', '_fileValid', '_cueMetadata', ...CUE_RECORD_FIELDS]) if (item[key] !== undefined) restored[key] = item[key];
+        '_foobarMetadata', '_foobarSupported', '_fileValid', '_cueMetadata', '_relocationUnresolved', ...CUE_RECORD_FIELDS]) if (item[key] !== undefined) restored[key] = item[key];
       if (typeof item._sourceIdentity === 'string' && /^-?\d{1,20}(?::-?\d{1,20}){4}$/u.test(item._sourceIdentity)) restored._sourceIdentity = item._sourceIdentity;
       for (const key of ['coverUrl', 'coverThumbnailUrl', 'coverLargeUrl', '_embeddedCoverUrl']) if (typeof item[key] === 'string' && COVER_URL.test(item[key])) restored[key] = item[key];
       if (restored.coverUrl && [item.coverWidth, item.coverHeight].every(n => Number.isInteger(n) && n > 0 && n <= 16384)) {
@@ -395,7 +483,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       applySupport(restored);
       restoredRecords.set(base.id, restored);
     }
-    for (const [id, fields] of editionAssignments(restoredRecords.values())) Object.assign(restoredRecords.get(id), fields);
+    for (const [id, fields] of editionAssignments(restoredRecords.values(), restoredOverrides)) Object.assign(restoredRecords.get(id), fields);
     const restoredPlaylists = [], playlistIds = new Set();
     for (const item of stored.playlists) {
       if (typeof item?.id !== 'string' || playlistIds.has(item.id) || typeof item.name !== 'string' || !Array.isArray(item.trackIds) || item.trackIds.some(id => typeof id !== 'string')) {skipped++; continue;}
@@ -409,7 +497,11 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
           // occurrence, but never guess a replacement by filename or title.
           items.push(trackItem(id));
         } else if (entry?.kind === 'missing') {
-          try {items.push(reconnect(missingEntry(entry.original, entry._base, entry._subsong), restoredRecords));}
+          try {
+            const missing = missingEntry(entry.original, entry._base, entry._subsong);
+            if (isAssetId(entry._assetId)) missing._assetId = entry._assetId;
+            items.push(reconnect(missing, restoredRecords));
+          }
           catch {skipped++;}
         } else skipped++;
       }
@@ -423,29 +515,33 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     }
     const restoredFolders = (stored.folders || []).filter(item => typeof item === 'string' && path.isAbsolute(item) && !item.includes('\0'));
     skipped += (stored.folders?.length || 0) - restoredFolders.length;
+    const sources = restoreImportSources(legacy || future ? undefined : stored.importSources, restoredPlaylists, canonicalPath);
+    const mapped = new Set(sources.values());
+    for (const folder of restoredFolders) {
+      const key = canonicalPath(folder), id = importPlaylistId(['folder', key]);
+      if (!sources.has(key) && !mapped.has(id) && restoredPlaylists.some(row => row.id === id && row._importedTrackIds)) sources.set(key, id);
+    }
     return {
-      records: restoredRecords, playlists: restoredPlaylists, skipped,
+      records: restoredRecords, playlists: restoredPlaylists, skipped, importSources: sources,
       folders: [...new Map(restoredFolders.map(item => [canonicalPath(item), path.resolve(item)])).values()],
       excludedTrackIds: new Set(stored.excludedTrackIds || []),
       importedPlaylistIds: new Set(stored.importedPlaylistIds || restoredPlaylists.filter(item => item.source === 'foobar2000').map(item => item.id)),
+      editionOverrides: restoredOverrides, bookmarkMigrations: restoredMigrations,
     };
   }
 
   function startInitialization(options = {}) {
     if (initialization) return initialization;
     initialization = (async () => {
-      let stored, restored, backupPath = '', maintenanceError = '';
+      let bytes, stored, restored, backupPath = '', maintenanceError = '';
       try {
         if (!persistUIState && options.reset === true) throw new Error('只读模式不能重置曲库。');
-        const bytes = persistUIState ? await storage.readDatabase() : await storage.readRegular(storage.databasePath, {missing: true});
+        bytes = persistUIState ? await storage.readDatabase() : await storage.readRegular(storage.databasePath, {missing: true});
         if (bytes !== null) {
-          try {stored = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes));}
-          catch {
-            if (options.reset !== true) throw Object.assign(new Error('曲库文件无法解析，请检查原文件或从备份恢复。'), {code: 'ERR_LIBRARY_PARSE'});
-          }
-          if (options.reset !== true) restored = restoreStored(stored);
+          stored = parseDatabase(bytes, options.reset === true);
+          if (options.reset !== true || futureVersionDetected) restored = restoreStored(stored);
         }
-        if (options.reset === true) {
+        if (options.reset === true && !futureVersionDetected) {
           if (bytes !== null) {
             backupPath = await storage.backup(bytes, 'reset');
             // A verified independent backup is enough to retire older copies;
@@ -454,25 +550,39 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
             await storage.verifyBackup(backupPath, bytes);
           }
           const recoveredRevision = Number.isSafeInteger(stored?.revision) && stored.revision >= 0 ? nextRevision(stored.revision) : 1;
-          await storage.writeDatabase({ version: 2, tracks: [], playlists: [], folders: [], excludedTrackIds: [], importedPlaylistIds: [], revision: recoveredRevision });
+          await storage.writeDatabase(emptyDatabase(recoveredRevision));
           revision = recoveredRevision;
           status = { status: 'recovered', readOnly: false, recovered: true, backupPath, message: 'The library was backed up and reset.' };
           if (maintenanceError) status.maintenanceError = maintenanceError;
           stored = null;
         }
-        if (persistUIState) await storage.assertDirectories(coversDir, { create: true });
+        if (persistUIState && !futureVersionDetected) await storage.assertDirectories(coversDir, { create: true });
       } catch (error) {
         records.clear(); playlists = []; folders = [];
-        readOnly(error, backupPath);
+        readOnly(futureVersionDetected ? futureVersionError() : error, backupPath);
         if (maintenanceError) status.maintenanceError = maintenanceError;
         publish();
         return;
       }
       if (!stored) { publish(); initializationAvailable = true; return; }
       revision = Number.isSafeInteger(stored.revision) && stored.revision >= 0 ? stored.revision : 0;
-      ({ records, playlists, folders, excludedTrackIds, importedPlaylistIds } = restored);
-      if (restored.skipped) {
+      ({ records, playlists, folders, excludedTrackIds, importedPlaylistIds, importSources, editionOverrides, bookmarkMigrations } = restored);
+      if (futureVersionDetected) {
+        readOnly(futureVersionError());
+      } else if (restored.skipped) {
         readOnly(Object.assign(new Error('已跳过 ' + restored.skipped + ' 条异常记录，仅显示可读取的内容，未修改原文件。'), {code: 'ERR_LIBRARY_PARTIAL'}));
+      } else if (persistUIState && stored.version !== LIBRARY_VERSION) {
+        try {
+          if (stored.version === 2) {
+            await storage.assertDatabaseUnchanged();
+            backupPath = await storage.backup(bytes, 'v2-backup');
+            await storage.verifyBackup(backupPath, bytes);
+          }
+          await storage.writeDatabase(database(revision), {verify: true});
+        } catch (error) {
+          if (error.replacement) await storage.restoreReplacement(error.replacement, bytes).catch(() => {});
+          readOnly(error, backupPath);
+        }
       }
       publish();
       initializationAvailable = true;
@@ -610,9 +720,12 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     if (!record || !token || record.subsong !== location.subsong || canonicalPath(record.path) !== canonicalPath(location.path)) {
       throw cuePlaybackFailure('unknown-location');
     }
+    if (input.assetId !== undefined && record.assetId !== input.assetId) throw cuePlaybackFailure('source-changed');
     const result = await nativeCue.resolve(location, {record, folders: publishedFolders});
     if (closed) throw cuePlaybackFailure('closed');
     if (cuePlaybackRecordTokens.get(id) !== token) throw cuePlaybackFailure('record-changed');
+    if (record._sourceIdentity && (record._physicalPath === result.path || !cueAssociated(record)) &&
+        result.witness !== record._sourceIdentity) throw cuePlaybackFailure('source-changed');
     if (record?._cueAuthorizationRoot && !publishedFolders.some(folder => canonicalPath(folder) === canonicalPath(record._cueAuthorizationRoot))) {
       throw cuePlaybackFailure('authorization-mismatch');
     }
@@ -663,8 +776,14 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     return record;
   }
 
-  async function persist() {
-    await storage.writeDatabase({ version: 2, tracks: [...records.values()], playlists, folders, excludedTrackIds: [...excludedTrackIds], importedPlaylistIds: [...importedPlaylistIds], revision: nextRevision(revision) });
+  function emptyDatabase(revision) {
+    return {version: LIBRARY_VERSION, tracks: [], playlists: [], folders: [], excludedTrackIds: [], importedPlaylistIds: [],
+      importSources: {}, editionOverrides: [], bookmarkMigrations: [], revision};
+  }
+
+  function database(revision) {
+    return {version: LIBRARY_VERSION, tracks: [...records.values()], playlists, folders, excludedTrackIds: [...excludedTrackIds],
+      importedPlaylistIds: [...importedPlaylistIds], importSources: Object.fromEntries(importSources), editionOverrides, bookmarkMigrations, revision};
   }
 
   function nextRevision(value) {
@@ -677,24 +796,29 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     if (closed) return Promise.reject(new Error('The music library has been closed.'));
     const task = pending.then(async () => {
       await ensureInitialized();
+      if (futureVersionDetected) throw futureVersionError();
+      if (status.error?.code === 'ERR_LIBRARY_VERSION') throw Object.assign(new Error(status.message), {code: 'ERR_LIBRARY_VERSION'});
       const baseRevision = revision;
       const removedTrackIds = [...records.keys()];
       let backupPath = '', maintenanceError = '';
       try {
         const bytes = await storage.readDatabase();
         if (bytes !== null) {
+          parseDatabase(bytes, true);
+          if (futureVersionDetected) throw futureVersionError();
           backupPath = await storage.backup(bytes, 'reset');
           await storage.pruneBackups(backupPath, bytes).catch(error => { maintenanceError = error.message; });
           await storage.verifyBackup(backupPath, bytes);
         }
-        await storage.writeDatabase({ version: 2, tracks: [], playlists: [], folders: [], excludedTrackIds: [], importedPlaylistIds: [], revision: nextRevision(revision) });
+        await storage.writeDatabase(emptyDatabase(nextRevision(revision)));
         records = new Map(); playlists = []; folders = []; excludedTrackIds = new Set(); importedPlaylistIds = new Set();
+        editionOverrides = []; bookmarkMigrations = []; importSources = new Map();
         revision++;
         status = { status: 'recovered', readOnly: false, recovered: true, backupPath, message: 'The library was backed up and reset.' };
         initializationAvailable = true;
         if (maintenanceError) status.maintenanceError = maintenanceError;
         publish();
-        return notify({ kind: 'library-delta', baseRevision, revision, tracks: [], removedTrackIds, trackIds: [], playlists: [], folders: [], status: getStatus() });
+        return notify({ kind: 'library-delta', baseRevision, revision, tracks: [], removedTrackIds, trackIds: [], playlists: [], folders: [], roots: [], status: getStatus() });
       } catch (error) {
         readOnly(error, backupPath);
         if (maintenanceError) status.maintenanceError = maintenanceError;
@@ -707,41 +831,52 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     return task;
   }
 
-  function mutate(operation, {skipUnchanged = false} = {}) {
+  function mutate(operation, {skipUnchanged = false, alwaysDelta = false, privateUpdate = false, beforeReplace, check} = {}) {
     if (!persistUIState) return Promise.reject(new Error('只读模式不能修改曲库。'));
     if (closed) return Promise.reject(new Error('The music library has been closed.'));
     const task = pending.then(async () => {
       await ensureInitialized();
-      if (status.readOnly) throw new Error(status.message);
+      if (closed || status.readOnly) throw new Error(status.message || 'The library is closed.');
       // Records and playlists are copied only when affected; published references
       // remain immutable until the atomic file replacement succeeds.
-      const changes = { recordUndo: new Map(), playlists, folders, setUndo: [], writablePlaylistIds: new Set(), orderChanged: false };
+      const changes = { recordUndo: new Map(), playlists, folders, importSources, editionOverrides, bookmarkMigrations,
+        setUndo: [], writablePlaylistIds: new Set(), orderChanged: false };
       transaction = changes;
       let saving = false, importSelection;
       try {
         importSelection = await operation();
-        if (skipUnchanged && !changes.recordUndo.size && playlists === changes.playlists && folders === changes.folders && !changes.setUndo.length) {
-          return returnDeltas ? {...makeDelta(changes, revision), unchanged: true} : list();
+        const overridesChanged = editionOverrides !== changes.editionOverrides;
+        if (skipUnchanged && !changes.recordUndo.size && playlists === changes.playlists && folders === changes.folders &&
+            !changes.setUndo.length && !overridesChanged && importSources === changes.importSources && bookmarkMigrations === changes.bookmarkMigrations) {
+          return alwaysDelta || returnDeltas ? {...makeDelta(changes, revision), unchanged: true} : list();
         }
         // A new conflicting tag can also change previously published peers.
-        if (changes.recordUndo.size) {
-          reconcilePlaylists(changes);
-          for (const [id, fields] of editionAssignments(records.values())) {
+        if (!privateUpdate && (changes.recordUndo.size || overridesChanged)) {
+          if (changes.recordUndo.size) reconcilePlaylists(changes);
+          for (const [id, fields] of editionAssignments(records.values(), editionOverrides)) {
             const record = records.get(id);
-            if (record.editionKey !== fields.editionKey || record.editionAmbiguous !== fields.editionAmbiguous ||
-                !isDeepStrictEqual(record.editionDisplay, fields.editionDisplay)) setRecord({...record, ...fields});
+            if (Object.keys(fields).some(key => !isDeepStrictEqual(record[key], fields[key]))) setRecord({...record, ...fields});
+          }
+          if (overridesChanged) {
+            const affected = new Set([...changes.editionOverrides, ...editionOverrides].flatMap(group => group.assetIds));
+            for (const record of records.values()) if (affected.has(record.assetId)) setRecord(record);
           }
         }
         saving = true;
-        await persist();
+        await storage.writeDatabase(database(privateUpdate ? revision : nextRevision(revision)), {beforeReplace, check});
       } catch (error) {
         for (const [id, previous] of changes.recordUndo) { if (previous === undefined) records.delete(id); else records.set(id, previous); }
         // Restoring deleted entries also restores their exact original order.
         if (changes.orderChanged) records = new Map(publishedRecords);
         playlists = changes.playlists;
+        importSources = changes.importSources;
         folders = changes.folders;
+        editionOverrides = changes.editionOverrides;
+        bookmarkMigrations = changes.bookmarkMigrations;
         for (const item of changes.setUndo.reverse()) { if (item.present) item.set.add(item.id); else item.set.delete(item.id); }
-        if (saving) { readOnly(error, status.backupPath); notifyStatus(); }
+        if (saving && !['ERR_STILL_REVISION', 'ERR_RELOCATE_BUSY', 'ERR_RELOCATE_PROOF'].includes(error.code)) {
+          readOnly(error, status.backupPath); notifyStatus();
+        }
         throw error;
       } finally {
         transaction = undefined;
@@ -749,12 +884,31 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
         cueOperations.clear();
         localCovers.clearScan();
       }
+      if (privateUpdate) {
+        for (const [id, before] of changes.recordUndo) {
+          const after = records.get(id);
+          if (!sameCuePlaybackAssociation(before, after)) {
+            cuePlaybackRecordTokens.set(id, {});
+            cuePlaybackPublication = {};
+          }
+          publishedRecords.set(id, after);
+        }
+        publishedMigrations = bookmarkMigrations;
+        scheduleProofs();
+        return;
+      }
       const baseRevision = revision;
       revision++;
+      if (editionOverrides !== changes.editionOverrides) {
+        try {
+          beforePublish?.([...changes.recordUndo.keys()].map(id => records.get(id)).filter(Boolean).map(publicTrack));
+        } catch { /* A publication observer cannot undo the commit. */ }
+      }
       publish(changes);
-      const update = notify(makeDelta(changes, baseRevision));
+      const delta = makeDelta(changes, baseRevision);
+      const update = notify(delta);
       // Import selection details are for the caller only, after the same commit.
-      return importSelection ? { ...update, importSelection } : update;
+      return importSelection ? { ...(alwaysDelta ? delta : update), importSelection } : alwaysDelta ? delta : update;
     });
     pending = task.catch(() => {});
     return task;
@@ -765,9 +919,21 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     return localCovers.save(picture.data);
   }
 
-  function parseTrackFile(file, identity, authenticated) {
+  function incompleteContainer(metadata) {
+    // WaveParser can return normally at EOF, with only a quality warning or
+    // the PCM header and no samples. Tag encoding warnings are not evidence.
+    const {format, quality} = metadata;
+    if (format?.container === 'WAVE' && format.codec === 'PCM' && !format.numberOfSamples) return true;
+    return quality?.warnings?.some(({message}) =>
+      /\b(?:size|length|offset) exceed(?:s|ing)? (?:the )?(?:file|stream|remaining)\b/iu.test(message) ||
+      /\bunexpected end of (?:file|stream|data)\b/iu.test(message) ||
+      /\b(?:truncated|incomplete)\b/iu.test(message) && /\b(?:chunk|audio|data|container|stream|file|frame|packet|header)\b/iu.test(message));
+  }
+
+  function parseTrackFile(file, identity, authenticated, staging) {
     const cacheKey = identity && `${authenticated ? 'cue' : 'file'}\0${file}\0${identity}`;
-    let parsing = cacheKey && parseCache.get(cacheKey);
+    const cache = staging || parseCache;
+    let parsing = cacheKey && cache.get(cacheKey);
     if (parsing) return parsing;
     parsing = (async () => {
       const options = { duration: true, skipCovers: false, maxMemoryAllocation: 16 * 1024 * 1024 };
@@ -782,22 +948,23 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
         selectCover = parser.selectCover;
         metadata = await parseFile(file, options);
       }
+      if (staging && incompleteContainer(metadata)) throw new Error('Incomplete audio container.');
       const cover = typeof selectCover === 'function' ? selectCover(metadata.common?.picture) : metadata.common?.picture?.[0];
       try {
         if (identity && audioFileIdentity(await fileSystem.stat(file, {bigint: true})) !== identity) throw new Error('The audio file changed while its metadata was being read.');
-        metadata.coverUrl = await saveCover(cover);
+        if (!staging) metadata.coverUrl = await saveCover(cover);
       } finally {stripCoverPictures(metadata);}
       return metadata;
     })();
     // A bounded cache shares container reads without retaining an entire large library's cover bytes.
-    if (cacheKey) parseCache.set(cacheKey, parsing);
-    if (parseCache.size > 16) parseCache.delete(parseCache.keys().next().value);
+    if (cacheKey) cache.set(cacheKey, parsing);
+    if (cache.size > 16) cache.delete(cache.keys().next().value);
     return parsing;
   }
 
-  async function readTrack(filePath, subsong = 0, foobarMetadata, force = false, cueMetadata, backingFile) {
+  async function readTrack(filePath, subsong = 0, foobarMetadata, force = false, cueMetadata, backingFile, staging) {
     const base = emptyTrack(filePath, subsong);
-    const previous = records.get(base.id);
+    const previous = staging ? undefined : records.get(base.id);
     const savedFoobarMetadata = previous?._foobarMetadata || (previous?.source === 'foobar2000' ? cleanMetadata(previous) : undefined);
     const sourceMetadata = foobarMetadata ? cleanMetadata(foobarMetadata) : savedFoobarMetadata || (cueMetadata ? cleanMetadata(cueMetadata) : previous?._cueMetadata);
     const sourceSupported = foobarMetadata ? foobarMetadata.supported !== false && normalizeSubsong(foobarMetadata.subsong) !== null : previous?._foobarSupported;
@@ -805,6 +972,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     const sourceFields = sourceMetadata ? foobarSource
       ? {source: 'foobar2000', sourceScope: 'existing-playlists', metadataSource: 'foobar2000', _foobarMetadata: sourceMetadata, _foobarSupported: sourceSupported, ...(foobarMetadata ? {_cueValidationError: ''} : {})}
       : {source: 'cue', sourceScope: 'explicit-import', metadataSource: 'cue', _cueMetadata: sourceMetadata} : {};
+    const localCueWork = cueMetadata ? workTags(undefined, cueMetadata) : previous?._cueWork;
     const cueFields = {};
     for (const key of CUE_RECORD_FIELDS) if (previous?.[key] !== undefined) cueFields[key] = previous[key];
     const metadataPath = backingFile || base.path;
@@ -814,10 +982,15 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     // A link can still resolve to the exact file whose metadata was cached.
     try { ({stat} = await mediaReader.inspect(metadataPath)); }
     catch (error) { return unavailable(error); }
-    transaction.refreshReads?.set(base.id, base.path);
+    if (!staging) transaction.refreshReads?.set(base.id, base.path);
     const identity = audioFileIdentity(stat);
     if (!force && identity && previous?._fileValid && previous._metadataVersion === METADATA_VERSION && previous._sourceIdentity === identity) {
       const reused = {...previous};
+      if (cueMetadata) {
+        Object.assign(reused, localCueWork);
+        if (localCueWork.work) reused._cueWork = localCueWork;
+        else delete reused._cueWork;
+      }
       if (foobarMetadata || cueMetadata) {
         Object.assign(reused, sourceFields);
         if (foobarMetadata && previous.source === 'foobar2000') {
@@ -837,9 +1010,10 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       return localCovers.decorate(applySupport(reused), embedded);
     }
     let record = { ...base, ...cueFields, ...(sourceMetadata || {}), ...sourceFields, _metadataVersion: METADATA_VERSION };
+    if (localCueWork?.work) Object.assign(record, localCueWork, {_cueWork: localCueWork});
     let embeddedUrl = '';
     try {
-      const metadata = await parseTrackFile(metadataPath, identity, Boolean(backingFile));
+      const metadata = await parseTrackFile(metadataPath, identity, Boolean(backingFile), staging);
       const { common = {}, format = {} } = metadata;
       const extracted = cleanMetadata({
         title: common.title, artist: common.artist || common.artists, album: common.album,
@@ -848,10 +1022,13 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
         sampleRate: format.sampleRate, bitsPerSample: format.bitsPerSample, channels: format.numberOfChannels,
       });
       // File/container metadata is not an individual subsong's title or duration.
-      if (base.subsong > 0 || cueMetadata || previous?._cueVerified || ['.cue', '.iso'].includes(path.extname(base.path).toLowerCase())) {
+      const container = base.subsong > 0 || cueMetadata || previous?._cueVerified || ['.cue', '.iso'].includes(path.extname(base.path).toLowerCase());
+      if (container) {
         for (const key of CUE_TAG_FIELDS) delete extracted[key];
       }
-      record = { ...record, ...extracted, ...releaseTags(metadata), metadataSource: sourceMetadata && (base.subsong > 0 || cueMetadata) ? foobarSource ? 'foobar2000' : 'cue' : 'file', _fileValid: true, valid: true, error: '', metadataError: '' };
+      record = { ...record, ...extracted, ...releaseTags(metadata), ...(!container ? workTags(metadata.native) : {}),
+        metadataSource: sourceMetadata && (base.subsong > 0 || cueMetadata) ? foobarSource ? 'foobar2000' : 'cue' : 'file',
+        _fileValid: true, valid: true, error: '', metadataError: '' };
       if (identity) record._sourceIdentity = identity;
       embeddedUrl = metadata.coverUrl;
     } catch (error) {
@@ -866,7 +1043,8 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       // Cache parsing failures only for the same safe file.
       if (identity && audioFileIdentity(current) === identity) record._sourceIdentity = identity;
     }
-    return applySupport(await localCovers.decorate(record, embeddedUrl));
+    record._physicalPath = metadataPath;
+    return applySupport(staging ? record : await localCovers.decorate(record, embeddedUrl));
   }
 
   async function discover(folderPath, { strict = true } = {}) {
@@ -894,7 +1072,541 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     return found;
   }
 
-  async function discoverNativeCue(prepared, existing) {
+  function enqueueProof(row, file, witness, needsWork, patch, recheck) {
+    if (!file || !witness) return;
+    const key = `${file}\0${witness}`;
+    if (!proofQueue.has(key)) proofQueue.set(key, {file, witness, rows: new Map(), needsWork: false});
+    const group = proofQueue.get(key);
+    group.rows.set(row.id, {row, patch, recheck});
+    group.needsWork ||= needsWork;
+  }
+
+  // Resolve old selections before grouping the physical reads. A sheet path
+  // is never evidence for an audio file, even for a legacy opaque subsong.
+  async function prepareCueProofs(rows, signal) {
+    const [first] = rows;
+    const embedded = Boolean(first._embeddedCueWitness);
+    const root = first._cueAuthorizationRoot || '';
+    if (!embedded && (!localAbsolutePath(first._cuePath) || path.extname(first._cuePath).toLowerCase() !== '.cue' ||
+        path.resolve(first._cuePath) !== first._cuePath || (root && (!publishedFolders.includes(root) || !cuePlaybackWithin(root, first._cuePath))))) return;
+    const sheet = embedded ? await nativeCue.inspectEmbeddedFlac(first.path) :
+      await inspectCue(first._cuePath, {authorizationRoot: root || undefined});
+    if (!sheet) return;
+    if (!embedded) validateCueAuthorization(sheet, root);
+    const cache = new Map();
+    const sheetWitness = !embedded && rows.some(row => row._legacyAsset && !row._physicalPath && row.path === row._cuePath && !row._analysisRange) ?
+      (await mediaReader.inspect(first._cuePath)).identity : null;
+    for (const row of rows) {
+      signal.throwIfAborted();
+      if (publishedRecords.get(row.id) !== row) continue;
+      const track = embedded ? sheet.tracks.find(item => item.number === row._cueTrackNumber) : matchCueTrack(sheet, row);
+      if (!track) continue;
+      const file = embedded ? row.path : track.path;
+      const witness = embedded ? sheet.witness : sheet.referenceIdentity(file);
+      const range = {startNs: track.startNs, stopNs: track.stopNs};
+      const legacySheet = sheetWitness && row._legacyAsset && row.path === row._cuePath && !row._physicalPath && !row._analysisRange &&
+        row._sourceIdentity === sheetWitness && row._cueContentHash === sheet.request.contentHash && row._cueSafetyHash === sheet.safetyHash;
+      if (!witness || (row._sourceIdentity && row._sourceIdentity !== witness && !legacySheet) ||
+          (row._physicalPath && row._physicalPath !== file) || (row._analysisRange && !isDeepStrictEqual(row._analysisRange, range)) ||
+          (row._cueTrackNumber !== undefined && row._cueTrackNumber !== track.number)) continue;
+      const patch = {_physicalPath: file, _sourceIdentity: witness, _analysisRange: range, _cueTrackNumber: track.number};
+      if (embedded) {
+        if (row._embeddedCueWitness !== witness) continue;
+        patch._sampleRange = {startSample: track.startSample, stopSample: track.stopSample, sampleRate: track.sampleRate};
+        if (row._sampleRange && !isDeepStrictEqual(row._sampleRange, patch._sampleRange)) continue;
+      } else {
+        if ((row._cueContentHash && row._cueContentHash !== sheet.request.contentHash) ||
+            (row._cueSafetyHash && row._cueSafetyHash !== sheet.safetyHash) ||
+            (row._cueTrackCount !== undefined && row._cueTrackCount !== sheet.request.trackCount)) continue;
+        Object.assign(patch, {_cueContentHash: sheet.request.contentHash, _cueSafetyHash: sheet.safetyHash,
+          _cueTrackCount: sheet.request.trackCount, _cueOrder: sheet.tracks.indexOf(track), _cueAuthorizationRoot: root});
+        if (!row.sampleRate) {
+          const rate = (await parseTrackFile(file, witness, true, cache)).format?.sampleRate;
+          if (!Number.isSafeInteger(rate) || rate <= 0) continue;
+          patch.sampleRate = rate;
+        }
+      }
+      enqueueProof(row, file, witness, false, patch, sheet.recheck);
+    }
+  }
+
+  function queueProofs(changes) {
+    if (!backgroundProofs || !persistUIState || closed || status.readOnly || status.recovered) return;
+    if (!changes) {proofQueue.clear(); cueProofQueue.clear();}
+    for (const id of changes?.recordUndo.keys() || publishedRecords.keys()) {
+      const row = publishedRecords.get(id);
+      if (!row?.valid || !row.supported || attemptedProofs.has(row)) continue;
+      const cue = cueAssociated(row);
+      if (cue && nativeCue && (row._embeddedCueWitness || row._cueVerified && row._cuePath) &&
+          (!row._contentProof || !row._physicalPath || !row._analysisRange || (row._embeddedCueWitness ? !row._sampleRange : !row._cueContentHash || !row.sampleRate))) {
+        const key = JSON.stringify([row._embeddedCueWitness ? row.path : row._cuePath, row._cueAuthorizationRoot, Boolean(row._embeddedCueWitness)]);
+        if (!cueProofQueue.has(key)) cueProofQueue.set(key, new Map());
+        cueProofQueue.get(key).set(id, row);
+        continue;
+      }
+      if (cue) continue;
+      const needsWork = row._metadataVersion !== METADATA_VERSION && row.subsong === 0;
+      if (!row._contentProof || needsWork) enqueueProof(row, row.path, row._sourceIdentity, needsWork);
+    }
+    scheduleProofs();
+  }
+
+  function scheduleProofs() {
+    if (proofTask || (!proofQueue.size && !cueProofQueue.size) || closed || status.readOnly || status.recovered) return;
+    const controller = proofController = new AbortController();
+    proofTask = new Promise(resolve => setImmediate(resolve)).then(async () => {
+      const completed = [];
+      const signal = AbortSignal.any([controller.signal, lifetime.signal]);
+      let scanned = 0;
+      for (const [key, group] of cueProofQueue) {
+        signal.throwIfAborted();
+        if (scanned++ === 8) return;
+        cueProofQueue.delete(key);
+        const rows = [...group.values()].filter(row => publishedRecords.get(row.id) === row);
+        if (rows.length) try {await prepareCueProofs(rows, signal);} catch { /* Leave unverifiable selections untouched. */ }
+      }
+      for (const [key, group] of proofQueue) {
+        if (controller.signal.aborted) return;
+        if (scanned++ === 8) break;
+        proofQueue.delete(key);
+        const {file, witness, needsWork} = group;
+        const rows = [...group.rows.values()].filter(({row}) => publishedRecords.get(row.id) === row && !attemptedProofs.has(row));
+        if (!rows.length) continue;
+        for (const {row} of rows) attemptedProofs.add(row);
+        try {
+          const proof = rows.find(({row}) => row._contentProof?.witness === witness)?.row._contentProof ||
+            await contentReader.read(file, witness, {signal});
+          let work;
+          if (needsWork) {
+            try {
+              const metadata = await parseTrackFile(file, witness, false, new Map());
+              work = {...workTags(metadata.native), _metadataVersion: METADATA_VERSION};
+            } catch { /* Explicit refresh can retry inaccessible metadata. */ }
+          }
+          completed.push({rows, proof, work});
+        } catch { /* An unreadable source remains eligible for a later refresh. */ }
+      }
+      if (!completed.length || controller.signal.aborted) return;
+      const check = () => {if (signal.aborted) throw revisionError();};
+      const install = async visible => {
+        const checks = new Set();
+        await mutate(() => {
+          check();
+          for (const {rows, proof, work} of completed) for (const {row, patch, recheck} of rows) {
+            if (patch?._cueAuthorizationRoot && !folders.includes(patch._cueAuthorizationRoot)) continue;
+            const tags = !cueAssociated(row) && work;
+            if (Boolean(tags || patch?.sampleRate) !== visible || records.get(row.id) !== row) continue;
+            const next = {...row, ...tags, ...patch, _contentProof: proof};
+            if (!isDeepStrictEqual(row, next)) {
+              if (recheck) checks.add(recheck);
+              setRecord(next);
+            }
+          }
+        }, {skipUnchanged: true, privateUpdate: !visible, check, async beforeReplace() {
+          for (const recheck of checks) {
+            check();
+            try {await recheck();} catch {throw proofError();}
+          }
+        }});
+      };
+      await install(false);
+      if (completed.some(result => result.work || result.rows.some(item => item.patch?.sampleRate))) await install(true);
+    }).catch(() => {}).finally(() => {
+      proofTask = null;
+      proofController = null;
+      scheduleProofs();
+    });
+  }
+
+  function cueGroup(row) {
+    if (row._cuePath) return `external:${canonicalPath(row._cuePath)}`;
+    if (row._embeddedCueWitness) return `embedded:${canonicalPath(row._physicalPath || row.path)}`;
+  }
+
+  async function scanFolder(folder, {signal, maxEntries = 5000, budget = {bytes: 0}, source} = {}) {
+    if (!localAbsolutePath(folder)) throw proofError();
+    const root = await mediaReader.assertDirectory(folder);
+    const rootIdentity = await verifyWatchRoot(root);
+    const files = [], dependencies = [], witnesses = new Map(), directories = new Map(), cache = new Map(), tracks = [], proofByFile = new Map();
+    async function directoryWitness(directory) {
+      const stat = await fileSystem.lstat(directory, {bigint: true});
+      if (!stat.isDirectory() || stat.isSymbolicLink()) throw proofError();
+      return `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    }
+    let entries = 0;
+    async function walk(directory, depth) {
+      signal?.throwIfAborted();
+      if (depth > 48) throw scopeError();
+      await mediaReader.assertDirectory(directory);
+      directories.set(directory, await directoryWitness(directory));
+      const children = await fileSystem.readdir(directory, {withFileTypes: true});
+      children.sort((a, b) => a.name.localeCompare(b.name, 'en'));
+      for (const child of children) {
+        signal?.throwIfAborted();
+        if (++entries > maxEntries) throw scopeError();
+        const file = path.join(directory, child.name);
+        if (child.isSymbolicLink()) continue;
+        if (child.isDirectory()) await walk(file, depth + 1);
+        else if (child.isFile() && AUDIO_EXTENSIONS.has(path.extname(file).toLowerCase()) &&
+            !/^(?:\.|~)|(?:\.partial|\.tmp|\.part)\.[^.]+$/iu.test(child.name)) files.push(file);
+      }
+    }
+    await walk(root, 0);
+    files.sort();
+    const sourcePath = file => source ? path.join(root, path.relative(source.path, file)) : file;
+    const known = source?.tracks || [...publishedRecords.values()];
+    const offline = new Set();
+    if (source && known.length > maxEntries) throw scopeError();
+    if (source) for (const row of known) {
+      signal?.throwIfAborted();
+      if (!row._legacyAsset || row._contentProof) continue;
+      try {await mediaReader.inspect(row._physicalPath || row.path);}
+      catch (error) {
+        if (['ENOENT', 'ENOTDIR'].includes(error.code)) offline.add(row.id);
+      }
+    }
+    const samples = source && !offline.size ? new Set(known.flatMap(row => row._contentProof?.sample || [])) : undefined;
+    const unstable = new Set(), verifiedCues = new Map(), groups = [];
+    let stagedCount = 0;
+    async function stage(group, row) {
+      signal?.throwIfAborted();
+      if (!row.valid || row.metadataError || !row.supported) throw proofError();
+      const file = row._physicalPath;
+      if (!isWithin(root, file)) throw proofError();
+      const current = await mediaReader.inspect(file);
+      if (row._sourceIdentity !== current.identity) throw proofError();
+      if (!proofByFile.has(file)) {
+        const previous = !source && publishedRecords.get(row.id)?._contentProof;
+        proofByFile.set(file, previous?.witness === current.identity ? previous :
+          await contentReader.read(file, current.identity, {signal, budget, samples}));
+      }
+      const proof = proofByFile.get(file);
+      if (proof.witness !== current.identity) throw proofError();
+      group.rows.push({...row, _contentProof: proof});
+      if (++stagedCount > maxEntries) throw scopeError();
+    }
+    async function scanFile(file, group) {
+      const add = row => stage(group, row);
+      const extension = path.extname(file).toLowerCase();
+      if (extension === '.iso') return;
+      if (extension === '.cue') {
+        if (!nativeCue) return;
+        const prepared = await inspectCue(file, {authorizationRoot: root});
+        validateCueAuthorization(prepared, root);
+        group.check = prepared.recheck;
+        group.key = `external:${group.paths[0]}`;
+        group.paths.push(...prepared.request.references.map(canonicalPath));
+        const aliases = known.filter(row => row._cuePath && canonicalPath(sourcePath(row._cuePath)) === group.paths[0]).map(row => ({
+          ...row, path: sourcePath(row.path),
+        }));
+        const cueItems = await discoverNativeCue(prepared, aliases, cache);
+        for (const item of cueItems) {
+          const row = await readTrack(item.path, item.subsong, undefined, true, item, item.backingFile, cache);
+          await add(applySupport({...row, _cueVerified: true, _cuePath: file, _cueAuthorizationRoot: root,
+            _cueContentHash: prepared.request.contentHash, _cueSafetyHash: prepared.safetyHash, _cueTrackCount: prepared.request.trackCount,
+            _cueTrackNumber: item.cueTrackNumber, _cueOrder: item.cueOrder, _cueValidationError: '',
+            _analysisRange: {startNs: item.startNs, stopNs: item.stopNs}}));
+        }
+        return;
+      }
+      const inspectEmbedded = extension === '.flac' && supportsSubsongs && nativeCue;
+      const sheet = inspectEmbedded ? await nativeCue.inspectEmbeddedFlac(file) : null;
+      if (inspectEmbedded) group.key = `embedded:${group.paths[0]}`;
+      if (sheet?.tracks.length) {
+        group.check = sheet.recheck;
+        const before = known.filter(row => row._embeddedCueWitness && canonicalPath(sourcePath(row.path)) === group.paths[0]);
+        const tags = await parseTrackFile(file, sheet.witness, true, cache);
+        const descriptions = describeEmbeddedFlac(sheet.tracks, tags);
+        for (const [order, track] of sheet.tracks.entries()) {
+          const aliases = before.filter(row => row._cueTrackNumber === track.number);
+          for (const {subsong} of aliases.length ? aliases : [{subsong: track.number}]) {
+            const row = await readTrack(file, subsong, undefined, true, descriptions[order], file, cache);
+            await add(applySupport({...row, trackNumber: track.number, duration: track.duration, _embeddedCueWitness: sheet.witness,
+              _cueTrackNumber: track.number, _cueValidationError: '', _analysisRange: {startNs: track.startNs, stopNs: track.stopNs},
+              _sampleRange: {startSample: track.startSample, stopSample: track.stopSample, sampleRate: track.sampleRate}}));
+          }
+        }
+        return;
+      }
+      await add(await readTrack(file, 0, undefined, true, undefined, undefined, cache));
+    }
+    // Publish a sheet and all its dependencies together, never a prefix of
+    // its tracks. Relocation still requires a fully proved directory.
+    for (const file of files) {
+      signal?.throwIfAborted();
+      const group = {paths: [canonicalPath(file)], rows: []};
+      try {
+        await scanFile(file, group);
+        groups.push(group);
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (source || error.code === 'ERR_RELOCATE_SCOPE') throw error;
+        for (const dependency of group.paths) unstable.add(dependency);
+        // A half-written sheet may fail before inspectCue can return its
+        // references. Keep its previously verified backing files intact too.
+        if (path.extname(file).toLowerCase() === '.cue') {
+          for (const row of known) {
+            if (row._cuePath && canonicalPath(row._cuePath) === group.paths[0] && row._physicalPath) {
+              unstable.add(canonicalPath(row._physicalPath));
+            }
+          }
+        }
+      }
+    }
+    for (const group of groups) {
+      if (group.paths.some(file => unstable.has(file))) continue;
+      if (group.check) dependencies.push(group.check);
+      if (group.key) verifiedCues.set(group.key, new Set(group.rows.filter(row => cueGroup(row) === group.key).map(row => row.id)));
+      for (const row of group.rows) {
+        witnesses.set(row._physicalPath, row._sourceIdentity);
+        tracks.push(row);
+      }
+    }
+    async function recheck() {
+      if (await verifyWatchRoot(root) !== rootIdentity) throw proofError();
+      for (const [directory, witness] of directories) if (await directoryWitness(directory) !== witness) throw proofError();
+      for (const check of dependencies) await check();
+      for (const [file, identity] of witnesses) await mediaReader.verify(file, identity);
+    }
+    await recheck();
+    return {tracks, offline, recheck, unstable, verifiedCues,
+      signature: JSON.stringify([rootIdentity, [...directories], [...witnesses], tracks, [...unstable]])};
+  }
+
+  async function verifyWatchRoot(folder) {
+    if (!localAbsolutePath(folder)) throw proofError();
+    await mediaReader.assertDirectory(folder);
+    const stat = await fileSystem.lstat(folder, {bigint: true});
+    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.ino === 0n) throw proofError();
+    return `${stat.dev}:${stat.ino}`;
+  }
+
+  function rootSource(rootRef) {
+    const root = publishedRoots.find(item => item.rootRef === rootRef);
+    if (!root) return null;
+    return {...root, tracks: [...publishedRecords.values()].filter(row =>
+      isWithin(root.path, row.path) && (!row._cuePath || isWithin(root.path, row._cuePath)) &&
+      (!row._physicalPath || isWithin(root.path, row._physicalPath)))};
+  }
+
+  function proofSegment(row) {
+    const segment = {path: row._physicalPath || row.path, witness: row._contentProof?.witness,
+      ...(row._analysisRange || {startNs: 0, stopNs: -1})};
+    if (row._sampleRange) segment.sampleRange = row._sampleRange;
+    return segment;
+  }
+
+  function prepareBookmarkMigration(saved, before, after) {
+    if (!saved || saved.trackId !== before.id || !before._contentProof || before._contentProof.sha256 !== after._contentProof?.sha256) return null;
+    try {bookmarkStart(saved, before, proofSegment(before));} catch {return null;}
+    const {revision, trackId, subsong, identityHash, rangeHash, positionMs} = saved;
+    return {id: crypto.randomUUID(), digest: before._contentProof.sha256,
+      old: {revision, trackId, subsong, identityHash, rangeHash, positionMs, path: before.path},
+      target: {trackId: after.id, assetId: before.assetId, segment: proofSegment(after)}};
+  }
+
+  async function verifyBookmarkMigration(migration) {
+    const {target, digest} = migration;
+    const record = publishedRecords.get(target.trackId);
+    if (!record?.valid || !record.supported || record.assetId !== target.assetId || !digest || record._contentProof?.sha256 !== digest ||
+        record._sourceIdentity !== target.segment?.witness || !isDeepStrictEqual(proofSegment(record), target.segment)) throw proofError();
+    const segment = await resolveGStreamerLocation({path: record.path, subsong: record.subsong});
+    if (segment.path !== target.segment.path || segment.witness !== target.segment.witness ||
+        segment.startNs !== target.segment.startNs || segment.stopNs !== target.segment.stopNs ||
+        !isDeepStrictEqual(segment.sampleRange, target.segment.sampleRange)) throw proofError();
+    const proof = await contentReader.read(segment.path, segment.witness, {signal: lifetime.signal});
+    if (proof.sha256 !== digest || publishedRecords.get(record.id) !== record) throw proofError();
+    return {track: record, segment};
+  }
+
+  function recoverBookmarks() {
+    if (bookmarkTask) return bookmarkTask;
+    if (!persistUIState || closed || status.readOnly || !resumeBookmark || !publishedMigrations.length) return Promise.resolve();
+    const outstanding = [...publishedMigrations];
+    bookmarkTask = (async () => {
+      for (const record of outstanding) {
+        if (closed || status.readOnly) return;
+        const {done, migrated} = await resumeBookmark.migrate(record, {verifyBookmarkMigration});
+        if (!done) continue;
+        await mutate(() => {
+          bookmarkMigrations = bookmarkMigrations.filter(row => row.id !== record.id);
+        }, {skipUnchanged: true, privateUpdate: true});
+        if (migrated && onBookmarkMigrated) {
+          const libraryRevision = revision;
+          void Promise.resolve().then(() => onBookmarkMigrated({libraryRevision})).catch(() => {});
+        }
+      }
+    })().catch(() => {}).finally(() => {bookmarkTask = null;});
+    return bookmarkTask;
+  }
+
+  async function applyRelocation(entry, selected, allowed, guard = () => true) {
+    if (publishedMigrations.length) await recoverBookmarks();
+    let saved;
+    if (persistUIState && resumeBookmark) {
+      // Never wait on the bookmark queue from inside the library write queue.
+      let snapshot = await resumeBookmark.migrationSnapshot();
+      if (snapshot.state === 'unknown') snapshot = await resumeBookmark.migrationSnapshot();
+      if (snapshot.state !== 'none' && snapshot.state !== 'ready') {
+        throw Object.assign(new Error('Bookmark storage is unavailable.'), {code: 'ERR_RELOCATE_BUSY'});
+      }
+      saved = snapshot.bookmark;
+    }
+    let result;
+    const check = () => {
+      if (!allowed() || !guard()) throw Object.assign(new Error('Relocation is temporarily blocked by playback.'), {code: 'ERR_RELOCATE_BUSY'});
+    };
+    await mutate(async () => {
+      check();
+      if (entry.revision !== revision) throw revisionError();
+      if (!folders.includes(entry.root) || folders.some(folder => folder !== entry.root &&
+          (isWithin(folder, entry.target) || isWithin(entry.target, folder))) ||
+          isWithin(entry.root, entry.target) || isWithin(entry.target, entry.root)) throw conflictError();
+      const beforeIds = new Set(), afterIds = new Set();
+      for (const {before, after} of selected) {
+        const current = records.get(before.id);
+        if (beforeIds.has(before.id) || afterIds.has(after.id) || records.has(after.id) ||
+            !current || current.assetId !== before.assetId || current._sourceIdentity !== before._sourceIdentity ||
+            !isWithin(entry.target, after.path) || !isWithin(entry.target, after._physicalPath) ||
+            (after._cuePath && !isWithin(entry.target, after._cuePath))) throw conflictError();
+        beforeIds.add(before.id);
+        afterIds.add(after.id);
+      }
+      const mapping = new Map();
+      const proven = selected.filter(({item}) => item.proofLevel === 'verified');
+      for (const {item, before, after} of selected) {
+        const verified = item.proofLevel === 'verified';
+        const pending = bookmarkMigrations.filter(({target}) => target.trackId === before.id || target.assetId === before.assetId);
+        if (pending.length) {
+          const [chain] = pending;
+          if (!verified || pending.length !== 1 || !sameProvenSelection(before, after) ||
+              chain.target.trackId !== before.id || chain.target.assetId !== before.assetId ||
+              chain.digest !== before._contentProof.sha256 || !isDeepStrictEqual(chain.target.segment, proofSegment(before)) ||
+              !saved || !['trackId', 'revision', 'subsong', 'identityHash', 'rangeHash', 'positionMs'].every(key => saved[key] === chain.old[key])) throw conflictError();
+          const target = {trackId: after.id, assetId: before.assetId, segment: proofSegment(after)};
+          bookmarkMigrations = bookmarkMigrations.map(row => row === chain ? {...row, id: crypto.randomUUID(), target} : row);
+        }
+        let moved = {...after, assetId: before.assetId};
+        if (verified) {
+          const {coverUrl, coverThumbnailUrl, coverLargeUrl, coverWidth, coverHeight, coverSource, _coverVariants, _embeddedCoverUrl} = before;
+          moved = {...moved, coverUrl, coverThumbnailUrl, coverLargeUrl, coverWidth, coverHeight, coverSource, _coverVariants, _embeddedCoverUrl};
+          const migration = !pending.length && prepareBookmarkMigration(saved, before, after);
+          if (migration) {
+            if (bookmarkMigrations.length >= BOOKMARK_MIGRATION_LIMIT) throw conflictError();
+            bookmarkMigrations = [...bookmarkMigrations, migration];
+          }
+        }
+        deleteRecord(before.id);
+        setRecord(moved);
+        mapping.set(before.id, after.id);
+      }
+      const provenEmbedded = new Map(proven.filter(({before}) => before._embeddedCueWitness).map(({before, after}) => [after.path, before]));
+      for (const target of entry.scanned || []) {
+        const original = provenEmbedded.get(target.path);
+        if (!target._embeddedCueWitness || !original || original._contentProof.sha256 !== target._contentProof?.sha256) continue;
+        const oldKey = embeddedFlacExclusion(original.path, target._cueTrackNumber);
+        if (!excludedTrackIds.has(oldKey)) continue;
+        setMembership(excludedTrackIds, oldKey, false);
+        setMembership(excludedTrackIds, embeddedFlacExclusion(target.path, target._cueTrackNumber), true);
+      }
+      for (const id of [...excludedTrackIds]) {
+        const matched = proven.find(({before}) => before.id === id ||
+          (before._embeddedCueWitness && embeddedFlacExclusion(before.path, before._cueTrackNumber) === id));
+        if (!matched) continue;
+        const {before, after} = matched;
+        setMembership(excludedTrackIds, id, false);
+        setMembership(excludedTrackIds, id === before.id ? after.id : embeddedFlacExclusion(after.path, after._cueTrackNumber), true);
+      }
+      const replaceId = id => mapping.get(id) || id;
+      for (const playlist of playlists) {
+        const items = playlist._items.map(item => {
+          if (item.kind === 'track') return trackItem(replaceId(item.trackId));
+          const match = proven.find(({before}) => item._file === before.path && item._subsong === before.subsong &&
+            (!item._assetId || item._assetId === before.assetId));
+          return match ? trackItem(match.after.id) : item;
+        });
+        const imported = playlist._importedTrackIds?.map(replaceId);
+        Object.assign(requirePlaylist(playlist.id), {_items: items, trackIds: playableIds(items, records),
+          ...(imported ? {_importedTrackIds: imported} : {})});
+      }
+      for (const row of [...records.values()]) {
+        if (!afterIds.has(row.id) && isWithin(entry.root, row.path)) {
+          setRecord({...row, valid: false, _fileValid: false, _relocationUnresolved: true, error: 'The original library location is unavailable.'});
+        }
+      }
+      const relocated = new Map();
+      for (const [source, id] of importSources) {
+        const destination = isWithin(entry.root, source) ? canonicalPath(path.join(entry.target, path.relative(entry.root, source))) : source;
+        if (relocated.has(destination)) throw conflictError();
+        relocated.set(destination, id);
+      }
+      importSources = relocated;
+      folders = folders.map(folder => isWithin(entry.root, folder) ? path.join(entry.target, path.relative(entry.root, folder)) : folder);
+      result = {revision: nextRevision(revision), moved: mapping.size, unresolved: entry.unresolved - mapping.size,
+        bookmarkPending: bookmarkMigrations.length > 0};
+    }, {alwaysDelta: true, check, async beforeReplace() {
+      try {await entry.recheck();} catch {throw proofError();}
+    }});
+    if (result.bookmarkPending) void recoverBookmarks();
+    return result;
+  }
+
+  function applyWatchedScan(root, scan, expectedRevision, current) {
+    return mutate(async () => {
+      if (!current() || !folders.includes(root)) return;
+      if (expectedRevision !== revision) throw revisionError();
+      const found = new Set();
+      for (const row of scan.tracks) {
+        const previous = records.get(row.id);
+        found.add(row.id);
+        if (excludedTrackIds.has(row.id) || (row._embeddedCueWitness &&
+            excludedTrackIds.has(embeddedFlacExclusion(row.path, row._cueTrackNumber)))) continue;
+        if (previous?._contentProof && previous._sourceIdentity === row._sourceIdentity && previous._cueSafetyHash === row._cueSafetyHash &&
+            sameCueSelection(previous, row) &&
+            previous._metadataVersion === METADATA_VERSION && previous.valid && previous.supported && !previous._cueValidationError) continue;
+        if (previous && !sameCueSelection(previous, row)) {
+          setRecord({...row, assetId: newAssetId()});
+          continue;
+        }
+        const sameContent = previous?._contentProof?.sha256 && previous._contentProof.witness === previous._sourceIdentity &&
+          previous._contentProof.sha256 === row._contentProof.sha256;
+        setRecord(sameContent ? {...row, assetId: previous.assetId} : row);
+      }
+      // Only complete sheets can disprove a selection. For skipped containers
+      // require a confirmed deletion of a physical dependency.
+      const missing = new Map();
+      for (const previous of records.values()) {
+        if (found.has(previous.id) || !isWithin(root, previous._cuePath || previous.path)) continue;
+        const paths = [previous._cuePath, previous._physicalPath || previous.path];
+        if (paths.some(file => file && scan.unstable?.has(canonicalPath(file)))) continue;
+        const confirmed = scan.verifiedCues?.get(cueGroup(previous));
+        if (confirmed && !confirmed.has(previous.id)) {
+          const reason = 'The watched CUE sheet no longer contains this track.';
+          if (previous._cueValidationError !== reason || previous.valid || previous.supported) {
+            setRecord(applySupport({...previous, _fileValid: false, _cueValidationError: reason, error: reason}));
+          }
+          continue;
+        }
+        if (!previous.valid) continue;
+        for (const file of new Set(paths)) {
+          if (!file || !isWithin(root, file)) continue;
+          if (!missing.has(file)) {
+            if (!current()) throw revisionError();
+            try {await mediaReader.inspect(file); missing.set(file, false);}
+            catch (error) {missing.set(file, error.code === 'ENOENT' || error.code === 'ENOTDIR');}
+          }
+          if (missing.get(file)) {
+            setRecord({...previous, valid: false, _fileValid: false, error: 'File unavailable in the watched folder.'});
+            break;
+          }
+        }
+      }
+    }, {skipUnchanged: true, check: () => {if (!current()) throw revisionError();}, async beforeReplace() {
+      try {await scan.recheck();} catch {throw proofError();}
+    }});
+  }
+
+  async function discoverNativeCue(prepared, existing, staging) {
     const byTrack = new Map(), items = [];
     const identities = new Set(existing.map(record => record.id));
     for (const record of existing) {
@@ -919,7 +1631,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       if (track.stopNs === -1 && entries.some(({saved}) => saved.duration === undefined)) {
         try {
           const stat = await fileSystem.stat(track.path, {bigint: true});
-          sourceDuration = (await parseTrackFile(track.path, audioFileIdentity(stat), true)).format?.duration;
+          sourceDuration = (await parseTrackFile(track.path, audioFileIdentity(stat), true, staging)).format?.duration;
         } catch { /* Playback will determine the final source duration. */ }
       }
       const metadata = nativeCueMetadata(prepared, track, sourceDuration);
@@ -929,6 +1641,37 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       }
     }
     return items;
+  }
+
+  function sameCueSelection(previous, record) {
+    return previous._cuePath === record._cuePath && (!record._cuePath || previous._physicalPath === record._physicalPath) &&
+      previous.subsong === record.subsong && previous._cueTrackNumber === record._cueTrackNumber &&
+      previous._cueContentHash === record._cueContentHash && isDeepStrictEqual(previous._analysisRange, record._analysisRange) &&
+      Boolean(previous._embeddedCueWitness) === Boolean(record._embeddedCueWitness) && isDeepStrictEqual(previous._sampleRange, record._sampleRange);
+  }
+
+  async function identifyAsset(previous, record) {
+    if (!previous || !record._fileValid || !record._sourceIdentity) return;
+    // A metadata cache hit is not an identity decision. Start detached and
+    // only carry a proof across a witness change after reading all bytes.
+    record.assetId = newAssetId();
+    delete record._contentProof;
+    delete record._legacyAsset;
+    if (!sameCueSelection(previous, record)) return;
+    if (previous._sourceIdentity === record._sourceIdentity) {
+      if (previous._contentProof) record._contentProof = previous._contentProof;
+    } else {
+      if (!previous._sourceIdentity || !previous._contentProof?.sha256 || previous._contentProof.witness !== previous._sourceIdentity) return;
+      const proofs = transaction.contentProofs ||= new Map();
+      const key = `${record._physicalPath}\0${record._sourceIdentity}`;
+      if (!proofs.has(key)) proofs.set(key, await contentReader.read(record._physicalPath, record._sourceIdentity, {signal: lifetime.signal}).catch(() => null));
+      const proof = proofs.get(key);
+      if (!proof) return;
+      record._contentProof = proof;
+      if (previous._contentProof.sha256 !== proof.sha256) return;
+    }
+    record.assetId = previous.assetId;
+    if (previous._legacyAsset) record._legacyAsset = true;
   }
 
   async function indexCue(cuePath, {explicit = true, authorizationRoot} = {}) {
@@ -990,10 +1733,16 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
         if (explicit) setMembership(excludedTrackIds, id, false);
         else if (excludedTrackIds.has(id)) continue;
         const record = await readTrack(item.path, item.subsong, undefined, false, item, nativeCue ? item.backingFile : undefined);
-        setRecord(applySupport({...record, _cueVerified: true, _cuePath: resolved, _cueAuthorizationRoot: authorized || '',
+        const final = applySupport({...record, _cueVerified: true, _cuePath: resolved, _cueAuthorizationRoot: authorized || '',
           _cueContentHash: prepared.request.contentHash, _cueSafetyHash: prepared.safetyHash, _cueTrackCount: prepared.request.trackCount,
-          ...(nativeCue ? {_cueTrackNumber: item.cueTrackNumber, _analysisRange: {startNs: item.startNs, stopNs: item.stopNs}} : {}),
-          _cueOrder: nativeCue ? item.cueOrder : order, _cueValidationError: ''}));
+          ...(nativeCue ? {_physicalPath: item.backingFile, _cueTrackNumber: item.cueTrackNumber,
+            _analysisRange: {startNs: item.startNs, stopNs: item.stopNs}} : {}),
+          _cueOrder: nativeCue ? item.cueOrder : order, _cueValidationError: ''});
+        if (nativeCue) {
+          if (!final._fileValid || !final._sourceIdentity || prepared.referenceIdentity(final._physicalPath) !== final._sourceIdentity) throw proofError();
+          await identifyAsset(records.get(id), final);
+        }
+        setRecord(final);
       }
       await prepared.recheck();
       for (const record of existing) {
@@ -1028,7 +1777,9 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       if (!record._embeddedCueWitness) continue;
       known = true;
       const updated = await readTrack(record.path, record.subsong, undefined, false, undefined, record.path);
-      setRecord(applySupport({...updated, _cueValidationError: reason}));
+      // A failed verification cannot establish a replacement. Keep the last
+      // verified selection and its witness, but exclude it from playback.
+      setRecord(applySupport({...record, _fileValid: updated._fileValid, error: updated.error, _cueValidationError: reason}));
     }
     return known ? new Set() : undefined;
   }
@@ -1079,7 +1830,11 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
         const record = await readTrack(file, entry.subsong, undefined, false, metadata, file);
         const updated = applySupport({...record, trackNumber: track.number, duration: track.duration,
           _embeddedCueWitness: sheet.witness, _cueTrackNumber: track.number, _cueValidationError: '',
+          _sampleRange: {startSample: track.startSample, stopSample: track.stopSample, sampleRate: track.sampleRate},
           _analysisRange: {startNs: track.startNs, stopNs: track.stopNs}});
+        if (!updated._fileValid || updated._sourceIdentity !== sheet.witness) throw proofError();
+        // First discovery of an opaque foobar subsong still uses its saved location.
+        if (entry._embeddedCueWitness) await identifyAsset(entry, updated);
         staged.push(updated);
         candidates.push(updated);
       }
@@ -1129,6 +1884,9 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
         if (existing?.path === resolved && existing._fileValid && transaction.refreshReads?.get(id) === resolved) continue;
       }
       const record = await readTrack(resolved);
+      const previous = records.get(record.id);
+      if (previous && !cueAssociated(previous) && !cueAssociated(record) && record.subsong === 0 &&
+          previous._sourceIdentity !== record._sourceIdentity) await identifyAsset(previous, record);
       setRecord(record);
       if (selection) {
         selection.indexed.add(id);
@@ -1150,10 +1908,29 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
   }
 
   function reconcilePlaylists(changes) {
+    const pinned = changes.replacedAssets && new Set(editionOverrides.flatMap(group => group.assetIds));
+    const priorLists = pinned && new Map(changes.playlists.map(row => [row.id, row]));
     for (const current of playlists) {
       const items = [];
+      // A playlist created by this import already references the new assets.
+      const prior = priorLists?.get(current.id);
+      const priorItems = prior && prior !== current ? new Set(prior._items) : null;
+      const pristineImport = prior && current._importedTrackIds && current.createdAt === current.updatedAt &&
+        isDeepStrictEqual(current.trackIds, current._importedTrackIds) &&
+        !current.trackIds.some(id => pinned.has(changes.replacedAssets.get(id)?.assetId));
       for (const entry of current._items) {
-        if (entry.kind === 'track' && changes.recordUndo.has(entry.trackId) && !records.has(entry.trackId)) {
+        const replacement = prior && (!priorItems || priorItems.has(entry)) && entry.kind === 'track' && changes.replacedAssets.get(entry.trackId);
+        // Legacy foobar locations have no native ranges until first discovery.
+        // Untouched, unproved sheet imports are location selections too; user
+        // edits, proofs and manual editions always pin the original asset.
+        const next = replacement && records.get(entry.trackId);
+        const locationSelection = next?._cueVerified && !replacement._contentProof && !pinned.has(replacement.assetId) &&
+          ((!replacement._analysisRange && replacement.source === 'foobar2000' && current.source === 'foobar2000') ||
+            (pristineImport && replacement._cuePath && current.id === importPlaylistId(['files', canonicalPath(replacement._cuePath)]) &&
+             sameCueSelection(replacement, next)));
+        if (replacement && !locationSelection) {
+          items.push({...missingEntry(replacement.path, '', replacement.subsong), _assetId: replacement.assetId});
+        } else if (entry.kind === 'track' && changes.recordUndo.has(entry.trackId) && !records.has(entry.trackId)) {
           const removed = changes.recordUndo.get(entry.trackId);
           if (current._m3u8 && removed) {
             try { items.push(missingEntry(removed.path, '', removed.subsong)); } catch {}
@@ -1189,6 +1966,10 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     return playlist;
   }
 
+  function importPlaylistId(key) {
+    return `playlist_import_${crypto.createHash('sha256').update(JSON.stringify(key)).digest('hex')}`;
+  }
+
   function completeImport(selected, {indexed, candidates}, folder) {
     const indexedCount = [...indexed].filter(id => records.has(id)).length;
     const playable = [...candidates].filter(([id]) => {
@@ -1204,7 +1985,12 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     // Reordering a file selection keeps its identity without changing the
     // original playlist order. Folders retain their identity as contents change.
     const key = folder ? ['folder', canonicalPath(folder)] : ['files', ...selected.map(canonicalPath).sort()];
-    const id = `playlist_import_${crypto.createHash('sha256').update(JSON.stringify(key)).digest('hex')}`;
+    let id = (folder && importSources.get(key[1])) || importPlaylistId(key);
+    if (folder && !importSources.has(key[1])) {
+      // A moved playlist may still own the hash of its original directory.
+      if ([...importSources.values()].includes(id)) id = importPlaylistId([...key, crypto.randomUUID()]);
+      importSources = new Map(importSources).set(key[1], id);
+    }
     const ids = playable.map(([id]) => id);
     let playlist = playlists.find(item => item.id === id);
     const created = !playlist;
@@ -1450,6 +2236,25 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       return initialize(options);
     },
     reset, list, getStatus, getSnapshotState, getCuePlaybackRequests, resolveGStreamerLocation, resolveGStreamerCueBatch,
+    watchRoots: () => publishedRoots.map(root => ({...root})),
+    rootSource, scanFolder, verifyWatchRoot, applyWatchedScan, applyRelocation, recoverBookmarks,
+    isBookmarkMigrationSource: id => publishedMigrations.some(row => row.old.trackId === id),
+    listOverrides(input = {}, owner) {
+      return {revision, ...editionPage(publishedOverrideSummary.map(item => ({...item})), fields(input, [], ['cursor', 'limit']), revision, owner)};
+    },
+    async updateOverride(input, guard = () => true) {
+      const check = () => {
+        if (!guard()) throw Object.assign(new Error('Edition changes are unavailable.'), {code: 'ERR_RELOCATE_BUSY'});
+      };
+      let editionId;
+      const update = await mutate(() => {
+        check();
+        const result = changeOverride(editionOverrides, records.values(), input, revision);
+        editionOverrides = result.groups;
+        editionId = result.editionId;
+      }, {alwaysDelta: true, check});
+      return editionId ? {...update, editionId} : update;
+    },
     planCoverCollection(options) { return coverMaintenance(() => planCoverCollection(options)); },
     collectCovers: startCoverCollection,
     getTrack(id) { const record = publishedRecords.get(id); return record ? publicTrack(record) : null; },
@@ -1532,12 +2337,17 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     refresh() {
       return mutate(async () => {
         transaction.refreshReads = new Map();
-        const previous = [...records.values()], cueRecords = previous.filter(record => record._cuePath);
+        const previous = [...records.values()].filter(record => !record._relocationUnresolved);
+        const cueRecords = previous.filter(record => record._cuePath);
         for (const record of cueRecords) await indexCue(record._cuePath, {explicit: false, authorizationRoot: record._cueAuthorizationRoot || undefined});
         for (const record of previous) {
           if (record._cuePath) continue;
           await indexEmbeddedFlac(record.path, false);
-          if (!records.get(record.id)?._embeddedCueWitness) setRecord(await readTrack(record.path, record.subsong));
+          if (!records.get(record.id)?._embeddedCueWitness) {
+            const updated = await readTrack(record.path, record.subsong);
+            if (record._sourceIdentity !== updated._sourceIdentity) await identifyAsset(record, updated);
+            setRecord(updated);
+          }
         }
         for (const folder of folders) await indexPaths(await discover(folder, { strict: false }), false, folder);
       });
@@ -1588,7 +2398,11 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       return editPlaylist(id, () => ({name: playlistName(name)}));
     },
     deletePlaylist(id) {
-      return mutate(() => { requirePlaylist(id, false); playlists = playlists.filter(item => item.id !== id); });
+      return mutate(() => {
+        requirePlaylist(id, false);
+        playlists = playlists.filter(item => item.id !== id);
+        importSources = new Map([...importSources].filter(([, owner]) => owner !== id));
+      });
     },
     setPlaylistTracks(id, ids) {
       return editPlaylist(id, playlist => {
@@ -1640,7 +2454,17 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       shell.showItemInFolder(record.path);
       return publicTrack(record);
     },
-    async close() { closed = true; await pending; if (initialization) await initialization; parseCache.clear(); cueOperations.clear(); localCovers.clear(); publishedCoverUrls.clear(); },
+    async close() {
+      closed = true;
+      lifetime.abort();
+      proofController?.abort();
+      cueProofQueue.clear();
+      proofQueue.clear();
+      await pending;
+      if (initialization) await initialization;
+      await Promise.allSettled([proofTask, bookmarkTask]);
+      parseCache.clear(); cueOperations.clear(); localCovers.clear(); publishedCoverUrls.clear();
+    },
   };
 }
 

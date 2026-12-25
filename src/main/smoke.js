@@ -34,7 +34,8 @@ function withSmokeLyricsFixture(handlers, {enabled, smokeMode, track} = {}) {
     'lyrics:resolve': async p => {if (p.trackId !== track.id) throw new Error('测试歌词仅适用于当前测试曲目。'); return structuredClone(document);},
     'lyrics:search': async () => ({results: [], source: 'smoke-fixture', status: 'not-found', simulatedUIFixture: true, fixtureLabel})};
 }
-const SMOKE_READ_CHANNELS = new Set(['app:bootstrap', 'app:restoreInfo', 'source:status', 'library:list', 'library:quality', 'player:state', 'player:context', 'player:spectrum', 'queue:list', 'audio:outputs', 'audio:details', 'settings:get', 'desktop:status', 'lyrics:resolve', 'lyrics:search', 'lyrics:preview']);
+const SMOKE_READ_CHANNELS = new Set(['app:bootstrap', 'app:restoreInfo', 'source:status', 'library:list', 'library:quality', 'library:watchStatus', 'edition:listOverrides',
+  'player:state', 'player:context', 'player:spectrum', 'queue:list', 'audio:outputs', 'audio:details', 'settings:get', 'desktop:status', 'lyrics:resolve', 'lyrics:search', 'lyrics:preview']);
 const DEFAULT_SMOKE_PLAN = [
   {action: 'click', selector: '[data-view="library"]'},
   {action: 'assert', selector: '[data-view="library"][aria-current="page"]', text: '曲目'}, {action: 'screenshot', name: '01-library'},
@@ -60,7 +61,9 @@ function validateSmokePlan(plan) {
     if (['fill', 'select'].includes(step.action) && typeof step.value !== 'string') throw new Error('Smoke value must be text');
     if (step.action === 'wait') numeric(step.ms, 0, 5000, 'smoke wait');
     if (step.action === 'resize') {
-      for (const key of ['width', 'height']) if (!Number.isInteger(step[key]) || step[key] < 400 || step[key] > 3840) throw new Error('Invalid smoke window size');
+      for (const [key, minimum] of [['width', 360], ['height', 400]]) {
+        if (!Number.isInteger(step[key]) || step[key] < minimum || step[key] > 3840) throw new Error('Invalid smoke window size');
+      }
     }
     if (step.action === 'screenshot' && (typeof step.name !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(step.name))) throw new Error('Invalid smoke screenshot name');
     if (step.text != null && typeof step.text !== 'string') throw new Error('Smoke assertion text must be text');

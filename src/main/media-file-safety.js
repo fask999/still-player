@@ -44,6 +44,18 @@ function createMediaFileReader({fileSystem = fs} = {}) {
     if (normalized(await io.realpath(absolute)) !== normalized(absolute)) throw unsafe('Media file resolves through a link.');
     return {path: absolute, stat, identity: identity(stat)};
   }
+  async function verify(target, expected) {
+    const before = await inspect(target);
+    if (before.identity !== expected) throw unsafe('The media witness changed.');
+    const handle = await io.open(before.path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+    try {
+      const opened = await handle.stat({bigint: true});
+      regular(opened);
+      if (identity(opened) !== expected || (await inspect(before.path)).identity !== expected) {
+        throw unsafe('Media changed while being opened.');
+      }
+    } finally { await handle.close(); }
+  }
   async function read(target, {maxBytes} = {}) {
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new TypeError('A finite media read limit is required.');
     const before = await inspect(target);
@@ -68,7 +80,7 @@ function createMediaFileReader({fileSystem = fs} = {}) {
       return {path: before.path, bytes: buffer.subarray(0, length), identity: before.identity};
     } finally { if (handle) await handle.close(); }
   }
-  return {assertDirectory, inspect, read};
+  return {assertDirectory, inspect, read, verify};
 }
 
 module.exports = {createMediaFileReader, isWithin, normalized};
