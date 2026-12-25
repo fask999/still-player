@@ -432,3 +432,446 @@ test('keeps witnessed CUE data aligned across repeated playing and paused flush 
     assert.equal((await runtime.command('quit')).released, true);
     assert.deepEqual(await runtime.closed, {code: 0, signal: null});
   });
+
+function writePcmWav(rate, channels, format, frames, sampleFn) {
+  const bytesPerSample = format === 'F64LE' ? 8 : format === 'S16LE' ? 2 : 4;
+  const audioFormat = format === 'F32LE' || format === 'F64LE' ? 3 : 1;
+  const bits = bytesPerSample * 8;
+  const bpf = channels * bytesPerSample;
+  const wave = Buffer.alloc(44 + bpf * frames);
+  wave.write('RIFF', 0);
+  wave.writeUInt32LE(wave.length - 8, 4);
+  wave.write('WAVEfmt ', 8);
+  wave.writeUInt32LE(16, 16);
+  wave.writeUInt16LE(audioFormat, 20);
+  wave.writeUInt16LE(channels, 22);
+  wave.writeUInt32LE(rate, 24);
+  wave.writeUInt32LE(rate * bpf, 28);
+  wave.writeUInt16LE(bpf, 32);
+  wave.writeUInt16LE(bits, 34);
+  wave.write('data', 36);
+  wave.writeUInt32LE(bpf * frames, 40);
+  for (let frame = 0; frame < frames; frame++) {
+    for (let ch = 0; ch < channels; ch++) {
+      const offset = 44 + frame * bpf + ch * bytesPerSample;
+      const val = sampleFn(frame, ch);
+      if (format === 'S16LE') wave.writeInt16LE(val, offset);
+      else if (format === 'S32LE') wave.writeInt32LE(val, offset);
+      else if (format === 'F32LE') wave.writeFloatLE(val, offset);
+      else wave.writeDoubleLE(val, offset);
+    }
+  }
+  return wave;
+}
+
+async function createPcmFixture(t, prefix, rate, channels, format, frames, sampleFn) {
+  const directory = await mkdtemp(join(tmpdir(), prefix));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  const fixture = join(directory, 'audio.wav');
+  const capture = join(directory, 'capture.pcm');
+  const wave = writePcmWav(rate, channels, format, frames, sampleFn);
+  await writeFile(fixture, wave);
+  const {dev, ino, size, mtimeNs, ctimeNs} = await stat(fixture, {bigint: true});
+  const witness = encode([dev, ino, size, mtimeNs, ctimeNs].join(':'));
+  const bpf = channels * (format === 'F64LE' ? 8 : format === 'S16LE' ? 2 : 4);
+  return {
+    directory, fixture, capture, witness,
+    uri: encode(pathToFileURL(fixture).href),
+    bpf,
+    pcm: (start = 0, stop = frames) => wave.subarray(44 + bpf * start, 44 + bpf * stop),
+    time: (frame) => Math.round(frame * ns / rate)
+  };
+}
+
+function makeDspPlan(deviceId, sourceRate, targetRate, loudness, gain, ceilingDbtp, measuredDbtp) {
+  return 'pcm=' + encode(['1', encode(deviceId), sourceRate, targetRate, loudness, gain, ceilingDbtp, measuredDbtp].join('|'));
+}
+
+test('exposes dspGapless and abLoop capabilities and streams contiguous CUE through one DSP instance',
+  {skip: !executable, timeout: 12_000}, async (t) => {
+    const sampleRate = 48_000;
+    const totalFrames = 3 * sampleRate;
+    const {capture, witness, uri, time} = await createPcmFixture(
+      t, 'still-gst-dsp-cue-', sampleRate, 2, 'S32LE', totalFrames,
+      (frame, ch) => Math.round(0x20000000 * Math.sin(2 * Math.PI * (ch === 0 ? 440 : 660) * frame / sampleRate))
+    );
+    const runtime = native(t, ['--test-exclusive-audio-capture', capture]);
+    const hello = await runtime.command('hello');
+    assert.equal(hello.capabilities.pcmProcessing, 1);
+    assert.equal(hello.capabilities.dspGapless, 1);
+    assert.equal(hello.capabilities.abLoop, 1);
+
+    const deviceId = 'wasapi:test-dsp-gapless';
+    const plan = makeDspPlan(deviceId, sampleRate, 96_000, 'album', 0.5, -1, -6);
+    const [start, split, stop] = [0, sampleRate, 2 * sampleRate];
+    const continuation = `2:${time(split)}:${time(stop)}`;
+
+    // Independent files with pcm= must still be rejected.
+    const badFiles = await runtime.command('open', 99, uri, 0, -1, encode(deviceId), 1, witness,
+      `files,100:${uri}:${witness}`, plan);
+    assert.equal(badFiles.ok, false);
+    assert.equal(badFiles.code, 'INVALID_CONTINUATION');
+
+    const opened = await runtime.command('open', 1, uri, time(start), time(split), encode(deviceId), 1,
+      witness, continuation, plan);
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    assert.equal(opened.pcmProcessing.rangeMatched, true);
+    assert.equal(opened.pcmProcessing.loudness, 'album');
+    assert.equal(opened.pcmProcessing.sourceRate, sampleRate);
+    assert.equal(opened.pcmProcessing.outputRate, 96_000);
+
+    // Seek protection on processed PCM remains intact.
+    const seekRejected = await runtime.command('seek', time(1000), 1);
+    assert.equal(seekRejected.ok, false);
+    assert.equal(seekRejected.code, 'PCM_SEEK_REOPEN_REQUIRED');
+
+    // A-B loop must be rejected while PCM processing is active.
+    const abRejected = await runtime.command('set-ab-loop', 1, opened.epoch, 1, 'set', 4800, 24000);
+    assert.equal(abRejected.ok, false);
+    assert.equal(abRejected.code, 'AB_LOOP_UNSUPPORTED');
+
+    const switched = await runtime.until(() => runtime.events.find((entry) => entry.event === 'transition'), 4_000);
+    assert.equal(switched.previousToken, 1);
+    assert.equal(switched.token, 2);
+    assert.equal(switched.positionNs, time(split));
+    assert.ok(switched.pcmProcessing, JSON.stringify(switched));
+    assert.equal(switched.pcmProcessing.token, 2);
+    assert.equal(switched.pcmProcessing.epoch, switched.epoch);
+    assert.equal(switched.pcmProcessing.loudness, 'album');
+    assert.equal(switched.pcmProcessing.rangeMatched, true);
+    assert.equal(switched.pcmProcessing.srcApplied, true);
+    assert.equal(switched.pcmProcessing.gainApplied, true);
+    assert.equal(switched.pcmProcessing.sourceRate, sampleRate);
+    assert.equal(switched.pcmProcessing.outputRate, 96_000);
+
+    const end = await runtime.until(() => runtime.events.find((entry) => entry.event === 'end'), 4_000);
+    assert.equal(end.token, 2);
+    assert.equal(end.released, true);
+
+    const rendered = await readFile(capture);
+    const frameBytes = 2 * 8; // F64LE stereo
+    const outFrames = rendered.length / frameBytes;
+    assert.equal(rendered.length % frameBytes, 0);
+    assert.ok(Math.abs(outFrames - 2 * 96_000) <= 256, `Unexpected DSP gapless output frames: ${outFrames}`);
+    assert.equal((await runtime.command('quit')).released, true);
+    assert.deepEqual(await runtime.closed, {code: 0, signal: null});
+  });
+
+test('shortens a contiguous CUE DSP plan in place via clear-next without losing rangeMatched',
+  {skip: !executable, timeout: 10_000}, async (t) => {
+    const sampleRate = 48_000;
+    const {capture, witness, uri, time} = await createPcmFixture(
+      t, 'still-gst-dsp-clear-', sampleRate, 2, 'S32LE', 3 * sampleRate,
+      (frame) => Math.round(0x20000000 * Math.sin(2 * Math.PI * 440 * frame / sampleRate))
+    );
+    const runtime = native(t, ['--test-exclusive-audio-capture', capture]);
+    const deviceId = 'wasapi:test-dsp-clear';
+    const plan = makeDspPlan(deviceId, sampleRate, 0, 'album', 0.5, -1, -6);
+    const [start, split, stop] = [0, Math.floor(1.5 * sampleRate), 3 * sampleRate];
+    const opened = await runtime.command('open', 10, uri, time(start), time(split), encode(deviceId), 1,
+      witness, `11:${time(split)}:${time(stop)}`, plan);
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const cleared = await runtime.command('clear-next', 10);
+    assert.equal(cleared.ok, true, JSON.stringify(cleared));
+    assert.equal(cleared.token, 10);
+    assert.equal(cleared.pcmProcessing.rangeMatched, true);
+    assert.equal(cleared.pcmProcessing.loudness, 'album');
+    const end = await runtime.until(() => runtime.events.find((entry) => entry.event === 'end'), 4_000);
+    assert.equal(end.token, 10);
+    assert.equal(end.released, true);
+    assert.ok(runtime.events.every((entry) => entry.event !== 'transition'));
+    const rendered = await readFile(capture);
+    const outFrames = rendered.length / (2 * 8);
+    assert.equal(outFrames, split, `Expected shortened DSP frame count ${split}, got ${outFrames}`);
+    assert.equal((await runtime.command('quit')).released, true);
+    assert.deepEqual(await runtime.closed, {code: 0, signal: null});
+  });
+
+test('captures bit-exact A-B loop with 10ms raised-cosine crossfade and seamless linear exit at B',
+  {skip: !executable, timeout: 15_000}, async (t) => {
+    const sampleRate = 48_000;
+    const totalFrames = 3 * sampleRate;
+    const aFrame = 24_000; // 0.5s
+    const bFrame = 48_000; // 1.0s
+    const cf = Math.round(sampleRate * 0.010); // 480
+    const period = bFrame - aFrame - cf; // 23520
+    const {capture, witness, uri, pcm, bpf} = await createPcmFixture(
+      t, 'still-gst-ab-s16-', sampleRate, 2, 'S16LE', totalFrames,
+      (frame, ch) => Math.round(18000 * Math.sin(2 * Math.PI * (ch === 0 ? 273 : 511) * frame / sampleRate))
+    );
+    const runtime = native(t, ['--test-audio-capture', capture]);
+    const hello = await runtime.command('hello');
+    assert.equal(hello.capabilities.abLoop, 1);
+
+    const opened = await runtime.command('open', 1, uri, 0, -1, encode('default'), 1, witness, 'paused=1');
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    assert.equal(opened.abLoop.phase, 'off');
+
+    // Stale token/epoch/commandSeq rejections leave state untouched.
+    assert.equal((await runtime.command('set-ab-loop', 2, opened.epoch, 1, 'arm', aFrame)).code, 'STALE_PLAYBACK');
+    assert.equal((await runtime.command('set-ab-loop', 1, opened.epoch + 1, 1, 'arm', aFrame)).code, 'STALE_PLAYBACK');
+    assert.equal((await runtime.command('set-ab-loop', 1, opened.epoch, 1, 'set', aFrame, aFrame + 7)).code, 'AB_LOOP_RANGE');
+
+    const armed = await runtime.command('set-ab-loop', 1, opened.epoch, 1, 'arm', aFrame);
+    assert.equal(armed.ok, true, JSON.stringify(armed));
+    assert.equal(armed.abLoop.phase, 'marked');
+    assert.equal(armed.abLoop.aFrame, aFrame);
+    assert.equal((await runtime.command('set-ab-loop', 1, opened.epoch, 1, 'set', aFrame, bFrame)).code, 'STALE_COMMAND');
+
+    const configured = await runtime.command('set-ab-loop', 1, opened.epoch, 2, 'set', aFrame, bFrame);
+    assert.equal(configured.ok, true, JSON.stringify(configured));
+    assert.equal(configured.abLoop.phase, 'preparing');
+    assert.equal(configured.abLoop.aFrame, aFrame);
+    assert.equal(configured.abLoop.bFrame, bFrame);
+    assert.equal(configured.abLoop.crossfadeFrames, cf);
+    assert.equal(configured.abLoop.effectivePeriodFrames, period);
+    assert.equal(configured.abLoop.commitFrame, bFrame - cf);
+
+    const resumed = await runtime.command('resume');
+    assert.equal(resumed.ok, true, JSON.stringify(resumed));
+
+    // Wait until the loop is actively looping past one full iteration.
+    {
+      const deadline = performance.now() + 5_000;
+      let st;
+      do {
+        st = await runtime.command('state');
+        if (st.abLoop?.phase === 'active' && BigInt(st.abLoop.outputFrames) >= BigInt(period + 4800)) break;
+        await delay(10);
+      } while (performance.now() < deadline);
+      assert.equal(st?.abLoop?.phase, 'active', JSON.stringify(st));
+      assert.ok(BigInt(st.abLoop.outputFrames) >= BigInt(period + 4800), JSON.stringify(st));
+    }
+
+    // Pause freezes outputFrames.
+    const paused = await runtime.command('pause');
+    assert.equal(paused.ok, true, JSON.stringify(paused));
+    assert.equal(paused.abLoop.phase, 'active');
+    const frozenOut = paused.abLoop.outputFrames;
+    await delay(150);
+    const pausedAgain = await runtime.command('state');
+    assert.equal(pausedAgain.abLoop.phase, 'active');
+    assert.equal(pausedAgain.abLoop.outputFrames, frozenOut);
+
+    // Clear while paused moves to clearing; resume drains tail cleanly and joins linear B.
+    const clearing = await runtime.command('clear-ab-loop', 1, pausedAgain.epoch, 3);
+    assert.equal(clearing.ok, true, JSON.stringify(clearing));
+    assert.equal(clearing.abLoop.phase, 'clearing');
+    assert.equal((await runtime.command('resume')).ok, true);
+
+    const end = await runtime.until(() => runtime.events.find((entry) => entry.event === 'end'), 8_000);
+    assert.equal(end.released, true);
+
+    // Verify exact rendered byte layout: prefix + N*(cf + body) + unmixed tail [B-F,B) + linear [B,end).
+    const rendered = await readFile(capture);
+    const renderedFrames = rendered.length / bpf;
+    assert.equal(rendered.length % bpf, 0);
+    const extraFrames = renderedFrames - totalFrames;
+    assert.ok(extraFrames > 0 && extraFrames % period === 0,
+      `Expected exact multiple of period ${period}, got extraFrames=${extraFrames} (total=${renderedFrames})`);
+    const loops = extraFrames / period;
+
+    // Build expected S16LE crossfade block.
+    const expectedCf = Buffer.alloc(cf * bpf);
+    const src = pcm(0, totalFrames);
+    for (let i = 0; i < cf; i++) {
+      const w = 0.5 * (1 - Math.cos(Math.PI * i / (cf - 1)));
+      for (let ch = 0; ch < 2; ch++) {
+        const tailVal = src.readInt16LE((bFrame - cf + i) * bpf + ch * 2);
+        const headVal = src.readInt16LE((aFrame + i) * bpf + ch * 2);
+        const mixed = Math.max(-32768, Math.min(32767, Math.round(tailVal * (1 - w) + headVal * w)));
+        expectedCf.writeInt16LE(mixed, i * bpf + ch * 2);
+      }
+    }
+
+    const parts = [pcm(0, bFrame - cf)];
+    for (let n = 0; n < loops; n++) {
+      parts.push(expectedCf, pcm(aFrame + cf, bFrame - cf));
+    }
+    parts.push(pcm(bFrame - cf, totalFrames));
+    const expected = Buffer.concat(parts);
+    assert.equal(rendered.length, expected.length);
+    assert.equal(rendered.compare(expected), 0, 'A-B loop S16LE capture deviated from exact raised-cosine model');
+    assert.equal((await runtime.command('quit')).released, true);
+    assert.deepEqual(await runtime.closed, {code: 0, signal: null});
+  });
+
+test('enforces A-B loop F32LE crossfade, late rejection, budgets, and stop cleanup',
+  {skip: !executable, timeout: 30_000}, async (t) => {
+    // 1. F32LE bounded CUE segment loop past original stop_ns + backfill + crossfade + stop cleanup.
+    {
+      const sampleRate = 48_000;
+      const totalFrames = 3 * sampleRate;
+      const startFrame = 4800;
+      const stopFrame = 48_000;
+      const aFrame = 12_000;
+      const bFrame = 36_000;
+      const cf = 480;
+      const period = bFrame - aFrame - cf;
+      const {capture, witness, uri, time, pcm, bpf} = await createPcmFixture(
+        t, 'still-gst-ab-f32-', sampleRate, 2, 'F32LE', totalFrames,
+        (frame, ch) => 0.4 * Math.sin(2 * Math.PI * (ch === 0 ? 313 : 527) * frame / sampleRate)
+      );
+      const runtime = native(t, ['--test-audio-capture', capture]);
+      const opened = await runtime.command('open', 1, uri, time(startFrame), time(stopFrame), encode('default'), 1, witness);
+      assert.equal(opened.ok, true, JSON.stringify(opened));
+      // A is likely already past due to preroll/queue; native must safely backfill from witnessed source.
+      const setRes = await runtime.command('set-ab-loop', 1, opened.epoch, 1, 'set', aFrame, bFrame);
+      assert.equal(setRes.ok, true, JSON.stringify(setRes));
+      assert.equal(setRes.abLoop.crossfadeFrames, cf);
+      assert.equal(setRes.abLoop.effectivePeriodFrames, period);
+      assert.equal((await runtime.command('set-ab-loop', 1, opened.epoch, 2, 'set', aFrame, stopFrame + 100)).code, 'AB_LOOP_BUSY');
+
+      // Wait until real clocked output has passed the original bounded CUE duration (stopFrame - startFrame).
+      {
+        const deadline = performance.now() + 8_000;
+        let st;
+        do {
+          st = await runtime.command('state');
+          if (st.abLoop?.phase === 'active' && BigInt(st.abLoop.outputFrames) >= BigInt((stopFrame - startFrame) + 24_000)) break;
+          await delay(20);
+        } while (performance.now() < deadline);
+        assert.equal(st?.abLoop?.phase, 'active', JSON.stringify(st));
+        assert.ok(BigInt(st.abLoop.outputFrames) >= BigInt((stopFrame - startFrame) + 24_000), JSON.stringify(st));
+      }
+      await delay(500);
+      const stopped = await runtime.command('stop');
+      assert.equal(stopped.ok, true, JSON.stringify(stopped));
+      assert.equal(stopped.released, true);
+      assert.equal(stopped.abLoop, null);
+      const rendered = await readFile(capture);
+      const renderedFrames = rendered.length / bpf;
+      assert.equal(rendered.length % bpf, 0);
+      assert.ok(renderedFrames > stopFrame - startFrame,
+        `F32LE CUE loop did not extend past segment stop (${renderedFrames} <= ${stopFrame - startFrame})`);
+      // Verify the first crossfade block starting at (bFrame - cf - startFrame) matches raised-cosine F32LE.
+      const src = pcm(0, totalFrames);
+      const cfOffset = (bFrame - cf - startFrame) * bpf;
+      for (let i = 0; i < cf; i++) {
+        const w = 0.5 * (1 - Math.cos(Math.PI * i / (cf - 1)));
+        for (let ch = 0; ch < 2; ch++) {
+          const tailVal = src.readFloatLE((bFrame - cf + i) * bpf + ch * 4);
+          const headVal = src.readFloatLE((aFrame + i) * bpf + ch * 4);
+          const expected = Math.max(-1, Math.min(1, tailVal * (1 - w) + headVal * w));
+          const actual = rendered.readFloatLE(cfOffset + i * bpf + ch * 4);
+          assert.ok(Math.abs(actual - expected) < 1e-6, `F32LE crossfade mismatch at ${i}/${ch}: ${actual} vs ${expected}`);
+        }
+      }
+      assert.equal((await runtime.command('quit')).released, true);
+    }
+
+    // 1b. Bounded CUE with B == stopFrame exits via normal EOS (no fake B frame).
+    {
+      const sampleRate = 48_000;
+      const stopFrame = 48_000;
+      const aFrame = 24_000;
+      const bFrame = stopFrame;
+      const cf = 480;
+      const period = bFrame - aFrame - cf;
+      const {capture, witness, uri, time, bpf} = await createPcmFixture(
+        t, 'still-gst-ab-eos-', sampleRate, 2, 'S32LE', 2 * sampleRate,
+        (frame, ch) => Math.round(0x20000000 * Math.sin(2 * Math.PI * (ch === 0 ? 293 : 440) * frame / sampleRate))
+      );
+      const runtime = native(t, ['--test-audio-capture', capture]);
+      const opened = await runtime.command('open', 1, uri, 0, time(stopFrame), encode('default'), 1, witness, 'paused=1');
+      assert.equal(opened.ok, true, JSON.stringify(opened));
+      const setRes = await runtime.command('set-ab-loop', 1, opened.epoch, 1, 'set', aFrame, bFrame);
+      assert.equal(setRes.ok, true, JSON.stringify(setRes));
+      assert.equal((await runtime.command('resume')).ok, true);
+      {
+        const deadline = performance.now() + 5_000;
+        let st;
+        do {
+          st = await runtime.command('state');
+          if (st.abLoop?.phase === 'active' && BigInt(st.abLoop.outputFrames) >= BigInt(period + 2400)) break;
+          await delay(10);
+        } while (performance.now() < deadline);
+        assert.equal(st?.abLoop?.phase, 'active', JSON.stringify(st));
+        assert.equal((await runtime.command('clear-ab-loop', 1, st.epoch, 2)).ok, true);
+      }
+      const end = await runtime.until(() => runtime.events.find((entry) => entry.event === 'end'), 5_000);
+      assert.equal(end.released, true);
+      const rendered = await readFile(capture);
+      assert.equal(rendered.length % bpf, 0);
+      const extra = rendered.length / bpf - stopFrame;
+      assert.ok(extra > 0 && extra % period === 0, `EOS A-B loop expected multiple of ${period}, got extra=${extra}`);
+      assert.equal((await runtime.command('quit')).released, true);
+    }
+
+    // 2. AB_LOOP_TOO_LATE when playback has already committed past B - F.
+    {
+      const sampleRate = 48_000;
+      const {witness, uri} = await createPcmFixture(
+        t, 'still-gst-ab-late-', sampleRate, 2, 'S16LE', 2 * sampleRate,
+        (frame) => Math.round(8000 * Math.sin(2 * Math.PI * 440 * frame / sampleRate))
+      );
+      const runtime = native(t);
+      const opened = await runtime.command('open', 1, uri, 0, -1, encode('default'), 1, witness);
+      assert.equal(opened.ok, true, JSON.stringify(opened));
+      await delay(300);
+      const late = await runtime.command('set-ab-loop', 1, opened.epoch, 1, 'set', 0, 2000);
+      assert.equal(late.ok, false);
+      assert.equal(late.code, 'AB_LOOP_TOO_LATE');
+      assert.equal((await runtime.command('stop')).released, true);
+      assert.equal((await runtime.command('quit')).released, true);
+    }
+
+    // 3. >120s duration budget rejection (compact 8kHz mono WAV = ~1.9MB).
+    {
+      const sampleRate = 8_000;
+      const {witness, uri} = await createPcmFixture(
+        t, 'still-gst-ab-120s-', sampleRate, 1, 'S16LE', 122 * sampleRate,
+        () => 0
+      );
+      const runtime = native(t);
+      const opened = await runtime.command('open', 1, uri, 0, -1, encode('default'), 1, witness, 'paused=1');
+      assert.equal(opened.ok, true, JSON.stringify(opened));
+      const tooLong = await runtime.command('set-ab-loop', 1, opened.epoch, 1, 'set', 0, 121 * sampleRate);
+      assert.equal(tooLong.ok, false);
+      assert.equal(tooLong.code, 'AB_LOOP_BUDGET');
+      assert.equal((await runtime.command('stop')).released, true);
+      assert.equal((await runtime.command('quit')).released, true);
+    }
+
+    // 4. >96 MiB byte budget rejection (192kHz stereo S32LE, 66s <= 120s but ~101 MiB > 96 MiB).
+    {
+      const sampleRate = 192_000;
+      const frames = 66 * sampleRate;
+      const directory = await mkdtemp(join(tmpdir(), 'still-gst-ab-96m-'));
+      t.after(() => rm(directory, {recursive: true, force: true}));
+      const fixture = join(directory, 'huge.wav');
+      const bpf = 8;
+      const dataBytes = frames * bpf;
+      const fh = await openFile(fixture, 'w');
+      try {
+        const hdr = Buffer.alloc(44);
+        hdr.write('RIFF', 0);
+        hdr.writeUInt32LE(36 + dataBytes, 4);
+        hdr.write('WAVEfmt ', 8);
+        hdr.writeUInt32LE(16, 16);
+        hdr.writeUInt16LE(1, 20);
+        hdr.writeUInt16LE(2, 22);
+        hdr.writeUInt32LE(sampleRate, 24);
+        hdr.writeUInt32LE(sampleRate * bpf, 28);
+        hdr.writeUInt16LE(bpf, 32);
+        hdr.writeUInt16LE(32, 34);
+        hdr.write('data', 36);
+        hdr.writeUInt32LE(dataBytes, 40);
+        await fh.write(hdr, 0, 44, 0);
+        await fh.truncate(44 + dataBytes);
+      } finally {
+        await fh.close();
+      }
+      const {dev, ino, size, mtimeNs, ctimeNs} = await stat(fixture, {bigint: true});
+      const witness = encode([dev, ino, size, mtimeNs, ctimeNs].join(':'));
+      const uri = encode(pathToFileURL(fixture).href);
+      const runtime = native(t);
+      const opened = await runtime.command('open', 1, uri, 0, -1, encode('default'), 1, witness, 'paused=1');
+      assert.equal(opened.ok, true, JSON.stringify(opened));
+      const tooBig = await runtime.command('set-ab-loop', 1, opened.epoch, 1, 'set', 0, frames);
+      assert.equal(tooBig.ok, false);
+      assert.equal(tooBig.code, 'AB_LOOP_BUDGET');
+      assert.equal((await runtime.command('stop')).released, true);
+      assert.equal((await runtime.command('quit')).released, true);
+    }
+  });

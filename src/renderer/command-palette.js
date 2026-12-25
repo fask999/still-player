@@ -46,6 +46,20 @@
           if (armed) out.push({id: 'cmd:latch-off', group: '播放', icon: 'close', title: '取消播完即停', sub: '', hint: '', run: () => extensions.features?.setEndLatch?.('off')});
           return out;
         })(),
+        ...(() => {
+          if (!app.state.immersive) return [];
+          const ab = extensions.features?.getAbLoopContext?.();
+          if (!ab) return [];
+          const out = [];
+          if (ab.eligible && (ab.phase === 'off' || ab.phase === 'marked')) {
+            out.push({id: 'cmd:ab-mark-a', group: '播放', icon: 'signal', title: '标记 A 点', sub: 'A-B 段落针脚', hint: '[', run: () => extensions.features?.triggerAbLoop?.('mark-a')});
+            out.push({id: 'cmd:ab-set-b', group: '播放', icon: 'signal', title: '标记 B 点并启动循环', sub: ab.phase === 'marked' ? 'A-B 段落针脚 · 继承已标 A 点' : 'A-B 段落针脚 · 需先标记 A 点', hint: ']', run: () => extensions.features?.triggerAbLoop?.('set')});
+          }
+          if (ab.canClear) {
+            out.push({id: 'cmd:ab-clear', group: '播放', icon: 'close', title: '清除 A-B 循环', sub: 'A-B 段落针脚 · 退出循环', hint: '\\', run: () => extensions.features?.triggerAbLoop?.('clear')});
+          }
+          return out;
+        })(),
         {id: 'cmd:settings', group: '音频', icon: 'settings', title: '音频与设置', sub: '', hint: '', run: () => extensions.features?.showAudioSettings?.('audio')},
         ...(writable ? [
           {id: 'cmd:import-folder', group: '曲库', icon: 'folder', title: '导入文件夹', sub: '', hint: '', run: () => app.importMusic('folder')},

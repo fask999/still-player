@@ -1,13 +1,1 @@
-.lyric-timing-quick {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
-  margin: 10px 0 8px;
-}
-.lyric-timing-step {
-  min-height: 29px;
-  padding: 0 11px;
-  border-radius: 9px;
-  font-size: 11.5px;
-  font-variant-numeric: tabular-nums;
-}
+.lyric-timing-quick{display:flex;flex-wrap:wrap;gap:7px;margin:10px 0 8px}.lyric-timing-step{min-height:29px;padding:0 11px;border-radius:9px;font-size:11.5px;font-variant-numeric:tabular-nums}

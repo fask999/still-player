@@ -10,7 +10,7 @@ const activeState = state => ['playing', 'paused'].includes(state);
 const validOutputId = id => typeof id === 'string' && !!id && !/[\0\r\n\t]/.test(id) && Buffer.byteLength(id) <= 4096;
 const validVolume = value => Number.isFinite(value) && value >= 0 && value <= 1;
 const nativeCapabilities = Object.freeze({signalPath: false, contiguousCue: false, gapless: false, gaplessRefill: false,
-  precisionPolicy: 0, submittedSignalPath: 0, outputHealth: 0, hifiAnalysis: 0, pcmProcessing: 0, dsdTransport: 0});
+  precisionPolicy: 0, submittedSignalPath: 0, outputHealth: 0, hifiAnalysis: 0, pcmProcessing: 0, dsdTransport: 0, dspGapless: 0, abLoop: 0});
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 function decodeSelection(raw) {
@@ -31,12 +31,15 @@ function decodeCapabilities(row) {
   if (row === undefined) return nativeCapabilities;
   if (!object(row) || Object.entries(nativeCapabilities).some(([key, fallback]) => Object.hasOwn(row, key) &&
       (typeof fallback === 'boolean' ? typeof row[key] !== 'boolean' : !integer(row[key])))) throw protocolError();
+  if (Object.hasOwn(row, 'dspGapless') && row.dspGapless !== 0 && row.dspGapless !== 1) throw protocolError();
+  if (Object.hasOwn(row, 'abLoop') && row.abLoop !== 0 && row.abLoop !== 1) throw protocolError();
   return Object.freeze({signalPath: row.signalPath === true, contiguousCue: row.contiguousCue === true,
     gapless: row.gapless === true, gaplessRefill: row.gapless === true && row.gaplessRefill === true,
     precisionPolicy: row.precisionPolicy === 1 ? 1 : 0, submittedSignalPath: row.submittedSignalPath === 1 ? 1 : 0,
     outputHealth: row.outputHealth === 1 ? 1 : 0,
     hifiAnalysis: row.hifiAnalysis === 1 ? 1 : 0, pcmProcessing: row.pcmProcessing === 1 ? 1 : 0,
-    dsdTransport: row.dsdTransport === 1 ? 1 : 0});
+    dsdTransport: row.dsdTransport === 1 ? 1 : 0, dspGapless: row.dspGapless === 1 ? 1 : 0,
+    abLoop: row.abLoop === 1 ? 1 : 0});
 }
 
 function decodePcm(row) {
@@ -154,6 +157,36 @@ function decodeDsd(value, token, epoch) {
   return Object.freeze({...result, channelMask: value.channelMask, firstPayload: value.firstPayload});
 }
 
+const abLoopPhases = new Set(['off', 'marked', 'preparing', 'active', 'clearing']);
+const boundedCount = value => integer(value) || u64(value);
+
+function decodeAbLoop(value, negotiated) {
+  if (negotiated.abLoop !== 1 || value == null) return null;
+  if (!object(value) || !abLoopPhases.has(value.phase) || !boundedCount(value.commandSeq) ||
+      !boundedCount(value.crossfadeFrames) || !boundedCount(value.effectivePeriodFrames) ||
+      !u64(value.outputFrames)) throw protocolError();
+  for (const field of ['aFrame', 'bFrame', 'logicalFrame', 'commitFrame']) {
+    if (value[field] != null && !boundedCount(value[field])) throw protocolError();
+  }
+  if (value.sampleRate != null && !integer(value.sampleRate, 1, 768000)) throw protocolError();
+  if (value.lastErrorCode != null && (typeof value.lastErrorCode !== 'string' || !/^[A-Z0-9_:-]{1,64}$/i.test(value.lastErrorCode))) {
+    throw protocolError();
+  }
+  return Object.freeze({
+    phase: value.phase,
+    commandSeq: value.commandSeq,
+    aFrame: value.aFrame ?? null,
+    bFrame: value.bFrame ?? null,
+    crossfadeFrames: value.crossfadeFrames,
+    effectivePeriodFrames: value.effectivePeriodFrames,
+    logicalFrame: value.logicalFrame ?? null,
+    outputFrames: value.outputFrames,
+    commitFrame: value.commitFrame ?? null,
+    sampleRate: value.sampleRate ?? null,
+    lastErrorCode: value.lastErrorCode ?? null
+  });
+}
+
 function decodeState(row, negotiated) {
   if (!integer(row.token) || !integer(row.epoch) || !['playing', 'paused', 'stopped'].includes(row.state) ||
       !integer(row.positionNs, -1) || !integer(row.durationNs, -1) || typeof row.released !== 'boolean' ||
@@ -161,12 +194,15 @@ function decodeState(row, negotiated) {
   const signalPath = decodeSignalPath(row.signalPath);
   const submittedSignalPath = negotiated.submittedSignalPath === 1 ? decodeSubmittedSignalPath(row.submittedSignalPath, row.token, row.epoch) : null;
   if ((signalPath || submittedSignalPath) && !activeState(row.state)) throw protocolError();
+  const abLoop = negotiated.abLoop === 1 ? decodeAbLoop(row.abLoop, negotiated) : null;
+  if (abLoop && !activeState(row.state) && abLoop.phase !== 'off') throw protocolError();
   return Object.freeze({token: row.token, epoch: row.epoch, state: row.state,
     positionNs: row.positionNs, durationNs: row.durationNs, released: row.released, signalPath, submittedSignalPath,
     outputHealth: decodeOutputHealth(row.outputHealth, negotiated, row.token, row.epoch),
     pcmProcessing: negotiated.pcmProcessing === 1 ? decodeProcessing(row.pcmProcessing, row.token, row.epoch) : null,
-    dsdTransport: negotiated.dsdTransport === 1 ? decodeDsd(row.dsdTransport, row.token, row.epoch) : null});
+    dsdTransport: negotiated.dsdTransport === 1 ? decodeDsd(row.dsdTransport, row.token, row.epoch) : null,
+    abLoop});
 }
 
 module.exports = {integer, activeState, validOutputId, validOutputMode, validVolume,
-  decodeSelection, decodeCapabilities, decodePcm, decodeSubmittedSignalPath, decodeOutputHealth, decodeDsd, decodeState};
+  decodeSelection, decodeCapabilities, decodePcm, decodeSubmittedSignalPath, decodeOutputHealth, decodeProcessing, decodeDsd, decodeAbLoop, decodeState};

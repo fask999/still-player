@@ -184,5 +184,32 @@ function pcmPlansCanContinue(current, next) {
     current.status !== 'not-pcm' && next.status !== 'not-pcm';
 }
 
+function hasCrossBoundaryPeakEvidence({pcmPolicy, segments, sourceRate, sourceLayout, evidence} = {}) {
+  if (!pcmPolicy || pcmPolicy.rate?.quality === null) return true;
+  if (!record(evidence) || !Array.isArray(segments) || segments.length < 2) return false;
+  const first = segments[0], last = segments.at(-1);
+  const expectedProfile = pcmMeasurementProfile(pcmPolicy.rate.targetRate);
+  if (!expectedProfile || evidence.verified !== true || evidence.continuousHistory !== true) return false;
+  if (evidence.kind !== 'whole-span' && evidence.kind !== 'equivalent-upper-bound') return false;
+  if (evidence.profile !== expectedProfile || evidence.sourceRate !== sourceRate) return false;
+  if (!Array.isArray(sourceLayout) || !sourceLayout.length || !Array.isArray(evidence.sourceLayout) ||
+      JSON.stringify(sourceLayout) !== JSON.stringify(evidence.sourceLayout)) return false;
+  if (typeof first?.witness !== 'string' || !first.witness || typeof first?.uri !== 'string' || !first.uri ||
+      evidence.uri !== first.uri || evidence.witness !== first.witness) return false;
+  if (!Number.isSafeInteger(first.startNs) || first.startNs < 0 ||
+      !Number.isSafeInteger(last?.stopNs) || (last.stopNs !== -1 && last.stopNs <= first.startNs)) return false;
+  if (evidence.startNs !== first.startNs || evidence.stopNs !== last.stopNs) return false;
+  if (!bounded(evidence.truePeakDbtp, -180, 120)) return false;
+  if (evidence.kind === 'equivalent-upper-bound' && !bounded(evidence.marginDb, 0, 20)) return false;
+  if (pcmPolicy.loudness?.status === 'planned') {
+    const bound = evidence.kind === 'equivalent-upper-bound'
+      ? evidence.truePeakDbtp + evidence.marginDb
+      : evidence.truePeakDbtp;
+    if (!bounded(pcmPolicy.loudness.inputTruePeakDbtp, -180, 120) ||
+        bound > pcmPolicy.loudness.inputTruePeakDbtp + 1e-9) return false;
+  }
+  return true;
+}
+
 module.exports = {MIN_TARGET_LUFS, MAX_TARGET_LUFS, MIN_PEAK_DBTP, normalizePcmPreferences, pcmMeasurementProfile,
-  projectPcmMeasurement, resolvePcmPolicy, encodePcmPlan, pcmPlansCanContinue};
+  projectPcmMeasurement, resolvePcmPolicy, encodePcmPlan, pcmPlansCanContinue, hasCrossBoundaryPeakEvidence};

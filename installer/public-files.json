@@ -41,6 +41,9 @@
       "path": "native/desktop-media/bin/runtime-manifest.json"
     },
     {
+      "path": "src/main/ab-loop.js"
+    },
+    {
       "path": "src/main/analysis-store-worker.js"
     },
     {
@@ -237,6 +240,9 @@
     },
     {
       "path": "src/main/transport-primitives.js"
+    },
+    {
+      "path": "src/main/trusted-loudness-cache.js"
     },
     {
       "path": "src/main/window-placement.js"

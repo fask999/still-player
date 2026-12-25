@@ -62,6 +62,67 @@ function digest(value) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
+function profileForRate(rate) {
+  return Number.isInteger(rate) && rate >= 8000 && rate <= 768000 ? PROFILE + rate : null;
+}
+
+function canonicalProfileHash(request) {
+  return digest([request.targetRates, request.maxOffsetFrames]);
+}
+
+function canonicalRangeHash({startNs = 0, stopNs = -1, rangeWitness = null} = {}) {
+  return digest([startNs, stopNs, rangeWitness]);
+}
+
+function canonicalResultJson(value) {
+  return JSON.stringify(value, (field, item) => field === 'stft' ? undefined : item);
+}
+
+function normalizeAnalysisSegment(segment) {
+  const {path: file, uri: rawUri, witness, startNs = 0, stopNs = -1, rangeWitness = null} = segment || {};
+  if (typeof witness !== 'string' || !/^\d+:\d+:\d+:-?\d+:-?\d+$/u.test(witness) ||
+      !Number.isSafeInteger(startNs) || startNs < 0 ||
+      !(stopNs === -1 || Number.isSafeInteger(stopNs) && stopNs > startNs) ||
+      !(rangeWitness === null || typeof rangeWitness === 'string' && rangeWitness.length <= 256))
+    throw failure('REQUEST');
+  let uri = rawUri;
+  if (file !== undefined) {
+    if (typeof file !== 'string' || !path.isAbsolute(file) || path.resolve(file) !== file || /[\0\r\n]/u.test(file))
+      throw failure('REQUEST');
+    const derived = pathToFileURL(file).href;
+    if (uri !== undefined && uri !== derived) throw failure('REQUEST');
+    uri = derived;
+  }
+  if (typeof uri !== 'string' || !uri.startsWith('file:///') || uri.length > 15000) throw failure('REQUEST');
+  return {uri, witness, startNs, stopNs, rangeWitness};
+}
+
+function buildCanonicalAnalysisRequest({job, segments, targetRates, maxOffsetFrames = DEFAULT_OFFSET, alignmentMode = 'exact'} = {}) {
+  if (!Object.hasOwn(CACHE_LIMITS, job) || !Array.isArray(segments) || segments.length < 1 || segments.length > 100 ||
+      !Number.isInteger(maxOffsetFrames) || maxOffsetFrames < 0 || maxOffsetFrames > MAX_OFFSET ||
+      !['exact', 'abx'].includes(alignmentMode))
+    throw failure('REQUEST');
+  if (targetRates !== undefined && (!Array.isArray(targetRates) || targetRates.length !== segments.length))
+    throw failure('REQUEST');
+  const normalizedSegments = segments.map(normalizeAnalysisSegment);
+  const normalizedRates = Array.from(normalizedSegments, (_, i) => checkedRate(targetRates?.[i]));
+  return {job, segments: normalizedSegments, targetRates: normalizedRates, maxOffsetFrames,
+    ...(job === 'compare' && alignmentMode !== 'exact' ? {alignmentMode} : {})};
+}
+
+async function inspectHelperIdentity(executable) {
+  if (!executable || !path.isAbsolute(executable)) throw failure('UNAVAILABLE');
+  let helper;
+  try { helper = await stat(executable, {bigint: true}); } catch (cause) { throw failure('UNAVAILABLE', cause); }
+  if (!helper.isFile()) throw failure('UNAVAILABLE');
+  const helperFields = [executable, helper.dev.toString(), helper.ino.toString(), helper.size.toString(), helper.mtimeNs.toString(), helper.ctimeNs.toString()];
+  return {helperFields, helperIdentity: digest(helperFields)};
+}
+
+function computeAnalysisRequestKey(request, helperFields, version = VERSION) {
+  return digest([version, request, ...helperFields]);
+}
+
 function amplitudeDb(value) { return value > 0 ? 20 * Math.log10(value) : null; }
 function loudness(power) { return -0.691 + 10 * Math.log10(power); }
 function checkCancelled(signal) { if (signal?.aborted) throw failure('CANCELLED'); }
@@ -916,12 +977,9 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
       const rawSegments = structuredClone(requested);
       const segments = [];
       for (const segment of rawSegments) { checkCancelled(signal); segments.push(await verify(segment)); }
-      const request = {job, segments, targetRates, maxOffsetFrames, ...(job === 'compare' && alignmentMode !== 'exact' ? {alignmentMode} : {})};
-      let helper;
-      try { helper = await stat(executable, {bigint: true}); } catch (cause) { throw failure('UNAVAILABLE', cause); }
-      if (!helper.isFile()) throw failure('UNAVAILABLE');
-      const helperFields = [executable, helper.dev.toString(), helper.ino.toString(), helper.size.toString(), helper.mtimeNs.toString(), helper.ctimeNs.toString()];
-      const key = digest([VERSION, request, ...helperFields]);
+      const request = buildCanonicalAnalysisRequest({job, segments, targetRates, maxOffsetFrames, alignmentMode});
+      const {helperFields, helperIdentity} = await inspectHelperIdentity(executable);
+      const key = computeAnalysisRequestKey(request, helperFields, VERSION);
       // Only an explicit offline IPC request supplies this write-only sink.
       // Neither the scanner inputs nor the four LRUs ever read persisted data.
       const trackIds = options.persistTrackIds;
@@ -929,7 +987,7 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
         if (!analysisStore || job === 'probe' || alignmentMode === 'abx' || !Array.isArray(trackIds)) return;
         const membership = JSON.stringify(trackIds);
         if (entry.savedMembers === membership) return;
-        const write = analysisStore.save({request, key, version: VERSION, helperIdentity: digest(helperFields), trackIds,
+        const write = analysisStore.save({request, key, version: VERSION, helperIdentity, trackIds,
           value: entry.value, measuredAt: entry.measuredAt});
         Promise.resolve(write).then(ok => {if (ok === true) entry.savedMembers = membership;}, () => {});
       }
@@ -979,4 +1037,9 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
   };
 }
 
-module.exports = {createHifiAnalysis, dynamicRange, objective, compareScans};
+module.exports = {
+  VERSION, PROFILE, DEFAULT_OFFSET,
+  digest, profileForRate, canonicalProfileHash, canonicalRangeHash, canonicalResultJson,
+  normalizeAnalysisSegment, buildCanonicalAnalysisRequest, inspectHelperIdentity, computeAnalysisRequestKey,
+  createHifiAnalysis, dynamicRange, objective, compareScans
+};

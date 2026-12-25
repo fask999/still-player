@@ -59,6 +59,10 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
       if (mayOwnOutput) {
         await waitBarrier(context.barrier);
         context.check(); check();
+        if (typeof engine.exitAbLoopForPreview === 'function') {
+          await engine.exitAbLoopForPreview(context);
+          context.check(); check();
+        }
         const proof = await engine.releaseOutput?.(context);
         context.check();
         if (!confirmsRelease(proof)) throw errorWith('ABX_RELEASE_UNVERIFIED', '常规播放的设备释放尚未确认。');
@@ -274,6 +278,21 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
       check();
       epoch++;
       const state = await getState(); check(); return state;
+    },
+    async abLoop(request = {}) {
+      if (closed) throw cancelled();
+      if (previewLease) throw errorWith('ERR_AB_LOOP_BUSY', '盲听正在占用输出设备。');
+      const expectedGeneration = request.generation;
+      const check = () => checkCurrentSource(LOCAL, expectedGeneration);
+      check();
+      if (typeof engine.abLoop !== 'function') throw errorWith('ERR_AB_LOOP_UNSUPPORTED', '当前播放来源不支持 A-B 循环。');
+      normalOperations++;
+      try {
+        const result = await engine.abLoop(request, {check});
+        check();
+        epoch++;
+        return result;
+      } finally {normalOperations--;}
     },
     stopAndReleaseForCurrentSource({source, generation: expectedGeneration, signal, isCurrent = () => true, origin} = {}) {
       let context;

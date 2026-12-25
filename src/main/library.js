@@ -327,7 +327,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     publishedOverrideSummary = overrideSummary(editionOverrides, publishedRecords.values());
     publishedMigrations = bookmarkMigrations;
     publishedSnapshot = undefined;
-    if (persistUIState && !status.readOnly && (!changes || changes.recordUndo.size || editionOverrides !== changes.editionOverrides)) analysisStore?.project(publishedRecords, changes);
+    if (persistUIState && !status.readOnly && (!changes || changes.recordUndo.size || editionOverrides !== changes.editionOverrides)) analysisStore?.project(publishedRecords, changes, revision);
     queueProofs(changes);
   }
 

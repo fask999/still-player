@@ -2,11 +2,12 @@
 
 const path = require('node:path');
 const {Worker} = require('node:worker_threads');
-const {createHash} = require('node:crypto');
+const {digest, canonicalRangeHash, canonicalProfileHash} = require('./hifi-analysis');
 const {qualityInput, emptyQuality} = require('./quality-query');
 
-const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const rangeHash = ({startNs = 0, stopNs = -1, rangeWitness = null}) => hash([startNs, stopNs, rangeWitness]);
+const DEFAULT_TRUSTED_READ_TIMEOUT_MS = 500;
+const hash = digest;
+const rangeHash = canonicalRangeHash;
 function projection(track, position) {
   const {id, title, artist, album, editionKey, coverUrl, coverThumbnailUrl, coverWidth, coverHeight, year} = track;
   return {id, position, title, artist, album, editionKey, coverUrl, coverThumbnailUrl, coverWidth: coverWidth ?? null, coverHeight: coverHeight ?? null,
@@ -16,25 +17,41 @@ function projection(track, position) {
     identityHash: track._sourceIdentity ? hash(track._sourceIdentity) : '', rangeHash: rangeHash(track._analysisRange || {})};
 }
 
-function createAnalysisStore({dataDir, persistUIState = true, record = () => {}}) {
-  let worker, sequence = 0, closed = false, done = Promise.resolve();
+function createAnalysisStore({dataDir, persistUIState = true, sealEnabled = true,
+  trustedReadTimeoutMs = DEFAULT_TRUSTED_READ_TIMEOUT_MS, record = () => {}} = {}) {
+  let worker, sequence = 0, closed = false, done = Promise.resolve(), latestConfirmedRevision = null;
   let disabled = !persistUIState || process.env.STILL_SMOKE_TEST === '1';
+  const sealing = Boolean(sealEnabled);
   const pending = new Map();
+  function clearPendingTimer(entry) {
+    if (entry?.timer) {clearTimeout(entry.timer); entry.timer = null;}
+  }
   function disable(code) {
     if (!disabled) {
       disabled = true;
       try {record('analysis-store-disabled', {level: 'warning', code});} catch {}
     }
-    for (const {resolve} of pending.values()) resolve(null);
+    latestConfirmedRevision = null;
+    for (const entry of pending.values()) {clearPendingTimer(entry); entry.resolve(null);}
     pending.clear();
   }
   function start() {
-    worker = new Worker(require.resolve('./analysis-store-worker'), {workerData: {file: path.join(dataDir, 'analysis.sqlite')}});
+    worker = new Worker(require.resolve('./analysis-store-worker'), {
+      workerData: {file: path.join(dataDir, 'analysis.sqlite'), dataDir, sealEnabled: sealing}
+    });
     worker.on('message', ({id, result, error, fatal}) => {
       if (error && fatal !== false && error !== 'ERR_ANALYSIS_WORKER_OP') return disable(error);
-      if (error) pending.get(id)?.reject(Object.assign(new Error(error), {code: error}));
-      else pending.get(id)?.resolve(result);
+      const entry = pending.get(id);
+      if (!entry) return;
+      clearPendingTimer(entry);
       pending.delete(id);
+      if (error) entry.reject(Object.assign(new Error(error), {code: error}));
+      else {
+        if (entry.op === 'project' && result && Object.hasOwn(result, 'confirmedRevision')) {
+          latestConfirmedRevision = result.confirmedRevision;
+        }
+        entry.resolve(result);
+      }
     });
     worker.once('error', error => disable(error.code || 'ERR_ANALYSIS_WORKER'));
     done = new Promise(resolve => worker.once('exit', () => {
@@ -44,15 +61,22 @@ function createAnalysisStore({dataDir, persistUIState = true, record = () => {}}
   }
   // One ordered port; requests never wait on playback and a failed projection
   // cannot leave a partially updated index available for subsequent queries.
-  async function send(op, value) {
+  async function send(op, value, {timeoutMs} = {}) {
     if (disabled || closed || (!worker && op !== 'project')) return null;
-    if (pending.size >= 64 && (op === 'quality' || op === 'history')) return null;
+    if (pending.size >= 64 && (op === 'quality' || op === 'history' || op === 'trustedRead')) return null;
     try {
       if (pending.size >= 72) throw Object.assign(new Error(), {code: 'ERR_ANALYSIS_QUEUE_FULL'});
       if (!worker) start();
       const id = ++sequence;
       const {promise, resolve, reject} = Promise.withResolvers();
-      pending.set(id, {resolve, reject});
+      const entry = {op, resolve, reject, timer: null};
+      if (op === 'trustedRead' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        entry.timer = setTimeout(() => {
+          if (pending.delete(id)) resolve(null);
+        }, timeoutMs);
+        entry.timer.unref?.();
+      }
+      pending.set(id, entry);
       worker.postMessage({id, op, value});
       return promise;
     } catch (error) {
@@ -62,7 +86,7 @@ function createAnalysisStore({dataDir, persistUIState = true, record = () => {}}
     }
   }
   return {
-    project(records, changes) {
+    project(records, changes, revision) {
       if (disabled || closed) return;
       const tracks = [], removed = [];
       let position = 0;
@@ -74,16 +98,32 @@ function createAnalysisStore({dataDir, persistUIState = true, record = () => {}}
         position++;
       }
       if (changes) for (const id of changes.recordUndo.keys()) if (!records.has(id)) removed.push(id);
-      return send('project', {tracks, removed, replace: !changes});
+      const validRevision = Number.isSafeInteger(revision) && revision >= 0 ? revision : null;
+      return send('project', {tracks, removed, replace: !changes, revision: validRevision});
     },
     save({request, key, version, helperIdentity, trackIds, value, measuredAt}) {
       if (disabled || closed) return;
       const {job: kind, segments, targetRates} = request;
       const members = segments.map((segment, i) => ({id: trackIds[i] || null, identityHash: hash(segment.witness),
         rangeHash: rangeHash(segment), targetRate: targetRates[i]}));
-      return send('save', {kind, key, version, helperIdentity, profileHash: hash([targetRates, request.maxOffsetFrames]), value, members, measuredAt});
+      const canonicalRequest = {job: kind, segments: segments.map(segment => ({
+        uri: segment.uri, witness: segment.witness, startNs: segment.startNs ?? 0,
+        stopNs: segment.stopNs ?? -1, rangeWitness: segment.rangeWitness ?? null
+      })), targetRates: targetRates.map(rate => rate ?? null), maxOffsetFrames: request.maxOffsetFrames};
+      return send('save', {kind, key, version, helperIdentity, profileHash: canonicalProfileHash(request),
+        request: canonicalRequest, value, members, measuredAt});
     },
     async quality(input) {return await send('quality', qualityInput(input)) || emptyQuality();},
+    async trustedRead({kind, requestKey, trackId, expectedRevision, timeoutMs} = {}) {
+      if (!sealing || disabled || closed || !worker) return null;
+      try {
+        return await send('trustedRead', {kind, requestKey, trackId, expectedRevision},
+          {timeoutMs: timeoutMs ?? trustedReadTimeoutMs});
+      } catch {
+        return null;
+      }
+    },
+    confirmedRevision: () => latestConfirmedRevision,
     async history(kind, id, resolveCurrent) {
       const saved = await send('history', {kind, id});
       if (!saved) return null;

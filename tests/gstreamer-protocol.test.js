@@ -62,3 +62,88 @@ test('active playback cannot report a released device or a zero token', () => {
     assert.throws(() => decodeState({...playing, state, token: 0}, decodeCapabilities()), invalid);
   }
 });
+
+test('dspGapless capability accepts 0 or 1, defaults to 0, and rejects invalid types or out-of-range numbers', () => {
+  assert.equal(decodeCapabilities().dspGapless, 0);
+  assert.equal(decodeCapabilities({}).dspGapless, 0);
+  assert.equal(decodeCapabilities({dspGapless: 0}).dspGapless, 0);
+  assert.equal(decodeCapabilities({dspGapless: 1}).dspGapless, 1);
+  for (const bad of [true, false, '1', '0', -1, 2, 1.5, NaN, null, {}]) {
+    assert.throws(() => decodeCapabilities({dspGapless: bad}), invalid);
+  }
+});
+
+test('abLoop capability accepts 0 or 1, defaults to 0, and rejects invalid types or out-of-range numbers', () => {
+  assert.equal(decodeCapabilities().abLoop, 0);
+  assert.equal(decodeCapabilities({}).abLoop, 0);
+  assert.equal(decodeCapabilities({abLoop: 0}).abLoop, 0);
+  assert.equal(decodeCapabilities({abLoop: 1}).abLoop, 1);
+  for (const bad of [true, false, '1', '0', -1, 2, 1.5, NaN, null, {}]) {
+    assert.throws(() => decodeCapabilities({abLoop: bad}), invalid);
+  }
+});
+
+test('abLoop snapshot decoding validates phases, bounded integers, u64 strings and preserves existing guards', () => {
+  const negotiated = decodeCapabilities({abLoop: 1});
+  const baseLoop = {
+    phase: 'active',
+    commandSeq: 3,
+    aFrame: 24000,
+    bFrame: 48000,
+    crossfadeFrames: 480,
+    effectivePeriodFrames: 23520,
+    logicalFrame: 30000,
+    outputFrames: '9007199254740993',
+    commitFrame: 47520
+  };
+  assert.equal(decodeState({...playing, abLoop: baseLoop}, decodeCapabilities()).abLoop, null);
+  assert.equal(decodeState({...playing, abLoop: null}, negotiated).abLoop, null);
+
+  const decoded = decodeState({...playing, abLoop: {...baseLoop, sampleRate: 48000, lastErrorCode: 'AB_LOOP_TOO_LATE'}}, negotiated).abLoop;
+  assert.equal(decoded.phase, 'active');
+  assert.equal(decoded.commandSeq, 3);
+  assert.equal(decoded.outputFrames, '9007199254740993');
+  assert.equal(decoded.sampleRate, 48000);
+  assert.equal(decoded.lastErrorCode, 'AB_LOOP_TOO_LATE');
+
+  // Optional > MAX_SAFE_INTEGER decimal strings allowed for frame/counter fields
+  const wide = decodeState({...playing, abLoop: {
+    ...baseLoop,
+    commandSeq: '9007199254740995',
+    aFrame: '9007199254740994',
+    bFrame: '18446744073709551615',
+    crossfadeFrames: '480',
+    effectivePeriodFrames: '9007199254740993',
+    logicalFrame: '9007199254740994',
+    outputFrames: '18446744073709551615',
+    commitFrame: '18446744073709551135'
+  }}, negotiated).abLoop;
+  assert.equal(wide.bFrame, '18446744073709551615');
+  assert.equal(wide.outputFrames, '18446744073709551615');
+  assert.equal(wide.sampleRate, null);
+  assert.equal(wide.lastErrorCode, null);
+
+  // Invalid phases, numbers, strings, or active loop on stopped state rejected
+  for (const bad of [
+    {phase: 'unknown'},
+    {commandSeq: -1},
+    {commandSeq: 1.5},
+    {commandSeq: '18446744073709551616'},
+    {aFrame: -1},
+    {bFrame: '00'},
+    {crossfadeFrames: null},
+    {effectivePeriodFrames: true},
+    {outputFrames: 0},
+    {outputFrames: '18446744073709551616'},
+    {outputFrames: '-1'},
+    {commitFrame: 'bad'},
+    {sampleRate: 0},
+    {sampleRate: 768001},
+    {lastErrorCode: 'bad code with spaces'}
+  ]) {
+    assert.throws(() => decodeState({...playing, abLoop: {...baseLoop, ...bad}}, negotiated), invalid);
+  }
+  assert.throws(() => decodeState({...playing, state: 'stopped', released: true, abLoop: baseLoop}, negotiated), invalid);
+  assert.equal(decodeState({...playing, state: 'stopped', released: true, abLoop: {...baseLoop, phase: 'off', aFrame: null, bFrame: null, commitFrame: null}}, negotiated).abLoop.phase, 'off');
+  assert.throws(() => decodeState({...playing, released: true, abLoop: baseLoop}, negotiated), invalid);
+});

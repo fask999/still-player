@@ -1,5 +1,6 @@
 #include "gst-media-source.h"
 #include "gst-output.h"
+#include "still-ab-loop.h"
 #include "still-spectrum.h"
 #include "still-dop-guard.h"
 #include "still-hifi-scan.h"
@@ -181,6 +182,7 @@ typedef struct {
     GstBus *bus;
     RangeGuard *guard;
     PcmGain *gain;
+    StillAbLoop *ab_loop;
     StillPcmProcessing *processing;
     StillPcmLoudness loudness;
 #ifdef G_OS_WIN32
@@ -196,6 +198,7 @@ typedef struct {
     const gchar *pipeline_error_code;
     gint64 token;
     guint64 epoch;
+    guint64 ab_last_command_seq;
     guint64 sequence;
     guint32 seek_seqnum;
     gint64 start_ns;
@@ -1293,13 +1296,14 @@ create_audio_bin(Playback *playback, const gchar *output_id, gdouble volume, gbo
     GstElement *out_convert = (exact || plan) ? NULL : gst_element_factory_make("audioconvert", "still-output-format");
     GstElement *out_resample = (exact || plan) ? NULL : gst_element_factory_make("audioresample", "still-output-rate");
     GstElement *range_caps = gst_element_factory_make("capsfilter", "still-input-caps");
+    GstElement *ab_loop = still_ab_loop_new();
     GstElement *layout_convert = gst_element_factory_make("audioconvert", "still-input-layout");
     GstElement *monitor_volume = gst_element_factory_make("volume", "still-monitor-volume");
     GstElement *monitor_split = gst_element_factory_make("audiobuffersplit", "still-monitor-split");
     GstElement *pcm_queue = gst_element_factory_make("queue", "still-pcm-queue");
     GstElement *appsink = gst_element_factory_make("appsink", "still-pcm-reader");
     GstElement *elements[] = { native, convert, capsfilter, tee, audio_queue, pcm_queue, appsink,
-                               range_caps, layout_convert, monitor_volume, dop_guard, out_convert, out_resample };
+                               range_caps, ab_loop, layout_convert, monitor_volume, dop_guard, out_convert, out_resample };
     const guint element_count = G_N_ELEMENTS(elements) - ((exact || plan) ? 2 : 0);
     gboolean complete = TRUE;
 
@@ -1377,7 +1381,7 @@ create_audio_bin(Playback *playback, const gchar *output_id, gdouble volume, gbo
     const gboolean monitor_linked = monitor_split
         ? gst_element_link_many(tee, pcm_queue, convert, capsfilter, monitor_volume, monitor_split, appsink, NULL)
         : gst_element_link_many(tee, pcm_queue, convert, capsfilter, monitor_volume, appsink, NULL);
-    const gboolean linked = gst_element_link_many(dop_guard, layout_convert, range_caps, tee, NULL) &&
+    const gboolean linked = gst_element_link_many(dop_guard, layout_convert, range_caps, ab_loop, tee, NULL) &&
         monitor_linked &&
         (plan ? gst_element_link_many(tee, audio_queue, processing_element, native, NULL)
               : exact ? gst_element_link_many(tee, audio_queue, native, NULL)
@@ -1429,6 +1433,7 @@ create_audio_bin(Playback *playback, const gchar *output_id, gdouble volume, gbo
                      pcm_observe_events, playback->feed, NULL);
     gst_object_unref(pcm_sink);
     playback->guard = guard;
+    playback->ab_loop = gst_object_ref(ab_loop);
     playback->native_sink = gst_object_ref(native);
     playback->pcm_sink = appsink;
     if (!playback->exact_sink_gain && !plan)
@@ -1483,6 +1488,7 @@ playback_release(Playback *playback)
     if (!playback->pipeline)
         return !playback->teardown_failed;
 
+    still_ab_loop_prepare_stop(playback->ab_loop);
     GstState current = GST_STATE_VOID_PENDING;
     GstState pending = GST_STATE_VOID_PENDING;
     const GstStateChangeReturn stopped = gst_element_set_state(playback->pipeline, GST_STATE_NULL);
@@ -1523,6 +1529,8 @@ playback_release(Playback *playback)
     playback->pcm_sink = NULL;
     playback->output_mode = NULL;
     playback->submission_fence_qpc = 0;
+    playback->ab_last_command_seq = 0;
+    g_clear_pointer(&playback->ab_loop, gst_object_unref);
     g_clear_pointer(&playback->processing, still_pcm_processing_free);
     g_clear_pointer(&playback->bus, gst_object_unref);
     g_clear_pointer(&playback->decoded_pad, gst_object_unref);
@@ -1771,17 +1779,27 @@ file_boundary(FileTimeline *timeline, guint index)
     return time;
 }
 
+static void append_pcm_processing(GString *json, Playback *playback);
+static void append_ab_loop(GString *json, Playback *playback);
+
 static void
 send_transition(Playback *playback, gint64 previous_token, gint64 position_ns)
 {
     playback->epoch++;
     playback->submission_fence_qpc = submission_qpc_now();
     pcm_enable(playback->feed, playback->playing);
-    wire_control(playback->wire, g_strdup_printf(
+    GString *event = g_string_sized_new(384);
+    g_string_append_printf(event,
         "{\"event\":\"transition\",\"previousToken\":%" G_GINT64_FORMAT ",\"token\":%" G_GINT64_FORMAT
         ",\"epoch\":%" G_GUINT64_FORMAT ",\"positionNs\":%" G_GINT64_FORMAT
-        ",\"durationNs\":%" G_GINT64_FORMAT "}\n",
-        previous_token, playback->token, playback->epoch, position_ns, playback->duration_ns));
+        ",\"durationNs\":%" G_GINT64_FORMAT,
+        previous_token, playback->token, playback->epoch, position_ns, playback->duration_ns);
+    if (playback->processing)
+        append_pcm_processing(event, playback);
+    if (playback->ab_loop)
+        append_ab_loop(event, playback);
+    g_string_append(event, "}\n");
+    wire_control(playback->wire, g_string_free(event, FALSE));
 }
 
 static GstClockTime
@@ -1847,10 +1865,21 @@ update_playing_position(Playback *playback)
     GstElement *clocked = continuing ? playback->native_sink : playback->pipeline;
     if (gst_element_query_position(clocked, GST_FORMAT_TIME, &pos) &&
         pos >= 0 && pos <= MAX_WIRE_INTEGER) {
+        gint64 logical_ns = pos;
+        if (playback->ab_loop && still_ab_loop_position_ns(playback->ab_loop, pos, &logical_ns))
+            pos = logical_ns;
         pos = MAX(playback->start_ns, pos);
         if (playback->run_stop_ns >= 0)
             pos = MIN(playback->run_stop_ns, pos);
         playback->position_ns = pos;
+    } else if (playback->ab_loop) {
+        gint64 logical_ns = -1;
+        if (still_ab_loop_position_ns(playback->ab_loop, -1, &logical_ns) && logical_ns >= 0) {
+            logical_ns = MAX(playback->start_ns, logical_ns);
+            if (playback->run_stop_ns >= 0)
+                logical_ns = MIN(playback->run_stop_ns, logical_ns);
+            playback->position_ns = logical_ns;
+        }
     }
 }
 
@@ -2253,6 +2282,44 @@ append_pcm_processing(GString *json, Playback *playback)
         stats.gain_applied ? "true" : "false", stats.endpoint_verified ? "true" : "false");
 }
 
+static void
+append_ab_loop(GString *json, Playback *playback)
+{
+    g_string_append(json, ",\"abLoop\":");
+    if (!playback->ab_loop) {
+        g_string_append(json, "null");
+        return;
+    }
+    StillAbLoopSnapshot snap = {0};
+    still_ab_loop_snapshot(playback->ab_loop, &snap);
+    g_string_append_printf(json, "{\"phase\":\"%s\",\"commandSeq\":%" G_GUINT64_FORMAT ",\"aFrame\":",
+        still_ab_loop_phase_name(snap.phase), snap.command_seq);
+    if (snap.has_a)
+        g_string_append_printf(json, "%" G_GUINT64_FORMAT, snap.a_frame);
+    else
+        g_string_append(json, "null");
+    g_string_append(json, ",\"bFrame\":");
+    if (snap.has_b)
+        g_string_append_printf(json, "%" G_GUINT64_FORMAT, snap.b_frame);
+    else
+        g_string_append(json, "null");
+    g_string_append_printf(json,
+        ",\"crossfadeFrames\":%" G_GUINT64_FORMAT ",\"effectivePeriodFrames\":%" G_GUINT64_FORMAT
+        ",\"logicalFrame\":",
+        snap.crossfade_frames, snap.effective_period_frames);
+    if (snap.has_logical)
+        g_string_append_printf(json, "%" G_GUINT64_FORMAT, snap.logical_frame);
+    else
+        g_string_append(json, "null");
+    g_string_append_printf(json, ",\"outputFrames\":\"%" G_GUINT64_FORMAT "\",\"commitFrame\":",
+        snap.output_frames);
+    if (snap.has_commit)
+        g_string_append_printf(json, "%" G_GUINT64_FORMAT, snap.commit_frame);
+    else
+        g_string_append(json, "null");
+    g_string_append_c(json, '}');
+}
+
 #ifdef G_OS_WIN32
 static void
 append_dsd_state(GString *json, Playback *playback)
@@ -2331,6 +2398,7 @@ send_state_at_position(Playback *playback, gint64 id)
     append_signal_path(reply, playback);
     append_submitted_signal_path(reply, playback);
     append_pcm_processing(reply, playback);
+    append_ab_loop(reply, playback);
 #ifdef G_OS_WIN32
     append_dsd_state(reply, playback);
 #endif
@@ -2882,11 +2950,16 @@ open_audio(Playback *playback, gint64 id, gint64 token, const gchar *uri,
         fail_and_release(playback, id, media_error_code(start_ns, stop_ns), "The audio file could not be verified");
         return;
     }
+    if (playback->ab_loop)
+        still_ab_loop_configure(playback->ab_loop,
+            (!files || files->count <= 1) ? uri : NULL,
+            (!files || files->count <= 1) ? witness : NULL,
+            start_ns, stop_ns, playback->duration_ns);
     if (pcm) {
         const guint verified_int_bits = (playback->guard->media_pcm.format == STILL_MEDIA_PCM_WAVE ||
             playback->guard->media_pcm.format == STILL_MEDIA_PCM_FLAC) ? playback->guard->media_pcm.valid_bits : 0u;
         still_pcm_processing_set_source_valid_bits(playback->processing, verified_int_bits);
-        still_pcm_processing_expect_range(playback->processing, position_ns, stop_ns);
+        still_pcm_processing_expect_range(playback->processing, position_ns, playback->run_stop_ns);
     }
     const gint64 deadline = g_get_monotonic_time() + STATE_TIMEOUT_US;
     if (!set_state(playback, GST_STATE_PAUSED, deadline)) {
@@ -2925,6 +2998,8 @@ open_audio(Playback *playback, gint64 id, gint64 token, const gchar *uri,
             playback->duration_ns = duration_ns;
     }
     update_position(playback);
+    if (playback->ab_loop)
+        still_ab_loop_set_duration(playback->ab_loop, playback->duration_ns);
     if (playback->duration_ns >= 0 && position_ns >= playback->duration_ns) {
         fail_and_release(playback, id, "INVALID_RANGE", "The requested range starts past the end of the audio file");
         return;
@@ -3034,8 +3109,10 @@ handle_open(Playback *playback, gint64 id, gchar **args, guint count)
     else if (!witness && (count >= 9 || !playback->test_audio_sink))
         send_error(playback, id, media_error_code(start_ns, stop_ns),
                    "A valid audio file identity is required");
-    else if ((pcm_wire || dsd_wire) && count != 9)
-        send_error(playback, id, "INVALID_CONTINUATION", "Processed PCM and DSD require independently opened segments");
+    else if ((dsd_wire && count != 9) || (pcm_wire && (count < 9 || count > 10 || file_plan)))
+        send_error(playback, id, "INVALID_CONTINUATION",
+                   dsd_wire ? "DSD requires independently opened segments"
+                            : "Processed PCM supports only a single segment or contiguous same-source CUE plan");
     else if (pcm_wire && !still_pcm_plan_parse(pcm_wire, &pcm, &pcm_error))
         send_error(playback, id, "PCM_INVALID_PLAN", pcm_error->message);
     else {
@@ -3189,6 +3266,8 @@ handle_seek(Playback *playback, gint64 id, const gchar *text, const gchar *expec
         send_error(playback, id, "PCM_SEEK_REOPEN_REQUIRED", "Reopen the range with a new processing plan before seeking.");
         return;
     }
+    if (playback->ab_loop)
+        still_ab_loop_reset(playback->ab_loop, TRUE);
     playback_invalidate(playback);
     const gboolean play = playback->playing;
     const gint64 deadline = g_get_monotonic_time() + STATE_TIMEOUT_US;
@@ -3266,9 +3345,18 @@ handle_clear_next(Playback *playback, gint64 id, const gchar *text, gboolean for
             send_state(playback, id);
             return;
         }
-        if (range_guard_shorten(playback->guard, playback->stop_ns)) {
+        const gboolean dsp_can_shorten = !playback->processing ||
+            still_pcm_processing_can_shorten(playback->processing, playback->stop_ns);
+        if (dsp_can_shorten && range_guard_shorten(playback->guard, playback->stop_ns)) {
+            if (playback->processing)
+                still_pcm_processing_shorten_range(playback->processing, playback->stop_ns);
             discard_continuation(playback);
             send_state(playback, id);
+            return;
+        }
+        if (playback->processing) {
+            update_continuation(playback);
+            send_continuation_too_late(playback, id);
             return;
         }
     }
@@ -3314,6 +3402,100 @@ handle_clear_next(Playback *playback, gint64 id, const gchar *text, gboolean for
 }
 
 static void
+handle_set_ab_loop(Playback *playback, gint64 id, gchar **args, guint count)
+{
+    gint64 token = 0, epoch = 0, command_seq = 0, a_frame = 0, b_frame = 0;
+    if (!parse_nonnegative(args[2], &token) || token == 0 ||
+        !parse_nonnegative(args[3], &epoch) || epoch == 0 ||
+        !parse_nonnegative(args[4], &command_seq) || command_seq == 0) {
+        send_error(playback, id, "INVALID_COMMAND", "A valid token, epoch, and commandSeq are required");
+        return;
+    }
+    if (!holds_output(playback)) {
+        send_error(playback, id, "NO_PLAYBACK", "There is no active playback for A-B loop");
+        return;
+    }
+    if (token != playback->token || (guint64) epoch != playback->epoch) {
+        send_error(playback, id, "STALE_PLAYBACK", "The requested playback token or epoch is no longer active");
+        return;
+    }
+    if ((guint64) command_seq <= playback->ab_last_command_seq) {
+        send_error(playback, id, "STALE_COMMAND", "The A-B loop command sequence is older than the latest accepted command");
+        return;
+    }
+    const gboolean is_arm = strcmp(args[5], "arm") == 0;
+    const gboolean is_set = strcmp(args[5], "set") == 0;
+    if ((!is_arm && !is_set) || (is_arm && count != 7) || (is_set && count != 8) ||
+        !parse_nonnegative(args[6], &a_frame) || (is_set && !parse_nonnegative(args[7], &b_frame))) {
+        send_error(playback, id, "INVALID_COMMAND", "Expected set-ab-loop with arm <aFrame> or set <aFrame> <bFrame>");
+        return;
+    }
+    if (!playback->ab_loop || playback->processing || playback->file_sequence
+#ifdef G_OS_WIN32
+        || playback->dsd
+#endif
+        ) {
+        send_error(playback, id, "AB_LOOP_UNSUPPORTED", "A-B loop is supported only on single-source unprocessed PCM playback");
+        return;
+    }
+    if (playback->next_range < playback->plan.count) {
+        send_error(playback, id, "AB_LOOP_BUSY", "Clear queued track continuations before enabling A-B loop");
+        return;
+    }
+    update_position(playback);
+    still_ab_loop_set_duration(playback->ab_loop, playback->duration_ns);
+    const gchar *code = "AB_LOOP_RANGE";
+    const gchar *message = "The A-B loop command was rejected";
+    if (!still_ab_loop_set(playback->ab_loop, (guint64) command_seq, is_set,
+                           (guint64) a_frame, (guint64) b_frame, &code, &message)) {
+        send_error(playback, id, code, message);
+        return;
+    }
+    playback->ab_last_command_seq = (guint64) command_seq;
+    send_state_at_position(playback, id);
+}
+
+static void
+handle_clear_ab_loop(Playback *playback, gint64 id, gchar **args)
+{
+    gint64 token = 0, epoch = 0, command_seq = 0;
+    if (!parse_nonnegative(args[2], &token) || token == 0 ||
+        !parse_nonnegative(args[3], &epoch) || epoch == 0 ||
+        !parse_nonnegative(args[4], &command_seq) || command_seq == 0) {
+        send_error(playback, id, "INVALID_COMMAND", "A valid token, epoch, and commandSeq are required");
+        return;
+    }
+    if (!holds_output(playback)) {
+        send_error(playback, id, "NO_PLAYBACK", "There is no active playback for A-B loop");
+        return;
+    }
+    if (token != playback->token || (guint64) epoch != playback->epoch) {
+        send_error(playback, id, "STALE_PLAYBACK", "The requested playback token or epoch is no longer active");
+        return;
+    }
+    if ((guint64) command_seq <= playback->ab_last_command_seq) {
+        send_error(playback, id, "STALE_COMMAND", "The A-B loop command sequence is older than the latest accepted command");
+        return;
+    }
+    if (!playback->ab_loop
+#ifdef G_OS_WIN32
+        || playback->dsd
+#endif
+        ) {
+        send_error(playback, id, "AB_LOOP_UNSUPPORTED", "A-B loop is unavailable on the current playback route");
+        return;
+    }
+    const gchar *code = "AB_LOOP_UNSUPPORTED";
+    const gchar *message = "The A-B loop could not be cleared";
+    if (!still_ab_loop_clear(playback->ab_loop, (guint64) command_seq, &code, &message)) {
+        send_error(playback, id, code, message);
+        return;
+    }
+    playback->ab_last_command_seq = (guint64) command_seq;
+    send_state_at_position(playback, id);
+}
+
+static void
 handle_stop(Playback *playback, gint64 id)
 {
     if (holds_output(playback)) {
@@ -3348,8 +3530,9 @@ handle_command(Playback *playback, const InputLine *line)
         wire_control(playback->wire, g_strdup_printf(
             "{\"id\":%" G_GINT64_FORMAT ",\"ok\":true,\"protocol\":1,\"gstreamerVersion\":%s,"
             "\"capabilities\":{\"signalPath\":true,\"contiguousCue\":true,\"gapless\":true,\"gaplessRefill\":true,"
-            "\"precisionPolicy\":%d,\"submittedSignalPath\":%d,\"outputHealth\":%d,\"hifiAnalysis\":1,\"pcmProcessing\":%d,\"dsdTransport\":%d}}\n",
+            "\"precisionPolicy\":%d,\"submittedSignalPath\":%d,\"outputHealth\":%d,\"hifiAnalysis\":1,\"pcmProcessing\":%d,\"dspGapless\":%d,\"abLoop\":1,\"dsdTransport\":%d}}\n",
             id, quoted, playback->precision_supported, playback->submission_supported, playback->health_supported,
+            playback->precision_supported || playback->test_exclusive_sink,
             playback->precision_supported || playback->test_exclusive_sink,
 #ifdef G_OS_WIN32
             !playback->test_audio_sink
@@ -3381,6 +3564,10 @@ handle_command(Playback *playback, const InputLine *line)
     } else if (strcmp(command, "clear-next") == 0 &&
                (count == 3 || (count == 4 && strcmp(args[3], "force") == 0))) {
         handle_clear_next(playback, id, args[2], count == 4);
+    } else if (strcmp(command, "set-ab-loop") == 0 && (count == 7 || count == 8)) {
+        handle_set_ab_loop(playback, id, args, count);
+    } else if (strcmp(command, "clear-ab-loop") == 0 && count == 5) {
+        handle_clear_ab_loop(playback, id, args);
     } else if (strcmp(command, "append-files") == 0 && count == 4) {
         handle_append_files(playback, id, args[2], args[3]);
     } else if (strcmp(command, "volume") == 0 && count == 3) {

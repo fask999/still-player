@@ -1556,12 +1556,19 @@
     const hardware = detailRow(list, '驱动端点 PCM'), precision = detailRow(list, '输出精度');
     const volume = detailRow(list, '数字音量'), dither = detailRow(list, 'TPDF 抖动');
     const decode = detailRow(list, '解码 PCM'), conversion = detailRow(list, '应用采样率转换');
-    const loudness = detailRow(list, '响度与真峰保护'), clipping = detailRow(list, '应用 PCM 超满幅样本');
+    const loudness = detailRow(list, '响度与真峰保护');
+    const loudnessSourceDt = node('dt', '', '响度来源'), loudnessSourceDd = node('dd', '', '');
+    loudnessSourceDt.hidden = loudnessSourceDd.hidden = true;
+    list.append(loudnessSourceDt, loudnessSourceDd);
+    const clipping = detailRow(list, '应用 PCM 超满幅样本');
     const dsd = detailRow(list, 'DSD 传输');
+    const abLoopDt = node('dt', '', 'A-B 循环'), abLoopDd = node('dd', '', '');
+    abLoopDt.hidden = abLoopDd.hidden = true;
+    list.append(abLoopDt, abLoopDd);
     const live = node('div');
     live.setAttribute('role', 'status');
     live.append(list, status, limit);
-    return {element: section('本地音频信号路径', live), update(player, localAudio) {
+    return {element: section('本地音频信号路径', live), update(player, localAudio, audioDetails = null) {
       const path = localAudio ? player.submittedSignalPath : null;
       const submission = path?.submission;
       const transport = localAudio ? player.dsdTransport : null, processing = localAudio ? player.pcmProcessing : null;
@@ -1572,17 +1579,39 @@
         planned?.rate?.status === 'pending-open' ? '计划待应用' :
         decoded && decoded.sampleRate === player.signalPath?.output?.sampleRate ? '沿用解码采样率' : '未知');
       const normalized = planned?.loudness;
-      const gain = normalized?.status === 'planned' && processing && processing.processedFrames !== '0';
+      const gain = normalized?.mode !== 'off' && normalized?.status === 'planned' && processing && processing.processedFrames !== '0';
       setDetailText(loudness, gain ? [
         normalized.mode === 'album' ? '专辑' : '曲目', normalized.gainDb.toFixed(2) + ' dB',
         normalized.integratedLufs.toFixed(2) + ' LUFS', normalized.inputTruePeakDbtp.toFixed(2) + ' dBTP 输入',
         normalized.truePeakDbtp.toFixed(2) + ' dBTP 上限'
       ].join(' · ') : normalized?.status === 'pending-measurement' ? '待测量 · 单位增益' : '关闭或未知');
-      setDetailText(clipping, processing ? processing.outputOverFullScaleSamples : '未知');
+      const rawLoudSource = localAudio && normalized?.mode !== 'off'
+        ? (player.signalPath?.loudnessSource ?? audioDetails?.loudnessSource ?? (normalized?.status === 'planned' ? planned?.loudnessSource : null))
+        : null;
+      const loudSourceLabel = rawLoudSource === 'live' ? '实时测量' : rawLoudSource === 'verified-cache' ? '已验证缓存' : '';
+      loudnessSourceDt.hidden = loudnessSourceDd.hidden = !loudSourceLabel;
+      if (loudSourceLabel) setDetailText(loudnessSourceDd, loudSourceLabel);
+      const peakUnverified = localAudio && (player.signalPath?.crossBoundaryPeakVerified === false || audioDetails?.crossBoundaryPeakVerified === false);
+      setDetailText(clipping, processing
+        ? `${processing.outputOverFullScaleSamples}${peakUnverified ? ' · 跨界峰值未核验（分段保护）' : ''}`
+        : (peakUnverified ? '未知 · 跨界峰值未核验（分段保护）' : '未知'));
       setDetailText(dsd, transport ? [transport.source, transport.bitRate + ' bit/s',
         transport.route === 'dop' ? 'DoP · ' + transport.endpointRate + ' Hz · ' + transport.validBits + '/' + transport.containerBits + ' bit' :
           '原生 ASIO · ' + transport.callbackBufferFrames + ' 采样/回调',
         transport.submissions === '0' ? '等待首次提交' : '已提交 ' + transport.submissions + ' 包'].join(' · ') : '未启用');
+      const ab = localAudio && player.abLoop && typeof player.abLoop === 'object' ? player.abLoop : null;
+      const abPhaseText = {marked: '已标记 A 点', preparing: '准备循环中', active: 'A-B 循环中', clearing: '退出循环中'}[ab?.phase] || '';
+      abLoopDt.hidden = abLoopDd.hidden = !abPhaseText;
+      if (abPhaseText) {
+        const abRate = Number.isSafeInteger(ab.sampleRate) && ab.sampleRate > 0 ? ab.sampleRate : 0;
+        const fmtAb = f => abRate ? `${(f / abRate).toFixed(2)}s (${f} 帧)` : `${f} 帧`;
+        const abParts = [abPhaseText + (ab.paused ? '（已暂停）' : '')];
+        if (Number.isSafeInteger(ab.aFrame) && Number.isSafeInteger(ab.bFrame)) abParts.push(`A ${fmtAb(ab.aFrame)} → B ${fmtAb(ab.bFrame)}`);
+        else if (Number.isSafeInteger(ab.aFrame)) abParts.push(`A ${fmtAb(ab.aFrame)}`);
+        if (Number.isSafeInteger(ab.crossfadeFrames) && ab.crossfadeFrames > 0) abParts.push(`${ab.crossfadeFrames} 帧重叠淡化`);
+        if (Number.isSafeInteger(ab.effectivePeriodFrames) && ab.effectivePeriodFrames > 0) abParts.push(`稳态有效周期 B−A−F = ${ab.effectivePeriodFrames} 帧`);
+        setDetailText(abLoopDd, abParts.join(' · '));
+      }
       list.hidden = !localAudio;
       status.hidden = Boolean(path || transport);
       limit.hidden = !(path || transport);
@@ -2045,7 +2074,7 @@
       const track = localAudio ? currentTrack() : null;
       setDetailText(fileFormat, track ? [track.codec, track.sampleRate ? `${track.sampleRate} Hz` : '', track.bitsPerSample ? `${track.bitsPerSample} bit` : '',
         track.channels ? `${track.channels} 声道` : ''].filter(Boolean).join(' · ') || '未知' : '未知');
-      signalPath.update(player, localAudio);
+      signalPath.update(player, localAudio, details);
     };
     evidence.append(dl);
     if (outputConnection?.message) evidence.append(paragraph(outputConnection.message));
@@ -2257,11 +2286,259 @@
     app.paintRange?.($('seek'));
     if ($('toggle')) $('toggle').disabled = player?.available !== true || !app.localAvailable();
   }
+  const AB_LOOP_ERROR_MESSAGES = Object.freeze({
+    ERR_AB_LOOP_UNSUPPORTED: '当前播放路线或音频格式不支持 A-B 循环。',
+    ERR_AB_LOOP_RANGE: 'A-B 循环区间无效或超出当前曲目范围。',
+    ERR_AB_LOOP_BUDGET: 'A-B 循环超过 120 秒或 96 MiB 预算上限。',
+    ERR_AB_LOOP_TOO_LATE: '已错过当前区间安全切换点，请重新定位后标记。',
+    ERR_AB_LOOP_BUSY: '当前状态暂无法设置 A-B 循环，请先清除现有循环。',
+    STILL_CONTEXT_CHANGED: '播放会话或循环状态已变化，请重试。',
+    ERR_STILL_BAD_INPUT: 'A-B 循环参数无效。',
+    STILL_OUTPUT_RELEASE_UNVERIFIED: '输出释放尚未确认，A-B 循环已停止。',
+    ABX_RELEASE_UNVERIFIED: 'A-B 循环尚未确认退出。'
+  });
+  const AB_LOOP_PHASE_TEXT = Object.freeze({marked: '已标记 A 点', preparing: '准备循环中', active: 'A-B 循环中', clearing: '退出循环中'});
+  let abLoopPending = false, abLoopLongPressTimer = null, abLoopLongPressStart = null;
+  function abLoopState(player = state.player) {
+    return player?.abLoop && typeof player.abLoop === 'object' ? player.abLoop : null;
+  }
+  function hasValidAbOccurrence(player = state.player) {
+    return Number.isSafeInteger(player?.generation) && player.generation >= 0 &&
+      typeof player?.playbackOccurrence === 'string' && /^[a-f0-9]{64}$/u.test(player.playbackOccurrence);
+  }
+  function abLoopEligible(player = state.player) {
+    if (!state.immersive || state.capabilities?.persistUIState === false || state.capabilities?.abLoopEnabled === false ||
+        state.capabilities?.abLoop === 0 || player?.readOnly === true) return false;
+    if (!hasLocalAudio(player) || !hasValidAbOccurrence(player)) return false;
+    if (player.dsdTransport || player.pcmProcessing || player.pcmPolicy?.active) return false;
+    const track = currentTrack();
+    if (track?.path && /\.(?:dsf|dff)$/iu.test(track.path)) return false;
+    return true;
+  }
+  function canClearAbLoop(player = state.player) {
+    const ab = abLoopState(player);
+    return Boolean(ab && ab.phase && ab.phase !== 'off' && state.capabilities?.persistUIState !== false &&
+      player?.readOnly !== true && hasValidAbOccurrence(player));
+  }
+  function getAbLoopContext() {
+    const ab = abLoopState(), phase = ab?.phase || 'off';
+    const eligible = abLoopEligible(), canClear = canClearAbLoop();
+    if (!eligible && !canClear) return null;
+    return {phase, eligible, canClear};
+  }
+  function formatAbLoopBadge(ab) {
+    if (!ab || !AB_LOOP_PHASE_TEXT[ab.phase]) return null;
+    const rate = Number.isSafeInteger(ab.sampleRate) && ab.sampleRate > 0 ? ab.sampleRate : 0;
+    const eff = Number.isSafeInteger(ab.effectivePeriodFrames) && ab.effectivePeriodFrames > 0 ? ab.effectivePeriodFrames : 0;
+    const cf = Number.isSafeInteger(ab.crossfadeFrames) && ab.crossfadeFrames > 0 ? ab.crossfadeFrames : 0;
+    const pauseNote = ab.paused ? ' · 暂停' : '';
+    if (ab.phase === 'marked') return {short: `已标 A 点${pauseNote}`, full: `已标 A 点${pauseNote}`};
+    if (ab.phase === 'preparing') return {short: `准备 A-B${pauseNote}`, full: `准备 A-B 循环${pauseNote}`};
+    if (ab.phase === 'clearing') return {short: `退出 A-B${pauseNote}`, full: `退出 A-B 循环中${pauseNote}`};
+    const cfText = cf > 0 ? (rate ? `${(cf * 1000 / rate).toFixed(1).replace(/\.0$/, '')} ms（${cf} 帧）` : `${cf} 帧`) : '0 帧';
+    const effText = eff > 0 ? (rate ? `${eff} 帧 / ${(eff / rate).toFixed(2)}s` : `${eff} 帧`) : '';
+    return {
+      short: eff > 0 ? `A-B 循环 · 周期 ${rate ? `${(eff / rate).toFixed(2)}s` : `${eff} 帧`}` : `A-B 循环${pauseNote}`,
+      full: eff > 0
+        ? `A-B 循环 · 交叉淡化 ${cfText} · 有效周期 B−A−F = ${effText}${pauseNote}`
+        : `A-B 循环中 · 交叉淡化 ${cfText}${pauseNote}`
+    };
+  }
+  function abLoopFrameFromClientX(clientX, targetEl) {
+    const player = state.player, ab = abLoopState(player);
+    const rate = Number(ab?.sampleRate || player?.signalPath?.source?.sampleRate || currentTrack()?.sampleRate);
+    const duration = Number(player?.duration);
+    if (!Number.isFinite(clientX) || !Number.isFinite(rate) || rate < 1 || !Number.isFinite(duration) || duration <= 0) return null;
+    const rect = targetEl?.getBoundingClientRect?.();
+    if (!rect || !(rect.width > 0) || clientX < rect.left || clientX > rect.right) return null;
+    const fraction = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const totalFrames = Math.max(1, Math.round(duration * rate));
+    return Math.max(0, Math.min(totalFrames, Math.round(fraction * totalFrames)));
+  }
+  function removeAbLoopOverlay() {
+    $('abLoopOverlay')?.remove?.();
+  }
+  function syncAbLoopOverlay(player = state.player) {
+    const waveSeek = $('waveSeek');
+    if (!waveSeek) return;
+    const ab = abLoopState(player);
+    if (!ab || !ab.phase || ab.phase === 'off') {
+      removeAbLoopOverlay();
+      return;
+    }
+    const rate = Number(ab.sampleRate || player?.signalPath?.source?.sampleRate || currentTrack()?.sampleRate);
+    const duration = Number(player?.duration);
+    const totalFrames = Number.isFinite(rate) && rate > 0 && Number.isFinite(duration) && duration > 0 ? duration * rate : 0;
+    const pctOf = f => totalFrames > 0 && Number.isSafeInteger(f) && f >= 0 ? Math.max(0, Math.min(100, (f / totalFrames) * 100)) : null;
+    const aPct = pctOf(ab.aFrame);
+    const bPct = pctOf(ab.bFrame);
+    let overlay = $('abLoopOverlay');
+    if (!overlay || overlay.parentElement !== waveSeek) {
+      overlay?.remove?.();
+      overlay = node('div', 'ab-loop-overlay');
+      overlay.id = 'abLoopOverlay';
+      overlay.setAttribute('aria-hidden', 'true');
+      waveSeek.append(overlay);
+    }
+    overlay.classList.toggle('is-ab', ab.phase === 'active' || ab.phase === 'clearing');
+    overlay.dataset.phase = ab.phase;
+    overlay.replaceChildren();
+    if (aPct !== null && bPct !== null && bPct > aPct) {
+      const range = node('span', 'ab-loop-range');
+      range.style.left = `${aPct}%`;
+      range.style.width = `${bPct - aPct}%`;
+      overlay.append(range);
+    }
+    const addPin = (kind, pct, label) => {
+      if (pct === null) return;
+      const pin = node('span', `ab-loop-pin ab-loop-pin-${kind}`);
+      pin.style.left = `${pct}%`;
+      const hit = node('button', `ab-loop-hit ab-loop-hit-${kind}`);
+      hit.type = 'button';
+      hit.setAttribute('aria-label', label);
+      hit.style.setProperty('--p', `${pct}%`);
+      hit.addEventListener('click', event => {
+        event.stopPropagation?.();
+        openAbLoopContextMenu(hit, null);
+      });
+      overlay.append(pin, hit);
+    };
+    addPin('a', aPct, 'A 点标记');
+    addPin('b', bPct, 'B 点标记');
+  }
+  async function triggerAbLoop(action, frameOpts = {}) {
+    if (!['mark-a', 'set', 'clear'].includes(action)) return null;
+    if (abLoopPending) { notify(AB_LOOP_ERROR_MESSAGES.ERR_AB_LOOP_BUSY, {tone: 'error'}); return null; }
+    const player = state.player, ab = abLoopState(player), phase = ab?.phase || 'off';
+    if (action === 'clear') {
+      if (!canClearAbLoop(player)) { notify('当前没有可清除的 A-B 循环。'); return null; }
+    } else {
+      if (!abLoopEligible(player)) { notify(AB_LOOP_ERROR_MESSAGES.ERR_AB_LOOP_UNSUPPORTED, {tone: 'error'}); return null; }
+      if (action === 'set' && phase === 'off' && !Number.isSafeInteger(frameOpts.aFrame)) {
+        notify('请先标记 A 点。');
+        return null;
+      }
+    }
+    const payload = {
+      action,
+      generation: player.generation,
+      playbackOccurrence: player.playbackOccurrence,
+      expectedLoopRevision: Number.isSafeInteger(ab?.loopRevision) && ab.loopRevision >= 0 ? ab.loopRevision : 0
+    };
+    if (action === 'mark-a' && Number.isSafeInteger(frameOpts.aFrame) && frameOpts.aFrame >= 0) {
+      payload.aFrame = frameOpts.aFrame;
+    } else if (action === 'set') {
+      if (Number.isSafeInteger(frameOpts.aFrame) && frameOpts.aFrame >= 0) payload.aFrame = frameOpts.aFrame;
+      if (Number.isSafeInteger(frameOpts.bFrame) && frameOpts.bFrame >= 0) payload.bFrame = frameOpts.bFrame;
+    }
+    abLoopPending = true;
+    try {
+      const res = await app.tryInvoke('player:abLoop', payload, {quiet: true});
+      if (!res.ok) {
+        const msg = (res.code && AB_LOOP_ERROR_MESSAGES[res.code]) || res.error || 'A-B 循环操作失败。';
+        if (!res.canceled || (res.code && AB_LOOP_ERROR_MESSAGES[res.code])) notify(msg, {tone: 'error'});
+        return null;
+      }
+      return res.value || null;
+    } finally { abLoopPending = false; }
+  }
+  function openAbLoopContextMenu(anchor, relFrame = null) {
+    const phase = abLoopState()?.phase || 'off';
+    const eligible = abLoopEligible();
+    const canClear = canClearAbLoop();
+    if (!eligible && !canClear) return;
+    const hasFrame = Number.isSafeInteger(relFrame) && relFrame >= 0;
+    app.openContextMenu({
+      title: 'A-B 段落针脚',
+      anchor,
+      actions: [
+        {
+          label: '标记 A 点 ([)',
+          icon: 'signal',
+          disabled: !eligible || !['off', 'marked'].includes(phase),
+          run: () => triggerAbLoop('mark-a', hasFrame ? {aFrame: relFrame} : {})
+        },
+        {
+          label: '标记 B 点并启动循环 (])',
+          icon: 'signal',
+          disabled: !eligible || phase !== 'marked',
+          run: () => triggerAbLoop('set', hasFrame ? {bFrame: relFrame} : {})
+        },
+        {
+          label: '清除 A-B 循环 (\\)',
+          icon: 'close',
+          dividerBefore: true,
+          disabled: !canClear,
+          run: () => triggerAbLoop('clear')
+        }
+      ]
+    });
+  }
+  function handleAbLoopKey(event) {
+    if (!state.immersive) return false;
+    if (event.key === '[') {
+      if (!abLoopEligible()) return false;
+      event.preventDefault();
+      void triggerAbLoop('mark-a');
+      return true;
+    }
+    if (event.key === ']') {
+      if (!abLoopEligible()) return false;
+      event.preventDefault();
+      void triggerAbLoop('set');
+      return true;
+    }
+    if (event.key === '\\') {
+      if (!canClearAbLoop()) return false;
+      event.preventDefault();
+      void triggerAbLoop('clear');
+      return true;
+    }
+    return false;
+  }
+  function clearAbLoopLongPress() {
+    if (abLoopLongPressTimer !== null) { clearTimeout(abLoopLongPressTimer); abLoopLongPressTimer = null; }
+    abLoopLongPressStart = null;
+  }
+  const waveSeekEl = $('waveSeek');
+  if (waveSeekEl) {
+    waveSeekEl.addEventListener('contextmenu', event => {
+      if (!state.immersive || (!abLoopEligible() && !canClearAbLoop())) return;
+      event.preventDefault();
+      openAbLoopContextMenu(event, abLoopFrameFromClientX(event.clientX, waveSeekEl));
+    }, listenerOptions);
+    waveSeekEl.addEventListener('pointerdown', event => {
+      clearAbLoopLongPress();
+      if (!state.immersive || (event.pointerType !== 'touch' && event.pointerType !== 'pen')) return;
+      if (!abLoopEligible() && !canClearAbLoop()) return;
+      const startX = event.clientX, startY = event.clientY, pointerId = event.pointerId;
+      abLoopLongPressStart = {x: startX, y: startY, pointerId};
+      abLoopLongPressTimer = setTimeout(() => {
+        abLoopLongPressTimer = null;
+        abLoopLongPressStart = null;
+        if (!state.immersive || (!abLoopEligible() && !canClearAbLoop())) return;
+        app.cancelSeekPreview?.();
+        openAbLoopContextMenu({clientX: startX, clientY: startY, currentTarget: waveSeekEl}, abLoopFrameFromClientX(startX, waveSeekEl));
+      }, 520);
+    }, listenerOptions);
+    waveSeekEl.addEventListener('pointermove', event => {
+      if (!abLoopLongPressStart || event.pointerId !== abLoopLongPressStart.pointerId) return;
+      if (Math.hypot((event.clientX || 0) - abLoopLongPressStart.x, (event.clientY || 0) - abLoopLongPressStart.y) > 8) {
+        clearAbLoopLongPress();
+      }
+    }, listenerOptions);
+    for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) {
+      waveSeekEl.addEventListener(ev, clearAbLoopLongPress, listenerOptions);
+    }
+  }
   function syncFooterAndListeningExtras(player, previous = {}) {
     const track = currentTrack(), bm = !track ? state.resumeBookmark : null;
     const latch = player?.endLatch;
     const armed = player?.source === 'local' && latch?.state === 'armed' && (latch.mode === 'track' || latch.mode === 'album');
     const latchText = armed ? (latch.mode === 'album' ? '播完这张' : '播完这首') : '';
+    const ab = abLoopState(player);
+    const abBadge = ab && ab.phase !== 'off' ? formatAbLoopBadge(ab) : null;
+    syncAbLoopOverlay(player);
     if (bm) {
       bookmarkRendered = true;
       const bmTrack = app.getTrack(bm.trackId);
@@ -2290,7 +2567,11 @@
     } else {
       if (bookmarkRendered && !track) clearBookmarkGhost(player);
       else if (track) bookmarkRendered = false;
-      if (armed) {
+      if (abBadge) {
+        setNowSourceBadge(armed ? `${abBadge.short} · ${latchText}` : abBadge.short);
+        const ls = $('listeningState');
+        if (ls) { ls.textContent = abBadge.full; ls.hidden = false; }
+      } else if (armed) {
         setNowSourceBadge(latchText);
         const ls = $('listeningState');
         if (ls) { ls.textContent = latchText; ls.hidden = false; }
@@ -2299,6 +2580,11 @@
         const ls = $('listeningState');
         if (ls && !ls.hidden) ls.hidden = true;
       }
+    }
+    const prevReason = previous?.abLoop?.reason || null;
+    const nextReason = ab?.reason || null;
+    if (nextReason && AB_LOOP_ERROR_MESSAGES[nextReason] && (nextReason !== prevReason || (previous?.abLoop?.phase && previous.abLoop.phase !== 'off' && ab?.phase === 'off'))) {
+      notify(AB_LOOP_ERROR_MESSAGES[nextReason], {tone: 'error'});
     }
     if (previous?.endLatch?.state !== 'error' && latch?.state === 'error') {
       notify(latch.error || '已停播，独占释放未确认', {tone: 'error'});
@@ -2582,6 +2868,7 @@
   }
   function leaveImmersive() {
     if (!state.immersive) return;
+    clearAbLoopLongPress();
     app.closeOrderMenu?.();
     cancelCoverMotion();
     cancelTextMotion();
@@ -2993,6 +3280,8 @@
   $('importLyrics').addEventListener('click', () => { void importCurrentLyrics(); }, listenerOptions);
 
   function dispose() {
+    clearAbLoopLongPress();
+    removeAbLoopOverlay();
     cancelRelocatePreview();
     mountAudioButton(false);
     refreshAudioSettings = null;
@@ -3008,6 +3297,6 @@
     reducedMotionMedia?.removeEventListener?.('change', motionPreferenceChanged);
     document.removeEventListener?.('visibilitychange', onVisibilityChange);
   }
-  return Object.freeze({trackActions, playlistActions, openTrackMenu, openPlaylistMenu, openCollectionMenu, openMultiTrackMenu, openEditionManagerDialog, openRelocateDialog, choosePlaylistForTracks, confirmRemoveTracks, addTracksToQueue, importM3U8, renderQualityView, appendAlbumDetailMeta, formatEditionDisplay, createWorkHeader, createVirtualWorkLayout, flashVolumeLimit, setEndLatch, syncOrderLatchMenu, resumeFromBookmark, receiveBookmark, flushPendingBookmark, syncBookmarkBootstrap, suppressBookmark, noteBookmarkCleared, showQueue, showAudioSettings, getAudioOutputLabel, playerChanged, settingsChanged, libraryChanged, enterImmersive, leaveImmersive, openLyrics, layoutChanged, stashSettingsControls, registerSettingsSection, dispose});
+  return Object.freeze({trackActions, playlistActions, openTrackMenu, openPlaylistMenu, openCollectionMenu, openMultiTrackMenu, openEditionManagerDialog, openRelocateDialog, choosePlaylistForTracks, confirmRemoveTracks, addTracksToQueue, importM3U8, renderQualityView, appendAlbumDetailMeta, formatEditionDisplay, createWorkHeader, createVirtualWorkLayout, flashVolumeLimit, setEndLatch, syncOrderLatchMenu, getAbLoopContext, triggerAbLoop, handleAbLoopKey, openAbLoopContextMenu, resumeFromBookmark, receiveBookmark, flushPendingBookmark, syncBookmarkBootstrap, suppressBookmark, noteBookmarkCleared, showQueue, showAudioSettings, getAudioOutputLabel, playerChanged, settingsChanged, libraryChanged, enterImmersive, leaveImmersive, openLyrics, layoutChanged, stashSettingsControls, registerSettingsSection, dispose});
   }});
 })();

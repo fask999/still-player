@@ -66,6 +66,8 @@ void still_pcm_processing_set_source_valid_bits(StillPcmProcessing *processing, 
  * Only the matching downstream TIME segment may pass audible samples.
  * Activation by another segment requires a new matching plan/evidence. */
 void still_pcm_processing_expect_range(StillPcmProcessing *processing, gint64 start_ns, gint64 stop_ns);
+gboolean still_pcm_processing_can_shorten(StillPcmProcessing *processing, gint64 stop_ns);
+gboolean still_pcm_processing_shorten_range(StillPcmProcessing *processing, gint64 stop_ns);
 void still_pcm_processing_snapshot(StillPcmProcessing *processing, StillPcmStats *stats);
 void still_pcm_processing_free(StillPcmProcessing *processing); /* after pipeline is stopped */
 

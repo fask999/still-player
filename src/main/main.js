@@ -18,6 +18,7 @@ const {createMediaFileReader, isWithin} = require('./media-file-safety');
 const {COVER_LIMITS} = require('./local-covers');
 const {createHifiAnalysis} = require('./hifi-analysis');
 const {createAnalysisStore} = require('./analysis-store');
+const {createTrustedLoudnessCache} = require('./trusted-loudness-cache');
 const {createNativeCoverTransform} = require('./native-cover-transform');
 const {createDesktopIntegration, desktopWindowOptions} = require('./desktop-integration');
 const {createDesktopArtworkReader} = require('./desktop-artwork');
@@ -243,7 +244,11 @@ async function run({runtimeBoundary} = {}) {
   libraryView = createLibraryView();
   const resumeBookmark = smokeMode ? null : createResumeBookmark({dataDir, persistUIState: true,
     onError: code => runtimeLog.record('resume-bookmark', {code, level: 'error'})});
-  const analysisStore = createAnalysisStore({dataDir, persistUIState: !smokeMode, record: (event, details) => runtimeLog.record(event, details)});
+  const trustedLoudnessCacheEnabled = process.env.STILL_TRUSTED_LOUDNESS_CACHE !== '0';
+  const dspGaplessEnabled = process.env.STILL_DSP_GAPLESS !== '0';
+  const abLoopEnabled = process.env.STILL_AB_LOOP !== '0';
+  const analysisStore = createAnalysisStore({dataDir, persistUIState: !smokeMode, sealEnabled: trustedLoudnessCacheEnabled,
+    record: (event, details) => runtimeLog.record(event, details)});
   fatalServices.push(() => analysisStore.close());
   let libraryWatcher, libraryRelocate, cancelLibraryAnalysis = () => {};
   const persistUIState = !smokeMode;
@@ -274,6 +279,7 @@ async function run({runtimeBoundary} = {}) {
       throw error;
     }).finally(() => {suspension = null;});
     libraryWatcher.update(false, false); libraryRelocate?.cancelAll();
+    void local?.revokeAbLoop?.('read-only');
     return suspension;
   }
   fatalServices.push(suspendLibraryFeatures);
@@ -284,8 +290,12 @@ async function run({runtimeBoundary} = {}) {
   const abxAlignmentEnabled = process.env.STILL_ABX_ALIGNMENT !== '0';
   const stftEnabled = process.env.STILL_HIFI_STFT !== '0';
   const reportExportEnabled = process.env.STILL_HIFI_REPORT_EXPORT !== '0';
+  const trustedLoudnessCache = createTrustedLoudnessCache({dataDir, analysisStore, executable: nativeRuntime.executable,
+    enabled: !smokeMode && trustedLoudnessCacheEnabled});
   const hifiAnalysis = createHifiAnalysis({...nativeRuntime, analysisStore});
   local = createGStreamerService({dataDir, ...nativeRuntime, analysis: hifiAnalysis, resumeBookmark,
+    trustedLoudnessCache, trustedLoudnessCacheEnabled, dspGaplessEnabled, abLoopEnabled,
+    getLibraryRevision: () => library.getSnapshotState().revision,
     resolveAlbum: track => resolveHifiAlbum(library, track, {libraryView}), enabled: !smokeMode, persistOutputSelection: !smokeMode,
     onEndLatchReleased: () => desktop?.cancelSleepAfterBoundary(),
     resolveLocation: location => library.resolveGStreamerLocation(location),
@@ -448,7 +458,7 @@ async function run({runtimeBoundary} = {}) {
   const observeSources = value => {desktop?.observeSources(value); diagnosticExport.observeSources(value);};
   let handlers = createHandlers({library, localEngine: local, coordinator, resumeBookmark, libraryWatcher, libraryRelocate,
     runEditionEdit: runLibraryEdit, hifiAnalysis, analysisStore, abxPreview, lyrics, settings, dialog, shell, dataDir, emit,
-    abxAlignmentEnabled, stftEnabled, reportExportEnabled,
+    abxAlignmentEnabled, stftEnabled, reportExportEnabled, trustedLoudnessCacheEnabled, dspGaplessEnabled, abLoopEnabled,
     window: () => mainWindow, version: app.getVersion(), getRestoreInfo, libraryView,
     getLibrarySnapshot: async () => {
       if (!libraryView.matchesSnapshotState(library.getSnapshotState?.())) await refreshLibraryView(library, libraryView);
@@ -546,6 +556,7 @@ async function run({runtimeBoundary} = {}) {
   );
   const beginShutdown = ({forceCloseReadServices = false} = {}) => {
     if (!shutdownWork) {
+      void local?.revokeAbLoop?.('shutdown');
       const desktopDone = desktop?.beginShutdown();
       const coordinated = coordinator.beginShutdown().settled;
       const localExit = Promise.resolve().then(() => local.close());

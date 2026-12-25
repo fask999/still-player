@@ -2210,8 +2210,8 @@
       previous.outputConnection?.retryRequired !== player.outputConnection?.retryRequired ||
       previous.outputConnection?.selectionMatches !== player.outputConnection?.selectionMatches ||
       previous.stale !== player.stale || previous.controlUncertain !== player.controlUncertain ||
-      JSON.stringify([previous.signalPath, previous.submittedSignalPath, previous.pcmProcessing, previous.pcmPolicy, previous.dsdTransport, previous.endLatch, previous.outputHealth]) !==
-      JSON.stringify([player.signalPath, player.submittedSignalPath, player.pcmProcessing, player.pcmPolicy, player.dsdTransport, player.endLatch, player.outputHealth]);
+      JSON.stringify([previous.signalPath, previous.submittedSignalPath, previous.pcmProcessing, previous.pcmPolicy, previous.dsdTransport, previous.endLatch, previous.outputHealth, previous.abLoop]) !==
+      JSON.stringify([player.signalPath, player.submittedSignalPath, player.pcmProcessing, player.pcmPolicy, player.dsdTransport, player.endLatch, player.outputHealth, player.abLoop]);
     if (!metaChanged) {
       if (!seeking) {
         const clamped = Math.min(position, duration);
@@ -3259,6 +3259,7 @@
       else if (!$('nowTitle')?.disabled) extensions.features?.enterImmersive?.();
       return;
     }
+    if (extensions.features?.handleAbLoopKey?.(event)) return;
     if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && !event.shiftKey) {
       let insideRoving = false;
       for (let node = event.target; node; node = node.parentElement) {

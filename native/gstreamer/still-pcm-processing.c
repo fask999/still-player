@@ -640,6 +640,35 @@ void still_pcm_processing_expect_range(StillPcmProcessing *processing, gint64 st
     g_mutex_unlock(&processing->lock);
 }
 
+static gboolean can_shorten_locked(const StillPcmProcessing *processing, gint64 stop_ns)
+{
+    return !processing->failed && processing->require_range && processing->stats.range_matched &&
+        stop_ns > processing->expected_start_ns &&
+        (processing->expected_stop_ns < 0 || stop_ns <= processing->expected_stop_ns);
+}
+
+gboolean still_pcm_processing_can_shorten(StillPcmProcessing *processing, gint64 stop_ns)
+{
+    if (!processing)
+        return FALSE;
+    g_mutex_lock(&processing->lock);
+    const gboolean ok = can_shorten_locked(processing, stop_ns);
+    g_mutex_unlock(&processing->lock);
+    return ok;
+}
+
+gboolean still_pcm_processing_shorten_range(StillPcmProcessing *processing, gint64 stop_ns)
+{
+    if (!processing)
+        return FALSE;
+    g_mutex_lock(&processing->lock);
+    const gboolean ok = can_shorten_locked(processing, stop_ns);
+    if (ok)
+        processing->expected_stop_ns = stop_ns;
+    g_mutex_unlock(&processing->lock);
+    return ok;
+}
+
 void still_pcm_processing_snapshot(StillPcmProcessing *processing, StillPcmStats *stats)
 {
     g_mutex_lock(&processing->lock);

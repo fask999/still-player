@@ -9,6 +9,7 @@ const {qualityInput, emptyQuality} = require('./quality-query');
 const {createPlaybackCoordinator} = require('./playback-coordinator');
 const {createPlaybackContextService, canonicalPlaybackContextPath} = require('./playback-context');
 const {fields, isManualEditionId} = require('./edition-overrides');
+const {sanitizeAbLoopPayload, publicAbLoopResult} = require('./ab-loop');
 const RECOVERY_READ_CHANNELS = new Set(['app:bootstrap', 'app:window', 'app:openDataFolder', 'app:restoreInfo', 'app:exportDiagnostics',
   'app:safeOwnedExitStatus', 'source:status', 'library:list', 'library:quality', 'settings:get', 'player:state', 'player:context', 'player:spectrum',
   'queue:list', 'audio:outputs', 'audio:details', 'desktop:status', 'library:watchStatus', 'edition:listOverrides']);
@@ -215,6 +216,7 @@ function mapPlayer(state, tracks, decorateTrack) {
     result.submittedSignalPath = null;
     result.pcmProcessing = null;
     result.pcmPolicy = null;
+    result.abLoop = null;
     if (state.source !== 'local' || state.controlUncertain || state.stale || state.error || state.conflictingSources)
       result.dsdTransport = null;
   }
@@ -349,7 +351,8 @@ async function resolveHifiAlbum(library, track, {libraryView} = {}) {
 
 function createHandlers({library, localEngine, lyrics, settings, dialog, shell, dataDir, emit = () => {}, window, version, getRestoreInfo, getLibrarySnapshot, getLibraryTracks, findLibraryTrackByLocation, getPlayerTracks, getQueueTracks, getLibraryPlaylist, libraryReturnsDeltas = false, onSettingsChanged, coordinator, getBackendInfo, retryBackend, prepareLibraryPaths, persistUIState = true, getRuntimeState = () => ({}), getSafeOwnedExitTarget, canRequestSafeOwnedExit, requestSafeOwnedExit,
   libraryView, resumeBookmark, libraryWatcher, libraryRelocate, runEditionEdit = action => action(), exportDiagnostics, observeDiagnosticPlayer, observeDiagnosticSources, getLyricsTrack, decorateLibrarySnapshot = value => value, decorateTrack, decorateLibraryTrack = decorateTrack, readSpectrum, spectrumSupported = false, hifiAnalysis, analysisStore, abxPreview,
-  abxAlignmentEnabled = true, stftEnabled = true, reportExportEnabled = true, showSaveDialog}) {
+  abxAlignmentEnabled = true, stftEnabled = true, reportExportEnabled = true,
+  trustedLoudnessCacheEnabled = true, dspGaplessEnabled = true, abLoopEnabled = true, showSaveDialog}) {
   const localPlayback = localEngine || {};
   const playback = coordinator || createPlaybackCoordinator({engines: {local: localPlayback}});
   const withNormalOutput = action => playback.withNormalOutput ? playback.withNormalOutput(action) : action();
@@ -695,7 +698,11 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
           ...(typeof localPlayback.capabilities === 'function' ? await localPlayback.capabilities() : {}),
           persistUIState, exportDiagnostics: persistUIState && typeof exportDiagnostics === 'function', externalLyrics: true,
           stftEnabled: Boolean(stftEnabled), reportExportEnabled: Boolean(reportExportEnabled),
-          abxAlignmentEnabled: Boolean(abxAlignmentEnabled), spectrum: spectrumSupported === true},
+          abxAlignmentEnabled: Boolean(abxAlignmentEnabled),
+          trustedLoudnessCacheEnabled: Boolean(trustedLoudnessCacheEnabled),
+          dspGaplessEnabled: Boolean(dspGaplessEnabled),
+          abLoopEnabled: Boolean(abLoopEnabled),
+          spectrum: spectrumSupported === true},
         safeOwnedExit: {label: '安全退出遗留后台', ...await h['app:safeOwnedExitStatus']({})}, version};
     },
     'source:status': sourceStatus,
@@ -813,6 +820,23 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
         throw new TypeError('播完即停请求无效。');
       return playback.setEndLatch({mode, generation, playbackOccurrence});
     }),
+    'player:abLoop': async p => {
+      const state = getRuntimeState(), libStatus = library?.getStatus?.();
+      if (!persistUIState || state.fatal || state.shuttingDown || state.shutdown || state.readOnly ||
+          state.smoke || state.smokeMode || state.recovery || state.recovered || libStatus?.readOnly || libStatus?.recovered) {
+        throw Object.assign(new Error('当前模式已禁用 A-B 循环。'), {code: 'ERR_AB_LOOP_UNSUPPORTED'});
+      }
+      if (!abLoopEnabled) {
+        throw Object.assign(new Error('当前配置未启用 A-B 循环。'), {code: 'ERR_AB_LOOP_UNSUPPORTED'});
+      }
+      const request = sanitizeAbLoopPayload(p);
+      if (typeof playback.abLoop !== 'function') {
+        throw Object.assign(new Error('当前播放引擎不支持 A-B 循环。'), {code: 'ERR_AB_LOOP_UNSUPPORTED'});
+      }
+      const result = publicAbLoopResult(await playback.abLoop(request));
+      emit('player', await player());
+      return result;
+    },
     'player:resumeBookmark': mutatePlayer(p => {
       if (!persistUIState || !resumeBookmark) throw new Error('当前模式无法续听。');
       const {bookmarkRevision} = hifiInput(p, ['bookmarkRevision']);

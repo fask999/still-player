@@ -25,12 +25,93 @@
     return [pcm.format, rate, bits + container, ch].filter(Boolean).join(' · ') || '未知';
   }
 
+  const LOUDNESS_SOURCE_LABELS = Object.freeze({
+    live: '实时测量',
+    'verified-cache': '已验证缓存'
+  });
+  const AB_LOOP_PHASE_LABELS = Object.freeze({
+    marked: '已标记 A 点',
+    preparing: '准备循环中',
+    active: 'A-B 循环中',
+    clearing: '退出循环中'
+  });
+  const AB_LOOP_REASON_LABELS = Object.freeze({
+    ERR_AB_LOOP_UNSUPPORTED: '当前播放路线或格式不支持',
+    ERR_AB_LOOP_RANGE: '区间无效或超出曲目范围',
+    ERR_AB_LOOP_BUDGET: '超出 120 秒 / 96 MiB 上限',
+    ERR_AB_LOOP_TOO_LATE: '已错过安全切换点',
+    ERR_AB_LOOP_BUSY: '当前状态暂不可设置',
+    STILL_CONTEXT_CHANGED: '播放会话或状态已变化',
+    STILL_OUTPUT_RELEASE_UNVERIFIED: '输出释放尚未确认',
+    ABX_RELEASE_UNVERIFIED: 'A-B 循环尚未确认退出'
+  });
+
+  function resolveLoudnessSource(player, details = null) {
+    const planned = player?.pcmPolicy || null;
+    if (planned?.loudness?.mode === 'off') return null;
+    const raw = player?.signalPath?.loudnessSource ?? details?.loudnessSource ??
+      (planned?.loudness?.status === 'planned' ? planned?.loudnessSource : null);
+    return raw === 'live' || raw === 'verified-cache' ? raw : null;
+  }
+
+  function isAbLoopNonBitPerfect(player) {
+    const ab = player?.abLoop || null;
+    const phase = ab?.phase;
+    return Boolean(
+      phase === 'active' || phase === 'clearing' ||
+      ab?.processing === true || ab?.bitPerfect === false ||
+      player?.signalPath?.bitPerfect === false || player?.signalPath?.abLoopProcessing === true
+    );
+  }
+
+  function formatFramePoint(frame, sampleRate) {
+    if (!Number.isSafeInteger(frame) || frame < 0) return '';
+    if (Number.isSafeInteger(sampleRate) && sampleRate > 0) {
+      return `${(frame / sampleRate).toFixed(2)}s (${frame} 帧)`;
+    }
+    return `${frame} 帧`;
+  }
+
+  function formatAbLoopSummary(ab) {
+    if (!ab || typeof ab !== 'object' || !AB_LOOP_PHASE_LABELS[ab.phase]) return null;
+    const rate = Number.isSafeInteger(ab.sampleRate) && ab.sampleRate > 0 ? ab.sampleRate : 0;
+    const label = `${AB_LOOP_PHASE_LABELS[ab.phase]}${ab.paused ? '（已暂停）' : ''}`;
+    const hasA = Number.isSafeInteger(ab.aFrame) && ab.aFrame >= 0;
+    const hasB = Number.isSafeInteger(ab.bFrame) && ab.bFrame >= 0;
+    const range = hasA && hasB
+      ? `A ${formatFramePoint(ab.aFrame, rate)} → B ${formatFramePoint(ab.bFrame, rate)}`
+      : hasA ? `A ${formatFramePoint(ab.aFrame, rate)}` : '';
+    const value = range ? `${label} · ${range}` : label;
+    const subs = [];
+    const cf = Number.isSafeInteger(ab.crossfadeFrames) && ab.crossfadeFrames > 0 ? ab.crossfadeFrames : 0;
+    const eff = Number.isSafeInteger(ab.effectivePeriodFrames) && ab.effectivePeriodFrames > 0 ? ab.effectivePeriodFrames : 0;
+    if (cf > 0 || eff > 0) {
+      const cfText = rate ? `${cf} 帧（${(cf * 1000 / rate).toFixed(1)} ms 重叠淡化）` : `${cf} 帧重叠淡化`;
+      const effText = eff > 0
+        ? (rate ? `稳态有效周期 B−A−F = ${eff} 帧（${(eff / rate).toFixed(2)}s）` : `稳态有效周期 B−A−F = ${eff} 帧`)
+        : '';
+      subs.push([cf > 0 ? cfText : '', effText].filter(Boolean).join(' · '));
+    }
+    if (ab.phase === 'active' || ab.phase === 'clearing') subs.push('Bit-Perfect 已熄灭');
+    if (ab.reason && AB_LOOP_REASON_LABELS[ab.reason]) subs.push(AB_LOOP_REASON_LABELS[ab.reason]);
+    return {
+      phase: ab.phase,
+      label,
+      value,
+      sub: subs.join(' · '),
+      tag: ab.phase === 'marked' ? 'MARKED' : ab.phase === 'preparing' ? 'PREP' : ab.phase === 'clearing' ? 'CLEAR' : 'LOOP'
+    };
+  }
+
   function classifySignalPath(player, track) {
     const active = Boolean(player && player.source === 'local' && player.available === true &&
       ['playing', 'paused'].includes(player.state) && player.stale !== true && player.controlUncertain !== true);
     if (!active) {
       return {quality: 'idle', pill: '', headline: '待命', subtitle: '', bitPerfectVolume: false};
     }
+    const abBlocked = isAbLoopNonBitPerfect(player);
+    const abPhase = player.abLoop?.phase;
+    const abLabel = abPhase === 'clearing' ? 'A-B 退出循环中' : 'A-B 循环处理';
     const transport = player.dsdTransport || null;
     const submitted = player.submittedSignalPath || null;
     const submission = submitted?.submission || null;
@@ -52,7 +133,7 @@
         subtitle: transport.route === 'dop'
           ? `DoP 载波 ${formatRate(transport.endpointRate)} · ${transport.validBits}/${transport.containerBits}-bit`
           : `原生 ASIO · ${transport.callbackBufferFrames} 采样/回调`,
-        bitPerfectVolume: true
+        bitPerfectVolume: !abBlocked
       };
     }
 
@@ -62,7 +143,7 @@
     const clipped = processing && processing.outputOverFullScaleSamples && processing.outputOverFullScaleSamples !== '0';
     const narrowed = submitted && submitted.precisionLoss && submitted.precisionLoss !== 'none';
     const srcApplied = Boolean(processing?.srcApplied);
-    const loudnessApplied = Boolean(planned?.loudness?.status === 'planned' && processing && processing.processedFrames !== '0');
+    const loudnessApplied = Boolean(planned?.loudness?.mode !== 'off' && planned?.loudness?.status === 'planned' && processing && processing.processedFrames !== '0');
     const unityGain = Boolean(submission && !submission.silent && !submission.gainRamp && submission.gainLast === 1 && submission.gainFirst === 1);
     const noDither = !submission || submission.tpdfSamples === '0';
 
@@ -77,7 +158,7 @@
     }
 
     const limitCapped = Number.isFinite(player.volumeLimit) && player.volumeLimit < 1;
-    const unmodifiedSamples = Boolean(submitted && unityGain && noDither && !srcApplied && !loudnessApplied && !limitCapped);
+    const unmodifiedSamples = Boolean(submitted && unityGain && noDither && !srcApplied && !loudnessApplied && !limitCapped && !abBlocked);
 
     if (isExclusive && unmodifiedSamples) {
       const shortMode = mode === 'wasapi-exclusive' ? '独占' : modeLabel;
@@ -92,6 +173,7 @@
 
     if (isExclusive) {
       const dspTags = [];
+      if (abBlocked) dspTags.push(abLabel);
       if (srcApplied) dspTags.push(`SRC ${formatRate(processing.outputRate)}`);
       if (loudnessApplied) dspTags.push(`${planned.loudness.gainDb.toFixed(1)} dB`);
       if (submission && !unityGain) {
@@ -117,9 +199,9 @@
 
     return {
       quality: 'shared',
-      pill: `${shortSpec || 'PCM'} · ${modeLabel}`,
+      pill: `${shortSpec || 'PCM'} · ${modeLabel}${abBlocked ? ' · ' + abLabel : ''}`,
       headline: modeLabel,
-      subtitle: '',
+      subtitle: abBlocked ? abLabel : '',
       bitPerfectVolume: false
     };
   }
@@ -273,7 +355,7 @@
         : isPlayingLocal ? formatPcmShort(decoded) : '—';
       chain.append(renderSignalNode('解码', decText, '', transport ? 'DSD' : 'PCM', transport ? 'dsd' : isPlayingLocal ? 'bitperfect' : 'muted'));
 
-      // 3. Application DSP (SRC + Loudness + True Peak)
+      // 3. Application DSP (SRC + Loudness + True Peak + Continuous Gapless)
       let dspText = '直通';
       let dspSub = '';
       let dspState = isPlayingLocal ? 'bitperfect' : 'muted';
@@ -284,27 +366,61 @@
         dspTag = 'DIRECT';
       } else if (isPlayingLocal) {
         const parts = [];
+        const subs = [];
         if (processing?.srcApplied) {
           parts.push(`SRC ${formatRate(processing.sourceRate)} → ${formatRate(processing.outputRate)}`);
           dspState = 'src';
           dspTag = 'SRC Q10';
         }
         const loud = planned?.loudness;
-        if (loud?.status === 'planned' && processing && processing.processedFrames !== '0') {
+        const loudnessSource = resolveLoudnessSource(player);
+        if (loud?.mode !== 'off' && loud?.status === 'planned' && processing && processing.processedFrames !== '0') {
           parts.push(`${loud.gainDb.toFixed(2)} dB (${loud.integratedLufs.toFixed(1)} LUFS)`);
           dspState = 'src';
           dspTag = dspTag === 'BYPASS' ? 'LUFS' : 'SRC+LUFS';
         }
-        if (parts.length) {
-          dspText = parts.join(' · ');
-          const clipCount = processing?.outputOverFullScaleSamples ?? '0';
-          if (clipCount !== '0') {
-            dspSub = `超满幅 ${clipCount}`;
+        if (loudnessSource) {
+          subs.push(`响度来源：${LOUDNESS_SOURCE_LABELS[loudnessSource]}`);
+          if (dspState === 'bitperfect') dspState = 'src';
+          if (dspTag === 'BYPASS') dspTag = 'LUFS';
+        }
+        if (processing) {
+          if (typeof processing.rangeMatched === 'boolean') {
+            const epText = typeof processing.endpointVerified === 'boolean'
+              ? ` · 端点${processing.endpointVerified ? '已核验' : '未核验'}` : '';
+            subs.push(`区间${processing.rangeMatched ? '已匹配' : '未匹配'}${epText}`);
+          }
+          if (processing.outputOverFullScaleSamples && processing.outputOverFullScaleSamples !== '0') {
+            subs.push(`超满幅 ${processing.outputOverFullScaleSamples}`);
             dspState = 'warn';
           }
         }
+        if (player.signalPath?.crossBoundaryPeakVerified === false || player.crossBoundaryPeakVerified === false) {
+          subs.push('跨界峰值未核验（分段保护）');
+          if (dspState !== 'warn') dspState = 'src';
+        }
+        if (parts.length) {
+          dspText = parts.join(' · ');
+        } else if (processing && (processing.srcApplied || processing.gainApplied || processing.processedFrames !== '0')) {
+          dspText = 'PCM 处理中';
+          if (dspState === 'bitperfect') dspState = 'src';
+          if (dspTag === 'BYPASS') dspTag = 'DSP';
+        }
+        dspSub = subs.join(' · ');
       }
       chain.append(renderSignalNode('DSP', dspText, dspSub, dspTag, dspState));
+
+      // 3b. A-B Loop (only when phase !== 'off')
+      const abSummary = isPlayingLocal ? formatAbLoopSummary(player.abLoop) : null;
+      if (abSummary) {
+        chain.append(renderSignalNode(
+          'A-B 循环',
+          abSummary.value,
+          abSummary.sub,
+          abSummary.tag,
+          abSummary.phase === 'active' || abSummary.phase === 'clearing' ? 'src' : 'default'
+        ));
+      }
 
       // 4. Digital Volume & TPDF Dither
       let volText = '—';
@@ -663,7 +779,7 @@
 
   if (typeof module === 'object' && module.exports) {
     const {formatTrackBadge} = require('./track-format');
-    module.exports = {classifySignalPath, formatTrackBadge, formatRate, formatPcmShort};
+    module.exports = {classifySignalPath, resolveLoudnessSource, formatAbLoopSummary, formatTrackBadge, formatRate, formatPcmShort};
   }
   if (typeof window !== 'undefined') {
     (window.StillModules ||= []).push({name: 'drawer', create: createDrawer});
