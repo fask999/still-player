@@ -80,9 +80,29 @@ if (!$SdkRoot) {
   $spec = $runtime.sdkInstaller
   $exe = Get-StillPinnedInput $spec.file $spec.url $spec.size $spec.sha256
   $SdkRoot = Join-Path $Stage 'sdk'
-  $sdkInstall = Start-Process -FilePath $exe -ArgumentList @('/PORTABLE=1','/CURRENTUSER','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TYPE=devel',
-    ('/DIR="' + $SdkRoot + '"'), ('/LOG="' + (Join-Path $Stage 'sdk-install.log') + '"')) -Wait -PassThru -WindowStyle Hidden
-  if ($sdkInstall.ExitCode -ne 0) { throw "Portable SDK extraction failed with $($sdkInstall.ExitCode)." }
+  $log = Join-Path $Stage 'sdk-install.log'
+  # The installer waits for its extractor. Do not also wait for every descendant
+  # of the Visual Studio discovery tools it invokes on a hosted runner.
+  Write-Host 'Extracting the portable GStreamer SDK'
+  $sdkInstall = Start-Process -FilePath $exe -ArgumentList @('/PORTABLE=1','/CURRENTUSER','/SP-','/VERYSILENT',
+    '/SUPPRESSMSGBOXES','/NOCLOSEAPPLICATIONS','/NORESTARTAPPLICATIONS','/NORESTART','/TYPE=devel',
+    ('/DIR="' + $SdkRoot + '"'), ('/LOG="' + $log + '"')) -PassThru -WindowStyle Hidden
+  try {
+    $null = $sdkInstall.Handle
+    for ($i = 1; !$sdkInstall.WaitForExit(30000); $i++) {
+      $last = if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Encoding UTF8 -Tail 1 } else { 'Waiting for Setup log' }
+      Write-Host "SDK extraction after $($i * 30)s - $last"
+      if ($i -ge 12) {
+        if (!$sdkInstall.HasExited) { $sdkInstall.Kill() }
+        throw 'Portable SDK extraction timed out.'
+      }
+    }
+    if ($sdkInstall.ExitCode -ne 0) {
+      if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Encoding UTF8 -Tail 8 | Write-Host }
+      throw "Portable SDK extraction failed with $($sdkInstall.ExitCode)."
+    }
+  } finally { $sdkInstall.Dispose() }
+  Write-Host 'Finished portable SDK extraction'
 }
 $SdkRoot = (Resolve-Path -LiteralPath $SdkRoot).Path
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
@@ -92,6 +112,7 @@ $vcvars = Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
 $cache = Join-Path $Stage 'cache'
 New-Item -ItemType Directory -Path $cache | Out-Null
 Copy-Item -LiteralPath (Join-Path $Stage "upstream/gst-plugins-bad-$($source.version).tar.xz") -Destination $cache
+Write-Host 'Compiling the native helper and WASAPI2 plugin'
 & (Join-Path $repo 'scripts/build-gstreamer-windows.ps1') -SdkRoot $SdkRoot -CacheDirectory $cache -VcVars $vcvars -BuildOnly -TestHealth
 $built = @(Get-ChildItem -LiteralPath $cache -Directory -Filter 'build-*')
 if ($built.Count -ne 1 -or $built[0].Parent.FullName -ne $cache -or ($built[0].Attributes -band [IO.FileAttributes]::ReparsePoint)) {
