@@ -5,7 +5,26 @@
   const integer = value => Number.isSafeInteger(value) && value >= 0;
   const validId = value => typeof value === 'string' && value.length > 0;
   const record = value => value && typeof value === 'object' && !Array.isArray(value);
-  const visibleFields = ['title', 'artist', 'album', 'albumArtist', 'duration', 'discNumber', 'trackNumber', 'year', 'valid', 'supported', 'path', 'subsong', 'assetId', 'autoEditionKey', 'editionKey', 'editionShortLabel', 'editionOrphan', 'editionAmbiguous', 'work', 'movementName', 'movementNumber', 'movementTotal', 'workComposer', 'coverWidth', 'coverHeight'];
+  const visibleFields = ['title', 'artist', 'album', 'albumArtist', 'duration', 'discNumber', 'trackNumber', 'year', 'valid', 'supported', 'path', 'subsong', 'assetId', 'autoEditionKey', 'editionKey', 'editionShortLabel', 'editionOrphan', 'editionAmbiguous', 'work', 'movementName', 'movementNumber', 'movementTotal', 'workComposer', 'coverWidth', 'coverHeight', 'preEmphasis'];
+  function clonePreEmphasis(value) {
+    if (!record(value)) return value;
+    return {...value, ...(record(value.sources) ? {sources: {...value.sources}} : {})};
+  }
+  function cloneTrack(rawTrack) {
+    return Object.hasOwn(rawTrack, 'preEmphasis') && record(rawTrack.preEmphasis)
+      ? {...rawTrack, preEmphasis: clonePreEmphasis(rawTrack.preEmphasis)}
+      : {...rawTrack};
+  }
+  function preEmphasisChanged(before, after) {
+    if (before === after) return false;
+    if (!record(before) || !record(after)) return true;
+    if (['status', 'override', 'overrideStale', 'boundaryAmbiguous', 'nonStandardCd'].some(key => before[key] !== after[key])) return true;
+    const bs = record(before.sources) ? before.sources : null;
+    const as = record(after.sources) ? after.sources : null;
+    if (bs === as) return false;
+    if (!bs || !as) return true;
+    return ['cueFlags', 'flacCuesheet', 'tag'].some(key => bs[key] !== as[key]);
+  }
   const validRoot = item => record(item) && validId(item.rootRef) && item.rootRef.trim().length > 0 && typeof item.label === 'string' && item.label.trim().length > 0;
   const copyRoots = list => list.map(item => ({...item}));
   function cursor(value) { return record(value) && validId(value.streamId) && value.streamId.length <= 128 && integer(value.sequence) ? {streamId: value.streamId, sequence: value.sequence} : null; }
@@ -32,7 +51,7 @@
       for (let i = 0; i < snapshot.tracks.length; i++) {
         const rawTrack = snapshot.tracks[i];
         if (!record(rawTrack) || !validId(rawTrack.id) || nextById.has(rawTrack.id)) return false;
-        const owned = {...rawTrack};
+        const owned = cloneTrack(rawTrack);
         nextTracks.push(owned);
         nextById.set(owned.id, owned);
         nextPositions.set(owned.id, i);
@@ -110,7 +129,7 @@
       let nextMap = byId, ordered = null;
       if (delta.trackIds !== undefined) {
         if (!Array.isArray(delta.trackIds) || !delta.trackIds.every(validId) || new Set(delta.trackIds).size !== delta.trackIds.length) { requestSync(); return false; }
-        nextMap = new Map(byId); removed.forEach(id => nextMap.delete(id)); upserts.forEach(track => nextMap.set(track.id, {...track}));
+        nextMap = new Map(byId); removed.forEach(id => nextMap.delete(id)); upserts.forEach(track => nextMap.set(track.id, cloneTrack(track)));
         if (nextMap.size !== delta.trackIds.length || delta.trackIds.some(id => !nextMap.has(id))) { requestSync(); return false; }
         ordered = delta.trackIds.map(id => nextMap.get(id));
       }
@@ -118,13 +137,13 @@
       for (const track of upserts) {
         const before = byId.get(track.id); changedTrackIds.push(track.id);
         if (!before || ['coverUrl', 'coverThumbnailUrl', 'coverLargeUrl', 'coverMetadataStatus'].some(field => before[field] !== track[field])) coverTrackIds.push(track.id);
-        if (!before || visibleFields.some(field => before[field] !== track[field])) structural = true;
+        if (!before || visibleFields.some(field => field === 'preEmphasis' ? preEmphasisChanged(before[field], track[field]) : before[field] !== track[field])) structural = true;
       }
       let nextTracks = value.tracks;
       if (ordered) { byId = nextMap; positions = new Map(ordered.map((track, index) => [track.id, index])); nextTracks = ordered; }
       else if (upserts.length) {
         nextTracks = [...value.tracks];
-        for (const track of upserts) { const owned = {...track}; byId.set(track.id, owned); nextTracks[positions.get(track.id)] = owned; }
+        for (const track of upserts) { const owned = cloneTrack(track); byId.set(track.id, owned); nextTracks[positions.get(track.id)] = owned; }
       }
       current.sequence = sequence;
       const statusChanged = delta.status !== undefined && ['status', 'readOnly', 'recovered', 'backupPath', 'message'].some(field => value.status?.[field] !== delta.status[field]);

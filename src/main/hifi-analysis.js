@@ -912,15 +912,9 @@ function checkedRate(rate) {
   return rate;
 }
 
-function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWorker, analysisStore, onMemory} = {}) {
+function createSegmentVerifier() {
   const reader = createMediaFileReader();
-  const caches = Object.fromEntries(Object.keys(CACHE_LIMITS).map(job => [job, new Map()]));
-  const pending = new Map();
-  const env = childEnvironment(runtimeEnvironment);
-  const engine = {executable, env};
-  let active = 0;
-
-  async function verify(segment) {
+  return async function verify(segment) {
     const {path: file, witness, startNs = 0, stopNs = -1, rangeWitness = null} = segment || {};
     if (typeof file !== 'string' || !path.isAbsolute(file) || path.resolve(file) !== file || /[\0\r\n]/u.test(file) ||
         typeof witness !== 'string' || !/^\d+:\d+:\d+:-?\d+:-?\d+$/u.test(witness) ||
@@ -935,7 +929,16 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
     const uri = pathToFileURL(file).href;
     if (!uri.startsWith('file:///') || uri.length > 15000) throw failure('REQUEST');
     return {uri, witness, startNs, stopNs, rangeWitness};
-  }
+  };
+}
+
+function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWorker, analysisStore, onMemory} = {}) {
+  const verify = createSegmentVerifier();
+  const caches = Object.fromEntries(Object.keys(CACHE_LIMITS).map(job => [job, new Map()]));
+  const pending = new Map();
+  const env = childEnvironment(runtimeEnvironment);
+  const engine = {executable, env};
+  let active = 0;
 
   async function share(task, signal) {
     task.clients++;
@@ -1038,6 +1041,7 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
 }
 
 module.exports = {
+  Decoder, sampleAt, createSegmentVerifier,
   VERSION, PROFILE, DEFAULT_OFFSET,
   digest, profileForRate, canonicalProfileHash, canonicalRangeHash, canonicalResultJson,
   normalizeAnalysisSegment, buildCanonicalAnalysisRequest, inspectHelperIdentity, computeAnalysisRequestKey,

@@ -80,7 +80,7 @@ test('v2 migration rename failure preserves bytes and future formats reject muta
   assert.equal(await fs.readFile(database, 'utf8'), future);
 });
 
-for (const stored of [{version: 4}, {version: 5, tracks: {}, playlists: []}, {version: 3, metadataVersion: 4, tracks: [], playlists: []}]) {
+for (const stored of [{version: 4}, {version: 5, tracks: {}, playlists: []}, {version: 3, metadataVersion: 5, tracks: [], playlists: []}]) {
   test(`future library lock precedes schema validation: v${stored.version}`, async t => {
     const {database, create} = await fixture(t);
     const bytes = Buffer.from(JSON.stringify(stored, null, 2) + '\n');
@@ -1022,10 +1022,10 @@ test('PR1 channel counts and recovery gates and smoke minimum are aligned', asyn
   const general = [...preload.split('const channels = new Set([')[1].split(']);')[0].matchAll(/'([^']+)'/gu)].map(match => match[1]);
   const watch = ['library:watchStatus', 'edition:listOverrides'];
   const write = ['edition:updateOverride', 'library:relocatePreview', 'library:relocateApply'];
-  assert.equal(new Set(general).size, 77);
-  assert.equal(new Set([...general, 'library:importDropped', 'app:window', 'playlist:setTracks', 'playlist:removeTracks']).size, 81);
-  assert.equal(SMOKE_READ_CHANNELS.size, 18);
-  assert.equal(RECOVERY_READ_CHANNELS.size, 19);
+  assert.equal(new Set(general).size, 80);
+  assert.equal(new Set([...general, 'library:importDropped', 'app:window', 'playlist:setTracks', 'playlist:removeTracks']).size, 84);
+  assert.equal(SMOKE_READ_CHANNELS.size, 19);
+  assert.equal(RECOVERY_READ_CHANNELS.size, 20);
   const handlers = createHandlers({library, persistUIState: false});
   for (const channel of watch) {
     assert(general.includes(channel));

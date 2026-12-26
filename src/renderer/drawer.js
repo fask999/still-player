@@ -45,6 +45,116 @@
     STILL_OUTPUT_RELEASE_UNVERIFIED: '输出释放尚未确认',
     ABX_RELEASE_UNVERIFIED: 'A-B 循环尚未确认退出'
   });
+  const PRE_OVERRIDE_LABELS = Object.freeze({
+    apply: '已确认需去加重',
+    'already-deemphasized': '已确认已去加重'
+  });
+  const PRE_READONLY_NOTE = '本版仅识别，未改样本（不改变 Bit-Perfect 判定）';
+
+  function hasPreEmphasisInfo(pre) {
+    if (!pre || typeof pre !== 'object' || Array.isArray(pre)) return false;
+    return Boolean(
+      (pre.status && pre.status !== 'none') ||
+      pre.override === 'apply' ||
+      pre.override === 'already-deemphasized' ||
+      pre.overrideStale === true
+    );
+  }
+
+  function formatPreEmphasisSources(pre) {
+    if (!pre || typeof pre !== 'object') return [];
+    const src = pre.sources && typeof pre.sources === 'object' ? pre.sources : {};
+    const list = [];
+    if (src.cueFlags === true) list.push('CUE FLAGS PRE');
+    else if (src.cueFlags === false) list.push('CUE FLAGS 未标');
+    if (src.flacCuesheet === true) list.push('FLAC CUESHEET 0x40');
+    else if (src.flacCuesheet === false) list.push('FLAC CUESHEET 未标');
+    if (src.tag === true) list.push('标签提示有');
+    else if (src.tag === false) list.push('标签提示否');
+    if (pre.boundaryAmbiguous === true) list.push('边界含糊 (INDEX 00)');
+    if (pre.nonStandardCd === true) list.push('非标准 CD 结构');
+    return list;
+  }
+
+  function formatPreEmphasisEvidenceLabel(pre) {
+    const src = pre?.sources && typeof pre.sources === 'object' ? pre.sources : {};
+    if (pre?.status === 'conflict') {
+      return pre.boundaryAmbiguous === true ? '预加重边界含糊冲突' : '预加重标记冲突';
+    }
+    if (pre?.status === 'detected') {
+      const names = [];
+      if (src.cueFlags === true) names.push('CUE');
+      if (src.flacCuesheet === true) names.push('FLAC');
+      return names.length ? `预加重标记 (${names.join('/')})` : '预加重标记';
+    }
+    if (pre?.status === 'tag-hint') return '仅标签提示预加重';
+    return '';
+  }
+
+  function summarizePreEmphasis(trackOrPre) {
+    const pre = trackOrPre && typeof trackOrPre === 'object' && 'preEmphasis' in trackOrPre
+      ? trackOrPre.preEmphasis
+      : trackOrPre;
+    if (!hasPreEmphasisInfo(pre)) return null;
+    const evidenceLabel = formatPreEmphasisEvidenceLabel(pre);
+    const overrideLabel = PRE_OVERRIDE_LABELS[pre.override] || '';
+    const staleLabel = pre.overrideStale === true ? '原预加重确认已失效' : '';
+    const label = [overrideLabel, staleLabel, evidenceLabel].filter(Boolean).join(' · ');
+    const tone = (pre.status === 'conflict' || pre.overrideStale === true) ? 'warn'
+      : (pre.override === 'apply' || pre.override === 'already-deemphasized' || pre.status === 'detected') ? 'detected'
+      : 'hint';
+    const tag = pre.status === 'conflict' ? 'CONFLICT'
+      : pre.overrideStale === true ? 'STALE'
+      : pre.override === 'apply' ? 'PRE·APPLY'
+      : pre.override === 'already-deemphasized' ? 'PRE·DONE'
+      : pre.status === 'detected' ? 'PRE'
+      : 'HINT';
+    const sources = formatPreEmphasisSources(pre);
+    return {
+      status: pre.status || 'none',
+      override: pre.override || null,
+      overrideStale: pre.overrideStale === true,
+      boundaryAmbiguous: pre.boundaryAmbiguous === true,
+      nonStandardCd: pre.nonStandardCd === true,
+      evidenceLabel,
+      overrideLabel,
+      staleLabel,
+      label,
+      compactLabel: overrideLabel || staleLabel || evidenceLabel,
+      tone,
+      tag,
+      sources,
+      sourcesText: sources.length ? sources.join(' · ') : '无显式标记',
+      note: PRE_READONLY_NOTE
+    };
+  }
+
+  function summarizeAlbumPreEmphasis(tracks) {
+    const list = Array.isArray(tracks) ? tracks : [];
+    let detectedPending = 0, conflict = 0, tagHintPending = 0, stale = 0, apply = 0, done = 0;
+    let sample = null;
+    for (const track of list) {
+      const info = summarizePreEmphasis(track);
+      if (!info) continue;
+      if (!sample) sample = info;
+      if (info.status === 'conflict') conflict++;
+      if (info.overrideStale) stale++;
+      if (info.override === 'apply') apply++;
+      else if (info.override === 'already-deemphasized') done++;
+      else if (!info.overrideStale && info.status === 'detected') detectedPending++;
+      else if (!info.overrideStale && info.status === 'tag-hint') tagHintPending++;
+    }
+    if (!conflict && !stale && !apply && !done && !detectedPending && !tagHintPending) return null;
+    const parts = [];
+    if (conflict) parts.push(list.length === 1 ? sample.evidenceLabel : `预加重标记冲突 ${conflict} 首`);
+    if (stale) parts.push(list.length === 1 ? '原预加重确认已失效' : `原预加重确认已失效 ${stale} 首`);
+    if (apply) parts.push(list.length === 1 ? '已确认需去加重' : `已确认需去加重 ${apply} 首`);
+    if (done) parts.push(list.length === 1 ? '已确认已去加重' : `已确认已去加重 ${done} 首`);
+    if (detectedPending) parts.push(list.length === 1 ? sample.evidenceLabel : `预加重标记 ${detectedPending} 首`);
+    if (tagHintPending) parts.push(list.length === 1 ? '仅标签提示预加重' : `仅标签提示预加重 ${tagHintPending} 首`);
+    const tone = conflict || stale ? 'warn' : (detectedPending || apply || done) ? 'detected' : 'hint';
+    return {label: parts.join(' · '), tone, conflict, stale, apply, done, detected: detectedPending, tagHint: tagHintPending};
+  }
 
   function resolveLoudnessSource(player, details = null) {
     const planned = player?.pcmPolicy || null;
@@ -422,6 +532,18 @@
         ));
       }
 
+      // 3c. CD Pre-Emphasis (read-only metadata notice; never alters Bit-Perfect in v1.5 PR1)
+      const preSummary = isPlayingLocal ? summarizePreEmphasis(track) : null;
+      if (preSummary) {
+        chain.append(renderSignalNode(
+          '预加重',
+          preSummary.label,
+          `来源：${preSummary.sourcesText} · ${preSummary.note}`,
+          preSummary.tag,
+          preSummary.tone === 'warn' ? 'warn' : 'muted'
+        ));
+      }
+
       // 4. Digital Volume & TPDF Dither
       let volText = '—';
       let volSub = '';
@@ -631,6 +753,14 @@
         ['来源类型', track.source === 'cue' || track.subsong > 0 ? `CUE 分轨 (Subsong ${track.subsong ?? 0})` : '本地音频文件'],
         ['文件路径', track.path || '未知']
       ];
+      const inspectorPre = summarizePreEmphasis(track);
+      if (inspectorPre) {
+        rows.push(
+          ['预加重状态', inspectorPre.label],
+          ['预加重来源', inspectorPre.sourcesText],
+          ['预加重说明', inspectorPre.note]
+        );
+      }
       for (const [label, value] of rows) {
         dl.append(node('dt', '', label), node('dd', '', value));
       }
@@ -773,13 +903,17 @@
       handleEscape,
       classifySignalPath,
       formatTrackBadge,
+      hasPreEmphasisInfo,
+      formatPreEmphasisSources,
+      summarizePreEmphasis,
+      summarizeAlbumPreEmphasis,
       dispose
     });
   }
 
   if (typeof module === 'object' && module.exports) {
     const {formatTrackBadge} = require('./track-format');
-    module.exports = {classifySignalPath, resolveLoudnessSource, formatAbLoopSummary, formatTrackBadge, formatRate, formatPcmShort};
+    module.exports = {classifySignalPath, resolveLoudnessSource, formatAbLoopSummary, formatTrackBadge, formatRate, formatPcmShort, hasPreEmphasisInfo, formatPreEmphasisSources, summarizePreEmphasis, summarizeAlbumPreEmphasis};
   }
   if (typeof window !== 'undefined') {
     (window.StillModules ||= []).push({name: 'drawer', create: createDrawer});

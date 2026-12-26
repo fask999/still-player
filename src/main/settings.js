@@ -12,7 +12,7 @@ const MAX_INVALID_BACKUPS = 3;
 const DEFAULTS = Object.freeze({
   lyrics: Object.freeze({fontSize: 30, lineHeight: 1.75, translationSize: 18,
     showOriginal: true, showTranslation: true, onlineEnabled: true, cacheEnabled: true, preferredSource: 'lrclib'}),
-  appearance: Object.freeze({reducedMotion: false, localView: 'albums', accentColor: '#A8B9FF', accentMode: 'none', theme: 'obsidian', showAudioSpecs: true}),
+  appearance: Object.freeze({reducedMotion: false, localView: 'albums', accentColor: '#A8B9FF', accentMode: 'none', theme: 'obsidian', showAudioSpecs: true, showWaveformSpine: false}),
   onlineCovers: Object.freeze({musicBrainzContact: ''}),
   library: Object.freeze({watchFolders: false}),
   desktop: DESKTOP_DEFAULTS
@@ -20,7 +20,7 @@ const DEFAULTS = Object.freeze({
 const RULES = {
   lyrics: {fontSize: [14, 72], lineHeight: [1, 3], translationSize: [10, 48],
     showOriginal: 'boolean', showTranslation: 'boolean', onlineEnabled: 'boolean', cacheEnabled: 'boolean', preferredSource: ['lrclib']},
-  appearance: {reducedMotion: 'boolean', localView: ['library', 'albums', 'artists', 'playlists'], accentColor: 'hexColor', accentMode: ['none', 'color'], theme: ['obsidian', 'warm-studio', 'paper-light'], showAudioSpecs: 'boolean'},
+  appearance: {reducedMotion: 'boolean', localView: ['library', 'albums', 'artists', 'playlists'], accentColor: 'hexColor', accentMode: ['none', 'color'], theme: ['obsidian', 'warm-studio', 'paper-light'], showAudioSpecs: 'boolean', showWaveformSpine: 'boolean'},
   library: {watchFolders: 'boolean'},
   onlineCovers: {musicBrainzContact: 'musicBrainzContact'}
 };

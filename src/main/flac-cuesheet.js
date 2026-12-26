@@ -67,7 +67,7 @@ function parseCuesheet(bytes, streamInfo) {
       cursor += INDEX_BYTES;
     }
     if (!leadOut && audio && start === undefined) throw invalid();
-    records.push({number, offset, start, lastIndex, audio: audio && !leadOut});
+    records.push({number, offset, start, lastIndex, audio: audio && !leadOut, preEmphasis: Boolean(flags & 0x40)});
   }
   const sampleRate = BigInt(rate);
   const floorTime = samples => samples * NS_PER_SECOND / sampleRate;
@@ -76,7 +76,7 @@ function parseCuesheet(bytes, streamInfo) {
 
   const tracks = [];
   for (let index = 0; index < records.length - 1; index++) {
-    const {number, start, audio} = records[index];
+    const {number, start, audio, preEmphasis} = records[index];
     if (!audio) continue;
     const next = records[index + 1];
     // As for a text CUE, the next audio track's pregap belongs to the
@@ -86,7 +86,9 @@ function parseCuesheet(bytes, streamInfo) {
     // the start falls below the exact timestamp. Its stop is exclusive and
     // rounding upward can include the next track's first sample.
     tracks.push({number, startNs: Number(ceilTime(start)), stopNs: Number(floorTime(stop)), duration: Number(stop - start) / rate,
-      startSample: Number(start), stopSample: Number(stop), sampleRate: rate});
+      startSample: Number(start), stopSample: Number(stop), sampleRate: rate, preEmphasis, nonStandardCd: !cd || rate !== 44100,
+      reachesEnd: Boolean(total && stop === total),
+      preEmphasisBoundaryAmbiguous: next.audio && next.start > next.offset && preEmphasis !== next.preEmphasis});
   }
   return tracks;
 }

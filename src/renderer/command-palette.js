@@ -60,6 +60,33 @@
           }
           return out;
         })(),
+        ...(() => {
+          const wave = extensions.glass?.getWaveformSpineState?.();
+          if (!wave || wave.restricted === true) return [];
+          const out = [{
+            id: 'cmd:waveform-toggle',
+            group: '音频',
+            icon: 'signal',
+            title: wave.enabled ? '波形书脊：关闭' : '波形书脊：开启',
+            sub: wave.enabled ? '切回实时频谱或默认进度条' : '在进度条展示源 PCM Peak+RMS 轮廓',
+            hint: wave.enabled ? '已开启' : '已关闭',
+            run: () => extensions.glass?.toggleWaveformSpine?.(!wave.enabled)
+          }];
+          const envDisabled = wave.status === 'unavailable' && wave.reason === 'disabled';
+          const isDsd = wave.status === 'unsupported' && wave.reason === 'dsd';
+          if (wave.trackId && !isDsd && !envDisabled) {
+            out.push({
+              id: 'cmd:waveform-generate',
+              group: '音频',
+              icon: 'refresh',
+              title: '生成当前曲目波形书脊',
+              sub: '按需计算源 PCM 波形（不改变播放音频）',
+              hint: wave.status === 'pending' ? '生成中' : wave.status === 'ready' ? '已就绪' : '',
+              run: () => extensions.glass?.requestCurrentWaveformSpine?.()
+            });
+          }
+          return out;
+        })(),
         {id: 'cmd:settings', group: '音频', icon: 'settings', title: '音频与设置', sub: '', hint: '', run: () => extensions.features?.showAudioSettings?.('audio')},
         ...(writable ? [
           {id: 'cmd:import-folder', group: '曲库', icon: 'folder', title: '导入文件夹', sub: '', hint: '', run: () => app.importMusic('folder')},

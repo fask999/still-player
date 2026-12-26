@@ -260,7 +260,308 @@
     }
     return result;
   }
-  const api = {DEFAULT_ACCENT, PRESETS, normalize, contrast, deriveAccent, createAccentController, createBackdropController, createSleeveGesture, createSpectrumController, contextNeighbors, layoutMode};
+  const WAVEFORM_MAX_BINS = 1024;
+  const WAVEFORM_BYTES_PER_BIN = 12;
+  const WAVEFORM_MAX_BYTES = 16384;
+  const WAVEFORM_MAX_BASE64_CHARS = Math.ceil(WAVEFORM_MAX_BYTES / 3) * 4;
+  const WAVEFORM_CACHE_MAX_ENTRIES = 3;
+  const WAVEFORM_CACHE_MAX_BYTES = 49152;
+  const WAVEFORM_POLL_MS = 180;
+  const WAVEFORM_MAX_POLLS = 40;
+  const B64_TABLE = new Int8Array(128).fill(-1);
+  for (let i = 0; i < 64; i++) B64_TABLE['ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'.charCodeAt(i)] = i;
+  function decodeBase64Strict(input, maxBytes = WAVEFORM_MAX_BYTES) {
+    if (typeof input !== 'string' || input.length === 0 || (input.length & 3) !== 0 || input.length > Math.ceil(maxBytes / 3) * 4) return null;
+    const len = input.length;
+    let pad = 0;
+    if (input.charCodeAt(len - 1) === 61) pad++;
+    if (pad && input.charCodeAt(len - 2) === 61) pad++;
+    const outLen = (len >> 2) * 3 - pad;
+    if (outLen <= 0 || outLen > maxBytes) return null;
+    const out = new Uint8Array(outLen);
+    let o = 0;
+    for (let i = 0; i < len; i += 4) {
+      const c0 = input.charCodeAt(i), c1 = input.charCodeAt(i + 1);
+      const c2 = input.charCodeAt(i + 2), c3 = input.charCodeAt(i + 3);
+      if (c0 > 127 || c1 > 127 || c2 > 127 || c3 > 127) return null;
+      const v0 = B64_TABLE[c0], v1 = B64_TABLE[c1];
+      if (v0 < 0 || v1 < 0) return null;
+      const isLast = i + 4 === len;
+      const pad2 = isLast && pad === 2, pad1 = isLast && pad >= 1;
+      const v2 = pad2 ? 0 : B64_TABLE[c2];
+      const v3 = pad1 ? 0 : B64_TABLE[c3];
+      if (v2 < 0 || v3 < 0) return null;
+      if ((pad2 && (v1 & 0x0f) !== 0) || (pad1 && !pad2 && (v2 & 0x03) !== 0)) return null;
+      const triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+      out[o++] = (triple >> 16) & 0xff;
+      if (o < outLen) out[o++] = (triple >> 8) & 0xff;
+      if (o < outLen) out[o++] = triple & 0xff;
+    }
+    return out;
+  }
+  function decodeWaveformSpine(payload) {
+    if (!payload || typeof payload !== 'object' || payload.status !== 'ready') return null;
+    const bins = payload.bins;
+    if (!Number.isInteger(bins) || bins < 1 || bins > WAVEFORM_MAX_BINS) return null;
+    const expectedBytes = bins * WAVEFORM_BYTES_PER_BIN;
+    if (expectedBytes > WAVEFORM_MAX_BYTES) return null;
+    if (typeof payload.dataBase64 !== 'string' || payload.dataBase64.length > WAVEFORM_MAX_BASE64_CHARS) return null;
+    if (payload.sha256 !== undefined && payload.sha256 !== null && (typeof payload.sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(payload.sha256))) return null;
+    const bytes = decodeBase64Strict(payload.dataBase64, expectedBytes);
+    if (!bytes || bytes.byteLength !== expectedBytes) return null;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const samples = new Float32Array(bins * 3);
+    let maxAbs = 0;
+    for (let i = 0; i < bins; i++) {
+      const off = i * WAVEFORM_BYTES_PER_BIN;
+      const min = view.getFloat32(off, true);
+      const max = view.getFloat32(off + 4, true);
+      const rms = view.getFloat32(off + 8, true);
+      if (!Number.isFinite(min) || !Number.isFinite(max) || !Number.isFinite(rms) || min > max || rms < 0) return null;
+      const base = i * 3;
+      samples[base] = min;
+      samples[base + 1] = max;
+      samples[base + 2] = rms;
+      const localMax = Math.max(Math.abs(min), Math.abs(max), rms);
+      if (localMax > maxAbs) maxAbs = localMax;
+    }
+    return {
+      bins,
+      byteLength: expectedBytes,
+      samples,
+      maxAbs,
+      hasSignal: maxAbs > 0,
+      sha256: typeof payload.sha256 === 'string' ? payload.sha256.toLowerCase() : null
+    };
+  }
+  function isWaveformDsdTrack(track, player) {
+    if (player?.dsdTransport) return true;
+    const fmt = player?.signalPath?.source?.format;
+    if (typeof fmt === 'string' && /^(?:dsd|dop)/i.test(fmt)) return true;
+    if (typeof track?.codec === 'string' && /^(?:dsd|dsf|dff)/i.test(track.codec)) return true;
+    if (typeof track?.path === 'string' && /\.(?:dsf|dff)$/i.test(track.path)) return true;
+    return false;
+  }
+  function createWaveformSpineController({fetchWaveform, cancelWaveform = () => {}, onChange = () => {}, now = () => Date.now(),
+    schedule = setTimeout, cancel = clearTimeout, maxEntries = WAVEFORM_CACHE_MAX_ENTRIES, maxBytes = WAVEFORM_CACHE_MAX_BYTES,
+    pollMs = WAVEFORM_POLL_MS, maxPendingPolls = WAVEFORM_MAX_POLLS} = {}) {
+    const cache = new Map();
+    let cacheBytes = 0, enabled = false, restricted = false, activeTrackId = null, activeIsDsd = false;
+    let status = 'off', reason = null, activeData = null, lastQueryKey = '', epoch = 0, inFlight = null, pendingRequestId = null;
+    let pollTimer = null, pendingPolls = 0, disposed = false;
+    function emit() { if (!disposed) onChange(); }
+    function clearPoll() { if (pollTimer !== null) { cancel(pollTimer); pollTimer = null; } }
+    function safeCancelBackend(requestId) {
+      if (restricted || disposed || typeof cancelWaveform !== 'function') return;
+      try {
+        const arg = typeof requestId === 'string' && requestId ? {requestId} : {};
+        Promise.resolve(cancelWaveform(arg)).catch(() => {});
+      } catch {}
+    }
+    function cancelInFlight(notifyBackend) {
+      clearPoll();
+      pendingPolls = 0;
+      const hadWork = Boolean(inFlight || pendingRequestId || pollTimer !== null);
+      const reqId = pendingRequestId || inFlight?.requestId || null;
+      inFlight = null;
+      pendingRequestId = null;
+      epoch++;
+      if (hadWork && notifyBackend && !restricted && !disposed) safeCancelBackend(reqId);
+    }
+    function touchCache(trackId) {
+      const entry = cache.get(trackId);
+      if (!entry) return null;
+      cache.delete(trackId);
+      entry.lastUsedAt = now();
+      cache.set(trackId, entry);
+      return entry;
+    }
+    function putCache(trackId, data) {
+      if (!trackId || !data || data.byteLength > maxBytes) return;
+      const existing = cache.get(trackId);
+      if (existing) { cacheBytes -= existing.byteLength; cache.delete(trackId); }
+      while (cache.size >= maxEntries || cacheBytes + data.byteLength > maxBytes) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        cacheBytes -= cache.get(oldestKey).byteLength;
+        cache.delete(oldestKey);
+      }
+      cache.set(trackId, {trackId, data, byteLength: data.byteLength, lastUsedAt: now()});
+      cacheBytes += data.byteLength;
+    }
+    function schedulePoll(targetTrackId, callEpoch) {
+      clearPoll();
+      if (disposed || !enabled || restricted || activeTrackId !== targetTrackId || callEpoch !== epoch || pendingPolls >= maxPendingPolls) return;
+      pendingPolls++;
+      pollTimer = schedule(() => {
+        pollTimer = null;
+        if (disposed || !enabled || restricted || activeTrackId !== targetTrackId || callEpoch !== epoch) return;
+        dispatchFetch(targetTrackId, false, true);
+      }, pollMs);
+    }
+    function dispatchFetch(targetTrackId, allowCompute, isPoll) {
+      if (disposed || !targetTrackId || typeof fetchWaveform !== 'function') return false;
+      const requestCompute = Boolean(allowCompute && !restricted);
+      if (!isPoll) { clearPoll(); pendingPolls = 0; }
+      const callEpoch = ++epoch;
+      const tracker = {epoch: callEpoch, trackId: targetTrackId, requestId: isPoll ? pendingRequestId : null};
+      inFlight = tracker;
+      let task;
+      try { task = Promise.resolve(fetchWaveform({trackId: targetTrackId, requestCompute})); }
+      catch {
+        if (inFlight === tracker && callEpoch === epoch && !disposed) {
+          inFlight = null; pendingRequestId = null; status = 'unavailable'; reason = 'error'; activeData = null; emit();
+        }
+        return false;
+      }
+      task.then(response => {
+        const reqId = typeof response?.requestId === 'string' && response.requestId ? response.requestId : null;
+        if (disposed || callEpoch !== epoch || inFlight !== tracker || activeTrackId !== targetTrackId) {
+          if (reqId && response?.status === 'pending' && !restricted && !disposed) safeCancelBackend(reqId);
+          return;
+        }
+        inFlight = null;
+        if (!response || typeof response !== 'object') {
+          pendingRequestId = null; status = 'invalid'; reason = 'malformed'; activeData = null; emit(); return;
+        }
+        if (response.status === 'ready') {
+          pendingRequestId = null;
+          const decoded = decodeWaveformSpine(response);
+          if (!decoded) {
+            status = 'invalid'; reason = 'malformed'; activeData = null; emit(); return;
+          }
+          putCache(targetTrackId, decoded);
+          if (enabled && !activeIsDsd) {
+            activeData = decoded; status = 'ready'; reason = null;
+          } else {
+            activeData = null; status = activeIsDsd ? 'unsupported' : 'off'; reason = activeIsDsd ? 'dsd' : null;
+          }
+          emit();
+          return;
+        }
+        if (response.status === 'pending') {
+          pendingRequestId = reqId || tracker.requestId || pendingRequestId;
+          status = 'pending'; reason = null; activeData = null; emit();
+          if (enabled && !restricted && pendingPolls < maxPendingPolls) {
+            schedulePoll(targetTrackId, epoch);
+          }
+          return;
+        }
+        pendingRequestId = null;
+        if (response.status === 'unsupported') {
+          status = 'unsupported'; reason = typeof response.reason === 'string' && response.reason ? response.reason : 'dsd'; activeData = null; emit(); return;
+        }
+        if (response.status === 'unavailable') {
+          status = 'unavailable'; reason = typeof response.reason === 'string' && response.reason ? response.reason : 'unavailable'; activeData = null; emit(); return;
+        }
+        status = 'invalid'; reason = 'malformed'; activeData = null; emit();
+      }, () => {
+        if (disposed || callEpoch !== epoch || inFlight !== tracker) return;
+        inFlight = null;
+        pendingRequestId = null;
+        status = 'unavailable'; reason = 'error'; activeData = null; emit();
+      });
+      return true;
+    }
+    function update({enabled: nextEnabled = false, restricted: nextRestricted = false, trackId = null, isDsd = false} = {}) {
+      if (disposed) return;
+      const prevRestricted = restricted, prevEnabled = enabled, prevTrackId = activeTrackId, prevIsDsd = activeIsDsd;
+      const normTrackId = typeof trackId === 'string' && trackId ? trackId : null;
+      enabled = Boolean(nextEnabled);
+      restricted = Boolean(nextRestricted);
+      activeTrackId = normTrackId;
+      activeIsDsd = Boolean(isDsd);
+      const enteringRestricted = !prevRestricted && restricted;
+      if (enteringRestricted) cancelInFlight(false);
+      if (!enabled) {
+        if (prevEnabled || inFlight || pendingRequestId || pollTimer !== null) cancelInFlight(!prevRestricted && !restricted);
+        const nextStatus = activeIsDsd && activeTrackId ? 'unsupported' : 'off';
+        const nextReason = activeIsDsd && activeTrackId ? 'dsd' : null;
+        const changed = activeData !== null || status !== nextStatus || reason !== nextReason || lastQueryKey !== '';
+        activeData = null; status = nextStatus; reason = nextReason; lastQueryKey = '';
+        if (changed) emit();
+        return;
+      }
+      if (!activeTrackId) {
+        if (inFlight || pendingRequestId || pollTimer !== null) cancelInFlight(!prevRestricted && !restricted);
+        const changed = activeData !== null || status !== 'idle' || reason !== null || lastQueryKey !== '';
+        activeData = null; status = 'idle'; reason = null; lastQueryKey = '';
+        if (changed) emit();
+        return;
+      }
+      if (activeIsDsd) {
+        if (inFlight || pendingRequestId || pollTimer !== null) cancelInFlight(!prevRestricted && !restricted);
+        const changed = activeData !== null || status !== 'unsupported' || reason !== 'dsd' || prevTrackId !== activeTrackId;
+        activeData = null; status = 'unsupported'; reason = 'dsd'; lastQueryKey = `${activeTrackId}:${restricted ? 'r' : 'w'}:d`;
+        if (changed) emit();
+        return;
+      }
+      const queryKey = `${activeTrackId}:${restricted ? 'r' : 'w'}:p`;
+      const trackChanged = prevTrackId !== activeTrackId || prevIsDsd !== activeIsDsd;
+      const enabledChanged = !prevEnabled && enabled;
+      if (!trackChanged && !enabledChanged && !enteringRestricted && prevRestricted === restricted && queryKey === lastQueryKey) return;
+      if (trackChanged || enabledChanged || enteringRestricted || prevRestricted !== restricted) {
+        if (inFlight || pendingRequestId || pollTimer !== null) cancelInFlight(!prevRestricted && !restricted);
+      }
+      lastQueryKey = queryKey;
+      const cached = touchCache(activeTrackId);
+      if (cached) {
+        activeData = cached.data; status = 'ready'; reason = null; emit();
+        return;
+      }
+      activeData = null;
+      status = restricted ? 'unavailable' : 'loading';
+      reason = null;
+      emit();
+      dispatchFetch(activeTrackId, !restricted, false);
+    }
+    function requestComputeCurrent() {
+      if (disposed || restricted || !activeTrackId || activeIsDsd) return false;
+      const cached = touchCache(activeTrackId);
+      if (cached && enabled) {
+        activeData = cached.data; status = 'ready'; reason = null; emit();
+        return true;
+      }
+      cancelInFlight(true);
+      lastQueryKey = `${activeTrackId}:w:p`;
+      status = 'loading'; reason = null; activeData = null;
+      emit();
+      return dispatchFetch(activeTrackId, true, false);
+    }
+    function dispose() {
+      if (disposed) return;
+      const notify = !restricted;
+      disposed = true;
+      clearPoll();
+      const hadWork = Boolean(inFlight || pendingRequestId);
+      const reqId = pendingRequestId || inFlight?.requestId || null;
+      inFlight = null;
+      pendingRequestId = null;
+      epoch++;
+      if (hadWork && notify && typeof cancelWaveform === 'function') {
+        try {
+          const arg = typeof reqId === 'string' && reqId ? {requestId: reqId} : {};
+          Promise.resolve(cancelWaveform(arg)).catch(() => {});
+        } catch {}
+      }
+      cache.clear();
+      cacheBytes = 0;
+      activeData = null;
+      activeTrackId = null;
+      lastQueryKey = '';
+      status = 'off';
+      reason = null;
+    }
+    return {
+      update,
+      requestComputeCurrent,
+      dispose,
+      getActiveData: () => activeData,
+      isReady: () => enabled && !activeIsDsd && status === 'ready' && activeData !== null,
+      snapshot: () => ({enabled, restricted, trackId: activeTrackId, status, reason, cacheSize: cache.size, cacheBytes, hasData: activeData !== null, bins: activeData?.bins ?? 0, inFlight: inFlight !== null || pendingRequestId !== null, pollScheduled: pollTimer !== null, epoch})
+    };
+  }
+  const api = {DEFAULT_ACCENT, PRESETS, normalize, contrast, deriveAccent, createAccentController, createBackdropController, createSleeveGesture, createSpectrumController, decodeWaveformSpine, isWaveformDsdTrack, createWaveformSpineController, contextNeighbors, layoutMode};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (typeof window === 'undefined' || !window.document) return;
   const helpers = api;
@@ -272,6 +573,8 @@
   let spectrumCanvas = null, spectrumCtx = null, spectrumResizeObserver = null;
   let spectrumCssWidth = 0, spectrumCssHeight = 0, spectrumDpr = 1;
   let spectrumGradients = null, spectrumProgress = 0, hasSpectrumProgress = false;
+  let waveformController = null, waveformCanvas = null, waveformCtx = null, waveformResizeObserver = null;
+  let waveformCssWidth = 0, waveformCssHeight = 0, waveformDpr = 1, waveformPalette = null;
   let motionTrack, motionPlaying, motionAvailable = false;
   const playbackMotions = new Map();
   const BACKDROP_CLEANUP_MS = 800;
@@ -309,7 +612,9 @@
     }
     if (accentChanged) {
       spectrumGradients = null;
-      if (spectrumLevels !== ZERO_LEVELS) renderSpectrumCanvas();
+      waveformPalette = null;
+      if (isWaveformSpineActive()) renderWaveformCanvas();
+      else if (spectrumLevels !== ZERO_LEVELS) renderSpectrumCanvas();
     }
   }
   function controller() {
@@ -449,6 +754,8 @@
   api.refreshTheme = () => {
     const draft = controller().snapshotTheme().draft;
     paintAccent(draft.accentColor, draft.accentMode);
+    waveformPalette = null;
+    if (isWaveformSpineActive()) renderWaveformCanvas();
   };
   api.settingsChanged = settings => {
     const theme = ['obsidian', 'warm-studio', 'paper-light'].includes(settings.appearance?.theme) ? settings.appearance.theme : 'obsidian';
@@ -456,11 +763,14 @@
     controller().receive(settings.appearance?.accentColor, settings.appearance?.accentMode ?? 'none');
     api.refreshTheme();
     if (motionReduced()) cancelPlaybackMotions();
+    syncWaveformSpine();
     syncSpectrum();
     api.updateBackdrop();
   };
+  api.onSettingsChanged = settings => api.settingsChanged(settings);
   api.playerChanged = player => {
     sleeveGesture?.cancelIfChanged(gestureKey());
+    syncWaveformSpine();
     syncSpectrum();
     api.updateBackdrop();
     extensions.acousticStage?.playerChanged?.(player);
@@ -512,7 +822,7 @@
     }
   };
   api.contextChanged = context => { playbackContext = context; playbackContextOwner = context ? gestureKey() : null; if (app().state.immersive) api.renderListening(app().state.player.currentTrack); };
-  api.controlsChanged = () => { syncSpectrum(); if (app().state.immersive) api.renderListening(app().state.player.currentTrack); };
+  api.controlsChanged = () => { syncWaveformSpine(); syncSpectrum(); if (app().state.immersive) api.renderListening(app().state.player.currentTrack); };
   function syncSpectrumCanvasSize(fallbackRect = null) {
     if (spectrumDisposed || !spectrumCanvas) return false;
     const waveSeek = app().$('waveSeek');
@@ -750,13 +1060,305 @@
     if (next === ZERO_LEVELS) { clearSpectrumCanvas(); return; }
     renderSpectrumCanvas();
   }
+  function isWaveformRestricted() {
+    const s = app().state;
+    return s?.capabilities?.persistUIState === false || s?.library?.status?.readOnly === true || s?.library?.status?.recovered === true || s?.player?.readOnly === true;
+  }
+  function isWaveformSpineEnabled() {
+    return app().state.settings?.appearance?.showWaveformSpine === true;
+  }
+  function isWaveformSpineActive() {
+    return !spectrumDisposed && isWaveformSpineEnabled() && Boolean(waveformController?.isReady());
+  }
+  function syncWaveformCanvasSize(fallbackRect = null) {
+    if (spectrumDisposed || !waveformCanvas) return false;
+    const waveSeek = app().$('waveSeek');
+    if (!waveSeek) return false;
+    const rect = waveSeek.getBoundingClientRect?.();
+    let cssWidth = Number(rect?.width), cssHeight = Number(rect?.height);
+    if (!(cssWidth > 0) || !(cssHeight > 0)) {
+      cssWidth = Number(fallbackRect?.width) || Number(waveSeek.clientWidth) || Number(waveSeek.offsetWidth) || 0;
+      cssHeight = Number(fallbackRect?.height) || Number(waveSeek.clientHeight) || Number(waveSeek.offsetHeight) || 0;
+    }
+    if (!(cssWidth > 0) || !(cssHeight > 0)) { waveformCssWidth = 0; waveformCssHeight = 0; return false; }
+    const rawDpr = Number(window.devicePixelRatio);
+    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.max(1, Math.min(4, rawDpr)) : 1;
+    const pixelWidth = Math.max(1, Math.round(cssWidth * dpr)), pixelHeight = Math.max(1, Math.round(cssHeight * dpr));
+    if (waveformCanvas.width !== pixelWidth || waveformCanvas.height !== pixelHeight || waveformDpr !== dpr || waveformCssWidth !== cssWidth || waveformCssHeight !== cssHeight) {
+      waveformCanvas.width = pixelWidth;
+      waveformCanvas.height = pixelHeight;
+      waveformDpr = dpr;
+      waveformCssWidth = cssWidth;
+      waveformCssHeight = cssHeight;
+    }
+    return true;
+  }
+  function ensureWaveformCanvas() {
+    if (spectrumDisposed) return null;
+    const waveSeek = app().$('waveSeek');
+    if (!waveSeek) return null;
+    if (!waveformCanvas || waveformCanvas.parentElement !== waveSeek) {
+      const existing = waveSeek.querySelector?.('.waveform-spine-canvas') || null;
+      waveformCanvas = existing || document.createElement('canvas');
+      waveformCanvas.className = 'waveform-spine-canvas spectrum-empty';
+      waveformCanvas.setAttribute?.('aria-hidden', 'true');
+      waveformCanvas.dataset.source = 'pcm-source';
+      const abOverlay = waveSeek.querySelector?.('#abLoopOverlay') || null;
+      if (abOverlay && abOverlay.parentElement === waveSeek && typeof waveSeek.insertBefore === 'function') {
+        if (!existing) waveSeek.insertBefore(waveformCanvas, abOverlay);
+      } else if (!existing) {
+        waveSeek.append(waveformCanvas);
+      }
+      waveformCtx = null;
+    } else {
+      const abOverlay = waveSeek.querySelector?.('#abLoopOverlay') || null;
+      if (abOverlay && abOverlay.parentElement === waveSeek && typeof waveSeek.insertBefore === 'function') {
+        const kids = waveSeek.children || [];
+        let wIdx = -1, aIdx = -1;
+        for (let i = 0; i < kids.length; i++) {
+          if (kids[i] === waveformCanvas) wIdx = i;
+          if (kids[i] === abOverlay) aIdx = i;
+        }
+        if (wIdx > aIdx && aIdx >= 0) waveSeek.insertBefore(waveformCanvas, abOverlay);
+      }
+    }
+    if (!waveformResizeObserver && typeof window.ResizeObserver === 'function') {
+      waveformResizeObserver = new window.ResizeObserver(entries => {
+        if (spectrumDisposed) return;
+        if (syncWaveformCanvasSize(entries?.[0]?.contentRect) && isWaveformSpineActive()) renderWaveformCanvas();
+      });
+      waveformResizeObserver.observe(waveSeek);
+    }
+    syncWaveformCanvasSize();
+    return waveformCanvas;
+  }
+  function getWaveformPalette() {
+    const theme = document.body?.dataset?.theme || 'obsidian';
+    const light = isLightSurface();
+    if (waveformPalette && waveformPalette.theme === theme && waveformPalette.light === light &&
+        waveformPalette.accent === cachedAccentReadable && waveformPalette.accentRgb === cachedAccentReadableRgb) {
+      return waveformPalette;
+    }
+    const styles = window.getComputedStyle?.(document.body);
+    const accentVar = styles?.getPropertyValue?.('--accent-readable')?.trim();
+    const accent = accentVar || cachedAccentReadable;
+    const accentRgbVar = styles?.getPropertyValue?.('--accent-readable-rgb')?.trim();
+    const accentRgb = accentRgbVar || cachedAccentReadableRgb;
+    const warm = theme === 'warm-studio';
+    waveformPalette = light ? {
+      theme, light, accent, accentRgb,
+      playedPeak: `rgba(${accentRgb}, 0.36)`,
+      playedRms: accent,
+      unplayedPeak: 'rgba(23, 25, 31, 0.20)',
+      unplayedRms: 'rgba(23, 25, 31, 0.48)',
+      baseline: 'rgba(23, 25, 31, 0.18)'
+    } : {
+      theme, light, accent, accentRgb,
+      playedPeak: `rgba(${accentRgb}, 0.44)`,
+      playedRms: accent,
+      unplayedPeak: warm ? 'rgba(246, 242, 234, 0.24)' : 'rgba(214, 219, 229, 0.24)',
+      unplayedRms: warm ? 'rgba(246, 242, 234, 0.56)' : 'rgba(214, 219, 229, 0.54)',
+      baseline: warm ? 'rgba(246, 242, 234, 0.22)' : 'rgba(214, 219, 229, 0.22)'
+    };
+    return waveformPalette;
+  }
+  function setBaselineBarsHidden(hidden) {
+    const {$} = app();
+    const footerWave = $('footerWave'), footerWavePlayed = $('footerWavePlayed');
+    if (footerWave?.style) footerWave.style.opacity = hidden ? '0' : '';
+    if (footerWavePlayed?.style) footerWavePlayed.style.opacity = hidden ? '0' : '';
+  }
+  function clearWaveformCanvas() {
+    if (!waveformCanvas) return;
+    waveformCanvas.classList?.add('spectrum-empty');
+    if (waveformCanvas.dataset) {
+      waveformCanvas.dataset.active = 'false';
+      delete waveformCanvas.dataset.bins;
+      delete waveformCanvas.dataset.maxAbs;
+    }
+    const ctx = waveformCtx || waveformCanvas.getContext?.('2d') || null;
+    if (!ctx) return;
+    waveformCtx = ctx;
+    ctx.clearRect?.(0, 0, waveformCanvas.width || 0, waveformCanvas.height || 0);
+  }
+  function drawWaveformPass(ctx, data, width, height, layer, color) {
+    const {bins, samples, maxAbs} = data;
+    const scale = maxAbs > 1 ? maxAbs : 1;
+    const centerY = height / 2;
+    const halfH = Math.max(1, (Math.min(height, height <= 44 ? 30 : 34)) / 2);
+    const maxCols = Math.max(1, Math.min(bins, Math.floor(width)));
+    const pitch = width / maxCols;
+    const barW = Math.max(1, pitch > 2 ? pitch * 0.78 : pitch);
+    ctx.fillStyle = color;
+    for (let col = 0; col < maxCols; col++) {
+      const start = Math.floor((col * bins) / maxCols);
+      const end = Math.max(start + 1, Math.floor(((col + 1) * bins) / maxCols));
+      let minV = samples[start * 3], maxV = samples[start * 3 + 1], rmsV = samples[start * 3 + 2];
+      for (let b = start + 1; b < end; b++) {
+        const base = b * 3;
+        if (samples[base] < minV) minV = samples[base];
+        if (samples[base + 1] > maxV) maxV = samples[base + 1];
+        if (samples[base + 2] > rmsV) rmsV = samples[base + 2];
+      }
+      if (layer === 'peak') {
+        if (minV === 0 && maxV === 0) continue;
+        const top = centerY - (maxV / scale) * halfH;
+        const bot = centerY - (minV / scale) * halfH;
+        const h = Math.max(1, bot - top);
+        const y = h === 1 ? (top + bot) / 2 - 0.5 : top;
+        ctx.fillRect?.(col * pitch, y, barW, h);
+      } else {
+        if (!(rmsV > 0)) continue;
+        const half = Math.max(0.5, (rmsV / scale) * halfH);
+        ctx.fillRect?.(col * pitch, centerY - half, barW, Math.max(1, half * 2));
+      }
+    }
+  }
+  function renderWaveformCanvas() {
+    if (spectrumDisposed || !isWaveformSpineActive()) return;
+    const data = waveformController?.getActiveData();
+    if (!data) return;
+    const canvas = ensureWaveformCanvas();
+    if (!canvas) return;
+    if (!(waveformCssWidth > 0) || !(waveformCssHeight > 0)) {
+      if (!syncWaveformCanvasSize()) return;
+    }
+    const ctx = waveformCtx || canvas.getContext?.('2d') || null;
+    if (!ctx) return;
+    waveformCtx = ctx;
+    const width = waveformCssWidth, height = waveformCssHeight, dpr = waveformDpr;
+    const palette = getWaveformPalette();
+    const splitX = width * currentSpectrumProgress();
+    canvas.classList?.remove('spectrum-empty');
+    if (canvas.dataset) {
+      canvas.dataset.active = 'true';
+      canvas.dataset.bins = String(data.bins);
+      canvas.dataset.maxAbs = String(data.maxAbs);
+      canvas.dataset.source = 'pcm-source';
+    }
+    ctx.clearRect?.(0, 0, canvas.width, canvas.height);
+    ctx.save?.();
+    ctx.scale?.(dpr, dpr);
+    ctx.fillStyle = palette.baseline;
+    ctx.fillRect?.(0, height / 2 - 0.5, width, 1);
+    const drawSegment = (x0, segW, peakColor, rmsColor) => {
+      if (!(segW > 0)) return;
+      ctx.save?.();
+      ctx.beginPath?.();
+      ctx.rect?.(x0, 0, segW, height);
+      ctx.clip?.();
+      drawWaveformPass(ctx, data, width, height, 'peak', peakColor);
+      drawWaveformPass(ctx, data, width, height, 'rms', rmsColor);
+      ctx.restore?.();
+    };
+    if (splitX <= 0) {
+      drawSegment(0, width, palette.unplayedPeak, palette.unplayedRms);
+    } else if (splitX >= width) {
+      drawSegment(0, width, palette.playedPeak, palette.playedRms);
+    } else {
+      drawSegment(0, splitX, palette.playedPeak, palette.playedRms);
+      drawSegment(splitX, width - splitX, palette.unplayedPeak, palette.unplayedRms);
+    }
+    ctx.restore?.();
+  }
+  function paintWaveformSpine() {
+    if (spectrumDisposed) return;
+    const active = isWaveformSpineActive();
+    if (active) {
+      spectrum().updatePlayer(null);
+      cancelSpectrumPoll();
+      paintSpectrum(null);
+      setBaselineBarsHidden(true);
+      renderWaveformCanvas();
+    } else {
+      clearWaveformCanvas();
+      setBaselineBarsHidden(false);
+      syncSpectrum();
+    }
+  }
+  function ensureWaveformController() {
+    if (!waveformController) waveformController = createWaveformSpineController({
+      fetchWaveform: payload => app().invoke('hifi:getWaveform', payload, {quiet: true}),
+      cancelWaveform: payload => {
+        if (isWaveformRestricted()) return;
+        return app().invoke('hifi:cancelWaveform', payload, {quiet: true});
+      },
+      onChange: paintWaveformSpine
+    });
+    return waveformController;
+  }
+  function currentWaveformTrackInfo() {
+    const player = app().state.player;
+    const trackId = player?.source === 'local' ? (player.currentTrackId || player.currentTrack?.id || null) : null;
+    const track = trackId ? (player.currentTrack?.id === trackId ? player.currentTrack : app().getTrack(trackId)) : null;
+    return {
+      trackId: typeof trackId === 'string' && trackId ? trackId : null,
+      isDsd: Boolean(trackId && isWaveformDsdTrack(track, player))
+    };
+  }
+  function syncWaveformSpine() {
+    if (spectrumDisposed) return;
+    const {trackId, isDsd} = currentWaveformTrackInfo();
+    ensureWaveformController().update({
+      enabled: isWaveformSpineEnabled(),
+      restricted: isWaveformRestricted(),
+      trackId,
+      isDsd
+    });
+  }
+  api.syncWaveformSpine = syncWaveformSpine;
+  api.isWaveformSpineEnabled = isWaveformSpineEnabled;
+  api.getWaveformSpineState = () => {
+    const snap = waveformController?.snapshot() || {
+      enabled: isWaveformSpineEnabled(), restricted: isWaveformRestricted(),
+      trackId: currentWaveformTrackInfo().trackId, status: isWaveformSpineEnabled() ? 'idle' : 'off',
+      reason: null, cacheSize: 0, cacheBytes: 0, hasData: false, bins: 0, inFlight: false, pollScheduled: false, epoch: 0
+    };
+    const info = currentWaveformTrackInfo();
+    return {
+      ...snap,
+      enabled: isWaveformSpineEnabled(),
+      restricted: isWaveformRestricted(),
+      trackId: info.trackId,
+      status: info.isDsd && info.trackId ? 'unsupported' : snap.status,
+      reason: info.isDsd && info.trackId ? 'dsd' : snap.reason,
+      active: isWaveformSpineActive()
+    };
+  };
+  api.toggleWaveformSpine = async next => {
+    if (spectrumDisposed || isWaveformRestricted()) {
+      if (isWaveformRestricted()) app().notify('当前处于受限只读状态，无法修改波形书脊设置。');
+      return false;
+    }
+    const target = typeof next === 'boolean' ? next : !isWaveformSpineEnabled();
+    const result = await app().invoke('settings:update', {patch: {appearance: {showWaveformSpine: target}}}, {quiet: true});
+    if (result?.appearance && typeof result.appearance.showWaveformSpine === 'boolean') {
+      app().applySettings?.(result);
+      return true;
+    }
+    app().notify('波形书脊设置未保存。');
+    return false;
+  };
+  api.requestCurrentWaveformSpine = () => {
+    if (spectrumDisposed || isWaveformRestricted()) {
+      if (isWaveformRestricted()) app().notify('当前处于受限只读状态，无法按需生成波形书脊。');
+      return false;
+    }
+    const {trackId, isDsd} = currentWaveformTrackInfo();
+    if (!trackId) { app().notify('当前没有可生成波形书脊的曲目。'); return false; }
+    if (isDsd) { app().notify('DSD 曲目不支持源 PCM 波形书脊。'); return false; }
+    return ensureWaveformController().requestComputeCurrent();
+  };
   api.seekProgressChanged = fraction => {
     const numeric = Number(fraction);
     const clamped = Number.isFinite(numeric) ? Math.max(0, Math.min(1, numeric)) : 0;
     const changed = !hasSpectrumProgress || clamped !== spectrumProgress;
     hasSpectrumProgress = true;
     spectrumProgress = clamped;
-    if (changed && !spectrumDisposed && spectrumLevels !== ZERO_LEVELS) renderSpectrumCanvas();
+    if (changed && !spectrumDisposed) {
+      if (isWaveformSpineActive()) renderWaveformCanvas();
+      else if (spectrumLevels !== ZERO_LEVELS) renderSpectrumCanvas();
+    }
   };
   function spectrum() {
     if (!spectrumController) spectrumController = createSpectrumController({paint: paintSpectrum, now: () => window.performance.now(),
@@ -765,7 +1367,7 @@
   }
   function spectrumAllowed() {
     const state = app().state, player = state.player;
-    return !spectrumDisposed && document.hidden !== true && !motionReduced() && state.capabilities.spectrum === true && state.sources.local?.status !== 'standby' && state.sources.local?.available !== false && player.source === 'local' && player.available === true && player.state === 'playing';
+    return !spectrumDisposed && !isWaveformSpineActive() && document.hidden !== true && !motionReduced() && state.capabilities.spectrum === true && state.sources.local?.status !== 'standby' && state.sources.local?.available !== false && player.source === 'local' && player.available === true && player.state === 'playing';
   }
   function cancelSpectrumPoll() { if (spectrumTimer !== null) clearTimeout(spectrumTimer); spectrumTimer = null; }
   function syncSpectrum() {
@@ -820,7 +1422,8 @@
   api.updateLayout = () => {
     sleeveGesture?.cancel();
     document.body.dataset.layout = layoutMode(window.innerWidth, window.innerHeight);
-    if (syncSpectrumCanvasSize() && spectrumLevels !== ZERO_LEVELS) renderSpectrumCanvas();
+    if (syncSpectrumCanvasSize() && !isWaveformSpineActive() && spectrumLevels !== ZERO_LEVELS) renderSpectrumCanvas();
+    if (syncWaveformCanvasSize() && isWaveformSpineActive()) renderWaveformCanvas();
     extensions.features?.layoutChanged();
   };
   api.diagnosticsLayout = () => {
@@ -841,6 +1444,17 @@
     cancelBackdropCleanups();
     sleeveGesture?.cancel();
     cancelPlaybackMotions(); cancelSpectrumPoll(); spectrumController?.dispose();
+    waveformController?.dispose(); waveformController = null;
+    waveformResizeObserver?.disconnect(); waveformResizeObserver = null;
+    clearWaveformCanvas();
+    setBaselineBarsHidden(false);
+    waveformCanvas?.remove?.();
+    waveformCanvas = null;
+    waveformCtx = null;
+    waveformPalette = null;
+    waveformCssWidth = 0;
+    waveformCssHeight = 0;
+    waveformDpr = 1;
     spectrumResizeObserver?.disconnect(); spectrumResizeObserver = null;
     clearSpectrumCanvas();
     spectrumCanvas?.remove?.();
@@ -859,11 +1473,12 @@
     const onDialogClose = () => api.dialogChanging();
     const onWindowBlur = () => sleeveGesture?.cancel();
     const motionPreferenceChanged = () => { if (motionReduced()) cancelPlaybackMotions(); syncSpectrum(); api.updateBackdrop(); };
+    const onVisibilityChange = () => { syncWaveformSpine(); syncSpectrum(); };
     app().$('dialog')?.addEventListener('close', onDialogClose);
     api.updateLayout(); window.addEventListener?.('resize', api.updateLayout);
     app().$('footerWave').classList.add('spectrum-empty'); app().$('footerWavePlayed').classList.add('spectrum-empty');
     reducedMotionMedia?.addEventListener?.('change', motionPreferenceChanged);
-    document.addEventListener('visibilitychange', syncSpectrum);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener?.('blur', onWindowBlur);
     const deck = app().$('listeningDeck');
     const listeningSearch = app().$('listeningSearch');
@@ -908,7 +1523,7 @@
       app().$('dialog')?.removeEventListener('close', onDialogClose);
       window.removeEventListener?.('resize', api.updateLayout);
       window.removeEventListener?.('blur', onWindowBlur);
-      document.removeEventListener?.('visibilitychange', syncSpectrum);
+      document.removeEventListener?.('visibilitychange', onVisibilityChange);
       reducedMotionMedia?.removeEventListener?.('change', motionPreferenceChanged);
       deck?.removeEventListener('dragstart', onDeckDragStart);
       deck?.removeEventListener('pointerdown', onDeckPointerDown);

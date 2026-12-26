@@ -197,6 +197,10 @@
         label: '管理版本分组…', icon: 'album', dividerBefore: true,
         run: () => openEditionManagerDialog({tracks: [track]})
       }] : []),
+      ...(typeof track?.assetId === 'string' && track.assetId && track.preEmphasis && typeof track.preEmphasis === 'object' ? [{
+        label: preEmphasisWritable() ? '预加重确认…' : '预加重确认（只读）…', icon: 'status',
+        run: () => openPreEmphasisDialog({tracks: [track], title: clean(track.title, '')})
+      }] : []),
       {
         label: '在文件夹中显示', icon: 'folder',
         disabled: !hasTrackId || track.valid === false, dividerBefore: !(typeof track?.assetId === 'string' && track.assetId),
@@ -950,6 +954,208 @@
     if (editionText) copy.append(titled(node('p', 'detail-edition', editionText), editionText));
     const qualityNote = formatDetailQualityNote(detailTracks);
     if (qualityNote) copy.append(node('p', 'detail-quality-note', qualityNote));
+    const preSummary = extensions.drawer?.summarizeAlbumPreEmphasis?.(detailTracks);
+    if (preSummary) {
+      const preEl = titled(node('p', `detail-pre-emphasis is-${preSummary.tone}`, preSummary.label), `${preSummary.label} · 本版仅识别，未改样本`);
+      preEl.dataset.preEmphasisStatus = preSummary.tone;
+      copy.append(preEl);
+    }
+  }
+  function hasPreEmphasisCandidates(trackList) {
+    return (Array.isArray(trackList) ? trackList : [trackList])
+      .some(t => typeof t?.assetId === 'string' && t.assetId && t.preEmphasis && typeof t.preEmphasis === 'object');
+  }
+  function preEmphasisWritable() {
+    return app.preEmphasisWritable?.() ?? app.libraryWritable();
+  }
+  function preEmphasisReadOnlyMessage() {
+    if (state.library?.status?.readOnly === true) return '当前曲库为只读状态，不能保存预加重确认。';
+    if (state.library?.status?.recovered === true) return '当前曲库处于恢复态，受限只读，不能保存预加重确认。';
+    if (state.capabilities?.persistUIState === false) return '当前处于只读/受限模式，不能保存预加重确认。';
+    return '当前处于只读/受限模式，不能保存预加重确认。';
+  }
+  function openPreEmphasisDialog({tracks = [], title = '', onDone = null} = {}) {
+    const seenAssets = new Set();
+    const candidates = [];
+    for (const track of Array.isArray(tracks) ? tracks : []) {
+      if (typeof track?.assetId !== 'string' || !track.assetId || !track.preEmphasis || typeof track.preEmphasis !== 'object') continue;
+      if (seenAssets.has(track.assetId)) continue;
+      seenAssets.add(track.assetId);
+      candidates.push(track);
+    }
+    const body = node('div', 'pre-dialog');
+    const owner = setDialog(title ? `预加重本地确认 · ${clean(title, '')}` : '预加重本地确认', body);
+    const current = () => owner === dialogRevision && $('dialog').open && $('dialogBody').contains(body);
+    if (!candidates.length) {
+      body.append(paragraph('当前没有可确认的曲目（需要已启用预加重识别且具备稳定曲目身份）。'));
+      const actions = node('div', 'dialog-actions');
+      actions.append(button('关闭', 'button', resetDialog));
+      body.append(actions);
+      return;
+    }
+    const writable = preEmphasisWritable();
+    let rev = Number.isSafeInteger(state.library?.revision) ? state.library.revision : 0;
+    let submitting = false;
+    const selections = new Map();
+    const selects = [];
+    const statusNodes = new Map();
+    const describeTrackStatus = track => {
+      const live = (track?.id && app.getTrack(track.id)) || track;
+      const info = extensions.drawer?.summarizePreEmphasis?.(live);
+      if (info) {
+        const extra = info.nonStandardCd ? ' · 非标准 CD 结构' : '';
+        return {text: `${info.label} · ${info.sourcesText}${extra}`, cls: `pre-row-status is-${info.tone}`};
+      }
+      const extra = live?.preEmphasis?.nonStandardCd === true ? ' · 非标准 CD 结构' : '';
+      return {text: `未检测到预加重标记${extra}`, cls: 'pre-row-status'};
+    };
+    const refreshRowStatuses = () => {
+      for (const track of candidates) {
+        const statusEl = statusNodes.get(track.assetId);
+        if (!statusEl) continue;
+        const next = describeTrackStatus(track);
+        statusEl.textContent = next.text;
+        statusEl.className = next.cls;
+      }
+    };
+    body.append(paragraph('本版仅做只读识别与本地确认记录，不会修改音频/CUE 文件，也不改变 Bit-Perfect 判定。默认不会自动选择整张专辑，请按单轨显式选择。'));
+    if (!writable) {
+      body.append(node('p', 'relocate-warn', preEmphasisReadOnlyMessage()));
+    }
+    if (candidates.length > 100) {
+      body.append(node('p', 'relocate-warn', `当前共 ${candidates.length} 首曲目，单次最多提交 100 项修改，请分批确认。`));
+    }
+    const listEl = node('div', 'pre-list');
+    const summaryEl = node('p', 'pre-summary', '尚未修改任何曲目（0 项待提交）');
+    summaryEl.dataset.preSummary = 'true';
+    let submitBtn = null;
+    const getPendingItems = () => {
+      const items = [];
+      for (const track of candidates) {
+        const mode = selections.get(track.assetId);
+        if (mode === 'apply' || mode === 'already-deemphasized' || mode === 'unset') {
+          items.push({assetId: track.assetId, mode});
+        }
+      }
+      return items;
+    };
+    const syncSubmitState = () => {
+      const pending = getPendingItems();
+      const overLimit = pending.length > 100;
+      const baseDisabled = pending.length === 0 || overLimit;
+      summaryEl.textContent = overLimit
+        ? `已选 ${pending.length} 项（单次上限 100 项，请先减少部分改动）`
+        : pending.length > 0
+          ? `已显式修改 ${pending.length} 首曲目，点击保存写入本地确认`
+          : '尚未修改任何曲目（0 项待提交）';
+      if (submitBtn) {
+        submitBtn.dataset.libraryBaseDisabled = String(baseDisabled);
+        submitBtn.disabled = !preEmphasisWritable() || baseDisabled || submitting;
+      }
+    };
+    const choices = [
+      ['', '暂不修改'],
+      ['apply', '需要去加重 (apply)'],
+      ['already-deemphasized', '已去加重 (already-deemphasized)'],
+      ['unset', '清除确认 (unset)']
+    ];
+    candidates.forEach((track, idx) => {
+      const row = node('div', 'pre-row');
+      row.dataset.assetId = track.assetId;
+      const meta = node('div', 'pre-row-meta');
+      const numPrefix = Number.isInteger(track.trackNumber) && track.trackNumber > 0 ? `${track.trackNumber}. ` : '';
+      const trackTitle = clean(track.title, '未知标题');
+      meta.append(node('strong', '', `${numPrefix}${trackTitle}`));
+      const initialStatus = describeTrackStatus(track);
+      const statusEl = node('small', initialStatus.cls, initialStatus.text);
+      statusNodes.set(track.assetId, statusEl);
+      meta.append(statusEl);
+      const ctrlRow = node('div', 'dialog-row pre-row-control');
+      const label = node('label', '', '本地确认');
+      const select = node('select');
+      select.id = `preSelect-${idx}`;
+      label.htmlFor = select.id;
+      select.dataset.assetId = track.assetId;
+      select.setAttribute('aria-label', `${trackTitle} 的预加重确认`);
+      for (const [value, text] of choices) {
+        const opt = node('option', '', text);
+        opt.value = value;
+        select.append(opt);
+      }
+      select.value = '';
+      select.disabled = !writable;
+      select.addEventListener('change', () => {
+        if (select.value) selections.set(track.assetId, select.value);
+        else selections.delete(track.assetId);
+        syncSubmitState();
+      });
+      selects.push(select);
+      ctrlRow.append(label, select);
+      row.append(meta, ctrlRow);
+      listEl.append(row);
+    });
+    const onSubmit = async () => {
+      if (!current() || submitting) return;
+      if (!preEmphasisWritable()) {
+        notify(preEmphasisReadOnlyMessage(), {tone: 'error'});
+        return;
+      }
+      const items = getPendingItems();
+      if (!items.length || items.length > 100) {
+        syncSubmitState();
+        return;
+      }
+      submitting = true;
+      for (const s of selects) s.disabled = true;
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        const res = await app.tryInvoke('library:setPreEmphasisOverride', {expectedRevision: rev, items}, {quiet: true});
+        if (!current()) return;
+        if (!res.ok) {
+          if (res.code === 'ERR_STILL_REVISION') {
+            await refreshLibrarySnapshot();
+            if (current()) {
+              if (Number.isSafeInteger(state.library?.revision)) rev = state.library.revision;
+              refreshRowStatuses();
+              notify('曲库版本已变化，已刷新，请核对后重试。', {tone: 'error'});
+            }
+          } else if (res.code === 'ERR_PRE_CONFLICT') {
+            await refreshLibrarySnapshot();
+            if (current()) {
+              if (Number.isSafeInteger(state.library?.revision)) rev = state.library.revision;
+              refreshRowStatuses();
+              notify(res.error || '曲目无法核验或已失效，请刷新后重新确认。', {tone: 'error'});
+            }
+          } else if (res.code === 'LIBRARY_READ_ONLY') {
+            notify(preEmphasisReadOnlyMessage(), {tone: 'error'});
+          } else if (!res.canceled) {
+            notify(res.error || '保存预加重确认失败，请重试。', {tone: 'error'});
+          }
+          return;
+        }
+        const value = res.value || {};
+        if (value.library) updateLibrary(value.library);
+        else await refreshLibrarySnapshot();
+        const updatedCount = Number(value.updated) || 0;
+        const skippedCount = Number(value.skipped) || 0;
+        notify(`已更新 ${updatedCount} 首预加重确认${skippedCount ? `（跳过 ${skippedCount} 首）` : ''}。`);
+        onDone?.();
+        if (owner === dialogRevision) resetDialog();
+      } finally {
+        submitting = false;
+        if (current()) {
+          const canWrite = preEmphasisWritable();
+          for (const s of selects) s.disabled = !canWrite;
+          syncSubmitState();
+        }
+      }
+    };
+    submitBtn = writeButton('保存确认', 'button primary', onSubmit, true);
+    submitBtn.dataset.preEmphasisWrite = 'true';
+    const actions = node('div', 'dialog-actions');
+    actions.append(button('取消', 'button', resetDialog), submitBtn);
+    body.append(listEl, summaryEl, actions);
+    syncSubmitState();
   }
   let m3u8ImportPending = false;
   async function importM3U8() {
@@ -1087,6 +1293,9 @@
     }
     if (detail?.type !== 'playlist' && ordered.some(t => typeof t?.assetId === 'string' && t.assetId)) {
       actions.push({label: '管理版本分组…', icon: 'album', dividerBefore: true, run: () => openEditionManagerDialog({tracks: ordered, title: menuTitle})});
+      if (hasPreEmphasisCandidates(ordered)) {
+        actions.push({label: preEmphasisWritable() ? '预加重确认…' : '预加重确认（只读）…', icon: 'status', run: () => openPreEmphasisDialog({tracks: ordered, title: menuTitle})});
+      }
     }
     app.openContextMenu({title: menuTitle, actions, anchor});
   }
@@ -1103,6 +1312,9 @@
     ];
     if (list.some(t => typeof t?.assetId === 'string' && t.assetId)) {
       actions.push({label: '管理版本分组…', icon: 'album', run: () => openEditionManagerDialog({tracks: list, onDone})});
+      if (hasPreEmphasisCandidates(list)) {
+        actions.push({label: preEmphasisWritable() ? '预加重确认…' : '预加重确认（只读）…', icon: 'status', run: () => openPreEmphasisDialog({tracks: list, onDone})});
+      }
     }
     app.openContextMenu({title: `已选 ${list.length} 首曲目`, anchor, actions});
   }
@@ -2442,16 +2654,46 @@
       return res.value || null;
     } finally { abLoopPending = false; }
   }
+  function waveformContextActions() {
+    const wave = glass?.getWaveformSpineState?.();
+    if (!wave) return [];
+    const restricted = wave.restricted === true;
+    const enabled = wave.enabled === true;
+    const isDsd = wave.status === 'unsupported' && wave.reason === 'dsd';
+    const envDisabled = wave.status === 'unavailable' && wave.reason === 'disabled';
+    const statusLabel = isDsd ? 'DSD 不支持波形书脊'
+      : envDisabled ? '波形书脊已由环境关闭'
+      : wave.status === 'pending' ? '波形书脊生成中…'
+      : restricted ? '受限只读模式（仅可读缓存）'
+      : '';
+    const actions = [];
+    if (statusLabel) actions.push({label: statusLabel, icon: 'status', disabled: true, run: () => {}});
+    actions.push({
+      label: enabled ? '关闭波形书脊' : '开启波形书脊',
+      icon: 'signal',
+      disabled: restricted,
+      run: () => glass?.toggleWaveformSpine?.(!enabled)
+    });
+    if (!restricted && wave.trackId && !isDsd) {
+      actions.push({
+        label: '按需生成波形书脊',
+        icon: 'refresh',
+        disabled: wave.status === 'pending' || envDisabled,
+        run: () => glass?.requestCurrentWaveformSpine?.()
+      });
+    }
+    return actions;
+  }
   function openAbLoopContextMenu(anchor, relFrame = null) {
     const phase = abLoopState()?.phase || 'off';
     const eligible = abLoopEligible();
     const canClear = canClearAbLoop();
-    if (!eligible && !canClear) return;
+    const waveActions = waveformContextActions();
+    if (!eligible && !canClear && !waveActions.length) return;
     const hasFrame = Number.isSafeInteger(relFrame) && relFrame >= 0;
-    app.openContextMenu({
-      title: 'A-B 段落针脚',
-      anchor,
-      actions: [
+    const actions = [];
+    if (eligible || canClear) {
+      actions.push(
         {
           label: '标记 A 点 ([)',
           icon: 'signal',
@@ -2471,7 +2713,15 @@
           disabled: !canClear,
           run: () => triggerAbLoop('clear')
         }
-      ]
+      );
+    }
+    if (waveActions.length) {
+      actions.push(...waveActions.map((entry, idx) => idx === 0 && actions.length ? {...entry, dividerBefore: true} : entry));
+    }
+    app.openContextMenu({
+      title: eligible || canClear ? 'A-B 段落针脚' : '波形书脊',
+      anchor,
+      actions
     });
   }
   function handleAbLoopKey(event) {
@@ -2502,21 +2752,22 @@
   }
   const waveSeekEl = $('waveSeek');
   if (waveSeekEl) {
+    const canOpenWaveMenu = () => abLoopEligible() || canClearAbLoop() || waveformContextActions().length > 0;
     waveSeekEl.addEventListener('contextmenu', event => {
-      if (!state.immersive || (!abLoopEligible() && !canClearAbLoop())) return;
+      if (!state.immersive || !canOpenWaveMenu()) return;
       event.preventDefault();
       openAbLoopContextMenu(event, abLoopFrameFromClientX(event.clientX, waveSeekEl));
     }, listenerOptions);
     waveSeekEl.addEventListener('pointerdown', event => {
       clearAbLoopLongPress();
       if (!state.immersive || (event.pointerType !== 'touch' && event.pointerType !== 'pen')) return;
-      if (!abLoopEligible() && !canClearAbLoop()) return;
+      if (!canOpenWaveMenu()) return;
       const startX = event.clientX, startY = event.clientY, pointerId = event.pointerId;
       abLoopLongPressStart = {x: startX, y: startY, pointerId};
       abLoopLongPressTimer = setTimeout(() => {
         abLoopLongPressTimer = null;
         abLoopLongPressStart = null;
-        if (!state.immersive || (!abLoopEligible() && !canClearAbLoop())) return;
+        if (!state.immersive || !canOpenWaveMenu()) return;
         app.cancelSeekPreview?.();
         openAbLoopContextMenu({clientX: startX, clientY: startY, currentTarget: waveSeekEl}, abLoopFrameFromClientX(startX, waveSeekEl));
       }, 520);
@@ -3297,6 +3548,6 @@
     reducedMotionMedia?.removeEventListener?.('change', motionPreferenceChanged);
     document.removeEventListener?.('visibilitychange', onVisibilityChange);
   }
-  return Object.freeze({trackActions, playlistActions, openTrackMenu, openPlaylistMenu, openCollectionMenu, openMultiTrackMenu, openEditionManagerDialog, openRelocateDialog, choosePlaylistForTracks, confirmRemoveTracks, addTracksToQueue, importM3U8, renderQualityView, appendAlbumDetailMeta, formatEditionDisplay, createWorkHeader, createVirtualWorkLayout, flashVolumeLimit, setEndLatch, syncOrderLatchMenu, getAbLoopContext, triggerAbLoop, handleAbLoopKey, openAbLoopContextMenu, resumeFromBookmark, receiveBookmark, flushPendingBookmark, syncBookmarkBootstrap, suppressBookmark, noteBookmarkCleared, showQueue, showAudioSettings, getAudioOutputLabel, playerChanged, settingsChanged, libraryChanged, enterImmersive, leaveImmersive, openLyrics, layoutChanged, stashSettingsControls, registerSettingsSection, dispose});
+  return Object.freeze({trackActions, playlistActions, openTrackMenu, openPlaylistMenu, openCollectionMenu, openMultiTrackMenu, openEditionManagerDialog, openPreEmphasisDialog, openRelocateDialog, choosePlaylistForTracks, confirmRemoveTracks, addTracksToQueue, importM3U8, renderQualityView, appendAlbumDetailMeta, formatEditionDisplay, createWorkHeader, createVirtualWorkLayout, flashVolumeLimit, setEndLatch, syncOrderLatchMenu, getAbLoopContext, triggerAbLoop, handleAbLoopKey, openAbLoopContextMenu, resumeFromBookmark, receiveBookmark, flushPendingBookmark, syncBookmarkBootstrap, suppressBookmark, noteBookmarkCleared, showQueue, showAudioSettings, getAudioOutputLabel, playerChanged, settingsChanged, libraryChanged, enterImmersive, leaveImmersive, openLyrics, layoutChanged, stashSettingsControls, registerSettingsSection, dispose});
   }});
 })();

@@ -118,7 +118,7 @@ async function run({runtimeBoundary} = {}) {
   const smokeMode = process.env.STILL_SMOKE_TEST === '1';
   // Install synchronously before Electron import, filesystem IO or any await.
   let runtimeApp = null, mainWindow, desktop, settings, coordinator, pollController, local, cancelCoverCollection = () => {};
-  let reportService, cancelHifi, abxPreview, suspension;
+  let reportService, cancelHifi, abxPreview, suspension, waveformService, waveformTrackId;
   const fatalServices = [];
   let shuttingDown = false, shutdownComplete = false, shutdownFailure = null,
     caughtFailureWork = null, startupCleanupWork = null, closePlaybackContext = () => {};
@@ -195,6 +195,9 @@ async function run({runtimeBoundary} = {}) {
   const rememberPlayer = (value, options) => {
     if (shuttingDown || failures.isFatal() || value.simulatedUIFixture === true || !currentPlayer(value)) return false;
     if (cachedPlayer !== value) {
+      const trackId = value.currentTrackId ?? value.currentTrack?.id ?? null;
+      if (waveformTrackId !== trackId) waveformService?.cancel();
+      waveformTrackId = trackId;
       cachedPlayer = value;
       desktop?.observePlayer(value, options);
     }
@@ -459,6 +462,7 @@ async function run({runtimeBoundary} = {}) {
   const observeSources = value => {desktop?.observeSources(value); diagnosticExport.observeSources(value);};
   let handlers = createHandlers({library, localEngine: local, coordinator, resumeBookmark, libraryWatcher, libraryRelocate,
     runEditionEdit: runLibraryEdit, hifiAnalysis, analysisStore, abxPreview, lyrics, settings, dialog, shell, dataDir, emit,
+    waveformRuntime: nativeRuntime, smokeMode,
     abxAlignmentEnabled, stftEnabled, reportExportEnabled, trustedLoudnessCacheEnabled, dspGaplessEnabled, abLoopEnabled,
     window: () => mainWindow, version: app.getVersion(), getRestoreInfo, libraryView,
     getLibrarySnapshot: async () => {
@@ -479,6 +483,8 @@ async function run({runtimeBoundary} = {}) {
     retryBackend: smokeMode ? undefined : retryLocalBackend});
   reportService = handlers.reportService;
   cancelHifi = handlers.cancelHifi;
+  waveformService = handlers.waveformService;
+  fatalServices.push(() => waveformService.close());
   if (!libraryFeaturesAllowed()) await suspendLibraryFeatures();
   closePlaybackContext = handlers.closePlaybackContext;
   invalidatePlaybackContext = handlers.invalidatePlaybackContext;
@@ -557,6 +563,7 @@ async function run({runtimeBoundary} = {}) {
   );
   const beginShutdown = ({forceCloseReadServices = false} = {}) => {
     if (!shutdownWork) {
+      const waveformDone = waveformService.close();
       void local?.revokeAbLoop?.('shutdown');
       const desktopDone = desktop?.beginShutdown();
       const coordinated = coordinator.beginShutdown().settled;
@@ -565,8 +572,8 @@ async function run({runtimeBoundary} = {}) {
         const featureDrain = suspendLibraryFeatures();
         const settingsDone = Promise.resolve(desktopDone).catch(() => {}).then(() => settings.close());
         const core = forceCloseReadServices
-          ? waitForShutdownServices(coordinated, localExit, desktopDone, settingsDone, closeReadServices())
-          : waitForShutdownServices(coordinated, localExit, desktopDone, settingsDone);
+          ? waitForShutdownServices(coordinated, localExit, desktopDone, settingsDone, waveformDone, closeReadServices())
+          : waitForShutdownServices(coordinated, localExit, desktopDone, settingsDone, waveformDone);
         const draining = settleWithin(core, 10000);
         await featureDrain;
         const drained = await draining;

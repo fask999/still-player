@@ -10,7 +10,9 @@ const {createPlaybackCoordinator} = require('./playback-coordinator');
 const {createPlaybackContextService, canonicalPlaybackContextPath} = require('./playback-context');
 const {fields, isManualEditionId} = require('./edition-overrides');
 const {sanitizeAbLoopPayload, publicAbLoopResult} = require('./ab-loop');
-const RECOVERY_READ_CHANNELS = new Set(['app:bootstrap', 'app:window', 'app:openDataFolder', 'app:restoreInfo', 'app:exportDiagnostics',
+const pre = require('./pre-emphasis');
+const {createWaveformService} = require('./waveform-spine');
+const RECOVERY_READ_CHANNELS = new Set(['hifi:getWaveform', 'app:bootstrap', 'app:window', 'app:openDataFolder', 'app:restoreInfo', 'app:exportDiagnostics',
   'app:safeOwnedExitStatus', 'source:status', 'library:list', 'library:quality', 'settings:get', 'player:state', 'player:context', 'player:spectrum',
   'queue:list', 'audio:outputs', 'audio:details', 'desktop:status', 'library:watchStatus', 'edition:listOverrides']);
 const READ_ONLY_MESSAGE = '安全退出尚未完成；当前仅保留只读状态与诊断，播放和更改操作已关闭。请查看诊断后再次退出。';
@@ -351,6 +353,7 @@ async function resolveHifiAlbum(library, track, {libraryView} = {}) {
 
 function createHandlers({library, localEngine, lyrics, settings, dialog, shell, dataDir, emit = () => {}, window, version, getRestoreInfo, getLibrarySnapshot, getLibraryTracks, findLibraryTrackByLocation, getPlayerTracks, getQueueTracks, getLibraryPlaylist, libraryReturnsDeltas = false, onSettingsChanged, coordinator, getBackendInfo, retryBackend, prepareLibraryPaths, persistUIState = true, getRuntimeState = () => ({}), getSafeOwnedExitTarget, canRequestSafeOwnedExit, requestSafeOwnedExit,
   libraryView, resumeBookmark, libraryWatcher, libraryRelocate, runEditionEdit = action => action(), exportDiagnostics, observeDiagnosticPlayer, observeDiagnosticSources, getLyricsTrack, decorateLibrarySnapshot = value => value, decorateTrack, decorateLibraryTrack = decorateTrack, readSpectrum, spectrumSupported = false, hifiAnalysis, analysisStore, abxPreview,
+  waveformService, waveformRuntime, smokeMode = false,
   abxAlignmentEnabled = true, stftEnabled = true, reportExportEnabled = true,
   trustedLoudnessCacheEnabled = true, dspGaplessEnabled = true, abLoopEnabled = true, showSaveDialog}) {
   const localPlayback = localEngine || {};
@@ -361,10 +364,26 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
   const hifiReads = new Map();
   const revision = () => library?.getSnapshotState?.()?.revision;
   let hifiSuspended = false;
-  function hifiAllowed() {
-    const state = getRuntimeState(), status = library?.getStatus?.();
-    return !hifiSuspended && !state.shuttingDown && !state.shutdown && !state.fatal && !state.readOnly &&
+  function unrestricted(state = getRuntimeState()) {
+    const status = library?.getStatus?.();
+    return !state.shuttingDown && !state.shutdown && !state.fatal && !state.readOnly &&
       !state.smoke && !state.smokeMode && !state.recovery && !state.recovered && !status?.readOnly && !status?.recovered;
+  }
+  const hifiAllowed = () => !hifiSuspended && unrestricted();
+  let startingAbx = 0;
+  function waveformAllowed() {
+    const state = getRuntimeState();
+    return !smokeMode && persistUIState && !hifiSuspended && unrestricted(state) && !state.restricted && !state.closing &&
+      !state.closed && !startingAbx && ['idle', 'finished', 'failed'].includes(abxPreview?.state?.()?.status ?? 'idle');
+  }
+  const waveform = waveformService || createWaveformService({...waveformRuntime, analysisStore, allowed: waveformAllowed,
+    async resolveTrack(id) {
+      const track = await library.getTrack(id);
+      if (!track || track.editionOrphan) throw new Error('Track unavailable');
+      return {...track, resolveSegment: () => library.resolveGStreamerLocation(checkedLocation(track, id))};
+    }});
+  function waveformRestricted() {
+    return Object.assign(new Error('当前模式不允许生成或取消波形。'), {code: 'ERR_WAVEFORM_RESTRICTED'});
   }
   const reportAllowed = () => reportExportEnabled && persistUIState && hifiAllowed();
   function requireHifi() {
@@ -395,6 +414,8 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
   }
   function cancelHifi({libraryOnly = false, suspend = false} = {}) {
     if (suspend) hifiSuspended = true;
+    if (libraryOnly && waveform.invalidate) waveform.invalidate();
+    else waveform.cancel();
     reports.revoke(libraryOnly);
     for (const job of hifiReads.values()) if (!libraryOnly || job.libraryDependent) {
       job.controller.abort();
@@ -593,7 +614,7 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
   const libraryMutationResult = raw => {
     if (raw == null) return raw;
     // Runtime onDelta already applied and broadcast the committed mutation once.
-    if (raw?.kind === 'library-delta') return {...raw, tracks: raw.tracks.map(decorateLibraryTrack)};
+    if (raw?.kind === 'library-delta') return decorateLibraryTrack ? {...raw, tracks: raw.tracks.map(decorateLibraryTrack)} : raw;
     const value = decorateLibrarySnapshot(raw); emit('library', value); return value;
   };
   const mutateLibrary = fn => async payload => libraryMutationResult(await fn(payload));
@@ -732,6 +753,15 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       needLibraryWrite();
       return runEditionEdit(guard => library.updateOverride(p, guard));
     }),
+    'library:setPreEmphasisOverride': async p => {
+      const allowed = () => {
+        const state = getRuntimeState();
+        return persistUIState && pre.enabled() && unrestricted(state) && !state.restricted && !state.closing && !state.closed;
+      };
+      if (!allowed()) throw pre.conflict();
+      const result = await library.setPreEmphasisOverride(pre.validateInput(p), allowed);
+      return {...result, library: libraryMutationResult(result.library)};
+    },
     'library:relocatePreview': (p, caller) => {
       needLibraryWrite();
       return libraryRelocate.preview(p, caller);
@@ -1002,6 +1032,24 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       emit('player', await player());
       return result;
     }),
+    'hifi:getWaveform': p => {
+      hifiInput(p, ['trackId'], ['requestCompute']);
+      const trackId = string(p.trackId, 'track ID');
+      const requestCompute = Object.hasOwn(p, 'requestCompute') ? p.requestCompute : false;
+      if (typeof requestCompute !== 'boolean') throw new TypeError('波形请求参数无效。');
+      const memoryOnly = !waveformAllowed();
+      if (memoryOnly) {
+        waveform.cancel();
+        if (requestCompute) throw waveformRestricted();
+      }
+      return waveform.get({trackId, requestCompute, memoryOnly});
+    },
+    'hifi:cancelWaveform': p => {
+      hifiInput(p, [], ['requestId']);
+      const requestId = Object.hasOwn(p, 'requestId') ? string(p.requestId, 'request ID') : undefined;
+      if (!waveformAllowed()) throw waveformRestricted();
+      return waveform.cancel(requestId);
+    },
     'hifi:choose': async p => {
       hifiInput(p, []);
       const analysis = needAnalysis();
@@ -1108,9 +1156,13 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       const resolve = input => toolSegment(input).catch(() => {
         throw Object.assign(new Error('盲听样本不可用，请重新选择。'), {code: 'ABX_INVALID_INPUT'});
       });
-      const left = await resolve(a), right = await resolve(b);
-      requireHifi();
-      return abx.start({a: left, b: right, range: {startFrame, endFrame}, trials, levelMatch, maxOffsetFrames: abxAlignmentEnabled ? limit : 0});
+      waveform.cancel();
+      startingAbx++;
+      try {
+        const left = await resolve(a), right = await resolve(b);
+        requireHifi();
+        return await abx.start({a: left, b: right, range: {startFrame, endFrame}, trials, levelMatch, maxOffsetFrames: abxAlignmentEnabled ? limit : 0});
+      } finally {startingAbx--;}
     },
     'hifi:abxPreview': p => needAbx().preview(abxTrial(p, 'preview')),
     'hifi:abxAnswer': p => needAbx().answer(abxTrial(p, 'answer')),
@@ -1154,7 +1206,7 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
   for (const [channel, handler] of Object.entries(h)) h[channel] = (payload, caller) => {
     const allowed = commandAvailability(channel, getRuntimeState(), {payload, canRequestSafeOwnedExit});
     if (!allowed.ok) {reports.revoke(); throw new Error(allowed.error);}
-    if (channel.startsWith('hifi:') && !['hifi:cancelAnalysis', 'hifi:exportReport'].includes(channel)) requireHifi();
+    if (channel.startsWith('hifi:') && !['hifi:cancelAnalysis', 'hifi:exportReport', 'hifi:getWaveform'].includes(channel)) requireHifi();
     if (channel.startsWith('hifi:abx')) {
       const value = handler(payload, caller);
       return value?.then ? value.then(publicAbx) : publicAbx(value);
@@ -1163,7 +1215,7 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
   };
   Object.defineProperties(h, {closePlaybackContext: {value: () => {cancelHifi(); return playbackContext.close();}},
     invalidatePlaybackContext: {value: () => playbackContext.invalidate()}, readRuntimeStatus: {value: readRuntimeStatus},
-    reportService: {value: reports}, cancelHifi: {value: cancelHifi}});
+    reportService: {value: reports}, cancelHifi: {value: cancelHifi}, waveformService: {value: waveform}});
   return h;
 }
 async function invokeSafely(handler, payload, caller) {
