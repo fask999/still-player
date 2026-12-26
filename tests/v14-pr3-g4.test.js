@@ -135,7 +135,7 @@ function makeAlbumRow(trackRows, integratedLufs = -20, truePeakDbtp = -3, contin
 async function setupEnv(t, {native = ownedChild(), sourceRate = 48000, editionKeys = ['ed1_same', 'ed1_same'],
   fileNames, contiguous = true, sampleRate = 48000, use441Rounding = false, integratedLufs = -20, truePeakDbtp = -3,
   continuousPeakEvidence, useRealStore = false, serviceOptions = {}} = {}) {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'still-pr3-g4-'));
+  const dataDir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'still-pr3-g4-'));
   const cueFile = path.join(dataDir, 'album.cue');
   const audioFile = path.join(dataDir, 'album.flac');
   await fs.writeFile(audioFile, 'audio');

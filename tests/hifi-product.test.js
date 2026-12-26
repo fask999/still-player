@@ -81,7 +81,7 @@ const plan = (device, rate, target, mode = 'off', gain = 1, ceiling = 0, measure
   'pcm=' + encode([1, encode(device), rate, target, mode, gain, ceiling, measured].join('|'));
 
 async function evidenceDirectory(t, prefix) {
-  const dir = await fs.mkdtemp(path.join(evidence || os.tmpdir(), prefix));
+  const dir = await fs.mkdtemp(path.join(evidence || await fs.realpath(os.tmpdir()), prefix));
   if (!evidence) t.after(() => fs.rm(dir, {recursive: true, force: true}));
   return dir;
 }
@@ -186,7 +186,7 @@ function nonPeriodicWave(attenuationBits = 0) {
 }
 
 async function localPair(t) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'still-preview-wire-'));
+  const dir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'still-preview-wire-'));
   t.after(() => fs.rm(dir, {recursive: true, force: true, maxRetries: 4}));
   const {runtimeEnvironment} = gstreamerRuntime({appRoot, dataDir: dir, env: {...process.env, STILL_GSTREAMER_ROOT: runtimeRoot}});
   const wave = nonPeriodicWave();

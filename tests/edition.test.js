@@ -52,7 +52,7 @@ test('only explicit conflicts split editions; unmarked peers cannot leak into al
 });
 
 test('old identity cache refresh backfills local fields, keeps foobar IDs, duplicate occurrences and publishes changed peers', async t => {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'still-editions-'));
+  const dataDir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'still-editions-'));
   t.after(() => fs.rm(dataDir, {recursive: true, force: true}));
   const file = path.join(dataDir, 'a.wav'), other = path.join(dataDir, 'b.wav');
   await fs.writeFile(file, 'audio'); await fs.writeFile(other, 'audio');

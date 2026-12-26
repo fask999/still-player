@@ -144,7 +144,7 @@ function ownedAbChild({capabilities = baseCaps, deviceRows = [defaultOutput, dac
 }
 
 async function makeFixture(t, {native = ownedAbChild(), seg, tracks, serviceOptions = {}, handlerOptions = {}, withBookmark = false, now = () => 1000} = {}) {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'still-pr3-g5-'));
+  const dataDir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'still-pr3-g5-'));
   const audioFile = path.join(dataDir, 'track.wav');
   await fs.writeFile(audioFile, 'audio');
   const stat = await fs.lstat(audioFile, {bigint: true});
@@ -654,7 +654,7 @@ test('real native still-gstreamer offline integration: open -> mark-a -> set -> 
       if (configured || error.code !== 'ENOENT') throw error;
       return t.skip('Build the local GStreamer helper or set STILL_HIFI_TEST_EXECUTABLE for offline A-B playback');
     }
-    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'still-pr3-ab-native-'));
+    const dataDir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'still-pr3-ab-native-'));
     const wavPath = path.join(dataDir, 'tone.wav');
     await writeStereoS16Wav(wavPath, {sampleRate: 48000, seconds: 4});
     const stat = await fs.lstat(wavPath, {bigint: true});

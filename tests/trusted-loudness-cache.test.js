@@ -22,7 +22,7 @@ const {
 const DAC_ID = 'wasapi:{0.0.0.00000000}.{pr3-dac}';
 
 async function tempDir(t, prefix = 'still-trusted-cache-') {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  const dir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), prefix));
   const closers = [];
   t.after(async () => {
     dirCleanup.delete(dir);

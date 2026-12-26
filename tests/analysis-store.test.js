@@ -13,7 +13,7 @@ const {emptyQuality} = require('../src/main/quality-query');
 const {SMOKE_READ_CHANNELS} = require('../src/main/smoke');
 
 async function directory(t) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'still-quality-'));
+  const dir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'still-quality-'));
   const cleanup = [];
   t.after(async () => {
     for (const close of cleanup) await close();

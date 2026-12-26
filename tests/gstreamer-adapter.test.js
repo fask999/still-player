@@ -111,7 +111,7 @@ function ownedChild({deviceRows = [defaultOutput, dac], capabilities, onCommand,
 }
 
 async function fixture(t, config = {}) {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'still-gstreamer-adapter-'));
+  const dataDir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'still-gstreamer-adapter-'));
   const {native = ownedChild(), ...options} = config;
   const services = [];
   const create = (more = {}) => {

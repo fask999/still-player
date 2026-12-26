@@ -13,7 +13,7 @@ const {createHandlers} = require('../src/main/ipc-handlers');
 const {SMOKE_READ_CHANNELS} = require('../src/main/smoke');
 
 async function fixture(t, persistUIState = true) {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'still-resume-'));
+  const dataDir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'still-resume-'));
   t.after(() => fs.rm(dataDir, {recursive: true, force: true}));
   const track = {id: 'track_1', path: path.join(dataDir, 'record.cue'), subsong: 1, title: 'Title', artist: 'Artist',
     album: 'Album', coverUrl: 'still-cover://art/test.png', duration: 90};

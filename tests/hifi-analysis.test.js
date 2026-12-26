@@ -26,7 +26,7 @@ const localHelper = helper || ['still-gstreamer.exe', 'win32-x64/still-gstreamer
   .map(name => path.join(appRoot, 'native/gstreamer/bin', name)).find(file => fs.existsSync(file));
 const localNative = (name, fn) => test(name, {timeout: 90000,
   skip: !(localHelper && fs.existsSync(localHelper) && fs.existsSync(localRuntime)) && 'Local GStreamer helper and runtime required'}, async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'still-local-analysis-'));
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'still-local-analysis-'));
   t.after(() => fs.rmSync(dir, {recursive: true, force: true, maxRetries: 4}));
   const {runtimeEnvironment} = require('../src/main/gstreamer-runtime').gstreamerRuntime({appRoot, dataDir: dir,
     env: {...process.env, STILL_GSTREAMER_ROOT: localRuntime}});
@@ -38,7 +38,7 @@ const near = (actual, expected, tolerance) => assert.ok(
 );
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const root = helper && runtime && corpus && gstLaunch ?
-  fs.mkdtempSync(path.join(evidenceRoot || os.tmpdir(), 'still-hifi-analysis-')) : null;
+  fs.mkdtempSync(path.join(evidenceRoot || fs.realpathSync.native(os.tmpdir()), 'still-hifi-analysis-')) : null;
 const evidence = {};
 const reader = createMediaFileReader();
 let manifest, hifi, gstEnv;

@@ -102,7 +102,7 @@ async function rendererBridge(handlers) {
 }
 
 async function app(t, protocol = protocolFixture()) {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'still-hifi-app-test-'));
+  const dataDir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'still-hifi-app-test-'));
   const tracks = [44100, 48000].map(sampleRate => ({id: String(sampleRate), title: String(sampleRate), sampleRate,
     path: path.join(dataDir, `${sampleRate}.wav`), subsong: 0}));
   const close = [];
@@ -298,7 +298,7 @@ const fileUri = file => encode(pathToFileURL(file).href);
 async function nativeCapture(t, title) {
   assert.ok(path.isAbsolute(executable), 'STILL_HIFI_P0_NATIVE is an absolute helper path');
   if (evidence) assert.ok(path.isAbsolute(evidence), 'STILL_HIFI_P0_EVIDENCE is an absolute directory');
-  const dir = await fs.mkdtemp(path.join(evidence || os.tmpdir(), `still-hifi-${title}-`));
+  const dir = await fs.mkdtemp(path.join(evidence || await fs.realpath(os.tmpdir()), `still-hifi-${title}-`));
   const capture = path.join(dir, 'audio.pcm');
   const records = [], commands = [];
   let stderr = '', id = 0, localError, exit;
@@ -499,7 +499,7 @@ test('normal library IPC drives both mixed-rate EOS reopens through the offline 
       path: path.join(path.dirname(corpusPath), manifest.files[id].path), title: id, subsong: 0}));
     for (const order of [files, files.slice().reverse()]) {
       await t.test(order.map(file => file.sampleRate).join(' → '), async t => {
-        const dir = await fs.mkdtemp(path.join(evidence || os.tmpdir(), 'still-hifi-ipc-native-'));
+        const dir = await fs.mkdtemp(path.join(evidence || await fs.realpath(os.tmpdir()), 'still-hifi-ipc-native-'));
         const target = path.join(dir, 'playing.pcm');
         const stdout = [], captures = [];
         let captureError, stderr = '';

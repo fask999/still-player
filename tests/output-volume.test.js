@@ -11,7 +11,7 @@ const {createSettingsService} = require('../src/main/settings');
 const {createHandlers} = require('../src/main/ipc-handlers');
 
 async function directory(t) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'still-gain-'));
+  const dir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'still-gain-'));
   t.after(() => fs.rm(dir, {recursive: true, force: true}));
   return dir;
 }
