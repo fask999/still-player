@@ -22,7 +22,7 @@ trap 'rm -f -- "$temporary"; exit 143' TERM
 
 ${CC:-cc} -O2 -std=gnu11 -Wall -Wextra -Werror $(pkg-config --cflags $packages) \
   "$src/still-gstreamer.c" "$src/still-spectrum.c" "$src/gst-output.c" "$src/gst-media-source.c" \
-  "$src/still-hifi-scan.c" "$src/still-pcm-processing.c" "$src/still-dop-guard.c" "$src/still-ab-loop.c" \
+  "$src/still-hifi-scan.c" "$src/still-pcm-filter.c" "$src/still-pcm-processing.c" "$src/still-dop-guard.c" "$src/still-ab-loop.c" \
   $(pkg-config --libs $packages) -lm -o "$temporary"
 chmod 0755 "$temporary"
 mv -f -- "$temporary" "$output/still-gstreamer"

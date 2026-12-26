@@ -1,5 +1,6 @@
 'use strict';
 
+const {createHash} = require('node:crypto');
 
 const SETTINGS_VERSION = 1;
 const RESAMPLE_QUALITY = 10;
@@ -9,6 +10,9 @@ const MIN_PEAK_DBTP = -20;
 const PEAK_MEASUREMENT_MARGIN_DB = 0.3;
 // PCM v1 must match QUANTIZATION_MARGIN in still-pcm-processing.c.
 const QUANTIZATION_MARGIN = 6 / 128;
+const FILTER_CURVE_ID = 'deemph-44100-minphase-v1';
+const FILTER_DOMAIN = 'filtered-pcm-v2';
+const PEQ_TYPES = new Set(['PK', 'LS', 'HS']);
 const defaultLoudness = Object.freeze({mode: 'off', targetLufs: -18, truePeakDbtp: -1});
 const rateModes = new Set(['off', 'follow', 'fixed']);
 const loudnessModes = new Set(['off', 'track', 'album']);
@@ -21,6 +25,88 @@ const stableDevice = value => typeof value === 'string' && value.startsWith('was
   Buffer.from(value, 'utf8').toString('utf8') === value;
 const amplitude = db => 10 ** (db / 20);
 const decibels = gain => 20 * Math.log10(gain);
+const inactivePeakGuard = () => ({active: false, ceilingDbtp: null, measuredPeakDbtp: null, effectivePeak: null,
+  protectiveGain: null, protectiveGainDb: null, cacheDomain: null});
+function formatWireNumber(value) {
+  if (!Number.isFinite(value) || Object.is(value, -0) || value === 0) return '0';
+  return value.toExponential(16);
+}
+function planDigestHex(prefix) {
+  return createHash('sha256').update(`still-pcm-plan-v2|${prefix}`, 'utf8').digest('hex');
+}
+function interpretFilters(filters, sourceRate, outputRate, channels) {
+  if (filters == null) return {hasFilter: false, deemphasis: 'none', preampDb: 0, peqSpec: '0', bands: []};
+  if (!record(filters)) return {hasFilter: true, errorCode: 'PCM_INVALID_PLAN'};
+  const deemphasis = filters.deemphasis ?? 'none';
+  if (deemphasis !== 'none' && deemphasis !== FILTER_CURVE_ID) return {hasFilter: true, errorCode: 'PCM_INVALID_PLAN'};
+  if (deemphasis !== 'none' && (sourceRate !== 44100 || (channels != null && channels !== 2)))
+    return {hasFilter: true, errorCode: 'PCM_INVALID_PLAN'};
+  const peq = filters.peq ?? null;
+  if (peq == null)
+    return {hasFilter: deemphasis !== 'none', deemphasis, preampDb: 0, peqSpec: '0', bands: []};
+  const fcMax = Math.min(20000, 0.45 * outputRate);
+  if (!record(peq) || !bounded(peq.preampDb, -24, 0) || !Array.isArray(peq.bands) ||
+      peq.bands.length < 1 || peq.bands.length > 10 || !Number.isFinite(outputRate))
+    return {hasFilter: true, errorCode: 'PCM_INVALID_PLAN'};
+  const bands = [];
+  for (const band of peq.bands) {
+    if (!record(band) || !PEQ_TYPES.has(band.type) || !bounded(band.fc, 20, fcMax) ||
+        !bounded(band.gainDb, -12, 12) || !bounded(band.q, 0.25, 10))
+      return {hasFilter: true, errorCode: 'PCM_INVALID_PLAN'};
+    bands.push({type: band.type, fc: band.fc, gainDb: band.gainDb, q: band.q});
+  }
+  return {hasFilter: true, deemphasis, preampDb: peq.preampDb, bands,
+    peqSpec: bands.map(band => [band.type, band.fc, band.gainDb, band.q].join(',')).join(';')};
+}
+function readLinearPeak(measurement) {
+  if (!measurement) return {missing: true};
+  if (!record(measurement)) return {illegal: true};
+  if (measurement.cacheDomain != null && measurement.cacheDomain !== FILTER_DOMAIN) return {illegal: true};
+  if (typeof measurement.measurement?.profile === 'string' && measurement.measurement.profile.startsWith('gst-pcm-v1'))
+    return {illegal: true};
+  const hasEffective = Object.hasOwn(measurement, 'effectiveTruePeak') && measurement.effectiveTruePeak !== undefined;
+  const hasTrue = Object.hasOwn(measurement, 'truePeak') && measurement.truePeak !== undefined;
+  const hasSample = Object.hasOwn(measurement, 'samplePeak') && measurement.samplePeak !== undefined;
+  const hasBoundary = Object.hasOwn(measurement, 'boundaryPeakBound') && measurement.boundaryPeakBound !== undefined;
+  if (hasEffective && (!Number.isFinite(measurement.effectiveTruePeak) || measurement.effectiveTruePeak < 0 || measurement.effectiveTruePeak > 1e6))
+    return {illegal: true};
+  if (hasTrue && (!Number.isFinite(measurement.truePeak) || measurement.truePeak < 0 || measurement.truePeak > 1e6))
+    return {illegal: true};
+  if (hasSample && (!Number.isFinite(measurement.samplePeak) || measurement.samplePeak < 0 || measurement.samplePeak > 1e6))
+    return {illegal: true};
+  if (hasBoundary && (!Number.isFinite(measurement.boundaryPeakBound) || measurement.boundaryPeakBound < 0 || measurement.boundaryPeakBound > 1e6))
+    return {illegal: true};
+  if (!hasEffective) return {missing: true};
+  const peak = measurement.effectiveTruePeak;
+  if ((hasTrue && peak + 1e-12 < measurement.truePeak) ||
+      (hasSample && peak + 1e-12 < measurement.samplePeak) ||
+      (hasBoundary && peak + 1e-12 < measurement.boundaryPeakBound))
+    return {illegal: true};
+  if (hasTrue && measurement.truePeak === 0 && peak > 0) return {illegal: true};
+  if (measurement.silent === true || peak === 0) {
+    if (peak !== 0 || (hasTrue && measurement.truePeak !== 0) ||
+        (hasSample && measurement.samplePeak !== 0) || (hasBoundary && measurement.boundaryPeakBound !== 0))
+      return {illegal: true};
+    return {peak: 0, silent: true};
+  }
+  return {peak, silent: false};
+}
+function evaluatePeakGuard({loudnessMode, ceilingDbtp, preampDb, integratedLufs, targetLufs, peak, silent}) {
+  const T = Number.isFinite(ceilingDbtp) ? Math.min(-1, ceilingDbtp) : -1;
+  const A = amplitude(T - PEAK_MEASUREMENT_MARGIN_DB) - QUANTIZATION_MARGIN;
+  if (!(A > 0)) return {errorCode: 'PCM_INVALID_PLAN'};
+  const safePreamp = Number.isFinite(preampDb) ? preampDb : 0;
+  const requestedGainDb = loudnessMode === 'off' ? safePreamp :
+    (Number.isFinite(integratedLufs) && Number.isFinite(targetLufs) ? (targetLufs - integratedLufs) + safePreamp : null);
+  const D = requestedGainDb == null ? null : amplitude(requestedGainDb);
+  if (D == null) return {pending: true, T, A};
+  if (!(D > 0) || !Number.isFinite(D)) return {errorCode: 'PCM_INVALID_PLAN'};
+  if (silent || peak === 0) return {T, A, D, P: 0, totalGain: D, protectiveGain: 1, requestedGainDb};
+  if (!Number.isFinite(peak) || peak <= 0) return {errorCode: 'PCM_INVALID_PLAN'};
+  const ratio = A / peak;
+  const totalGain = Math.min(D, ratio);
+  return {T, A, D, P: peak, totalGain, protectiveGain: D > 0 ? totalGain / D : 1, ratio, requestedGainDb};
+}
 
 function policyError(code, message) {
   return Object.assign(new TypeError(message), {code});
@@ -51,7 +137,9 @@ function normalizePcmPreferences(value) {
       !bounded(loudness.truePeakDbtp, MIN_PEAK_DBTP, 0))
     throw policyError('PCM_INVALID_LOUDNESS', '响度目标或真峰天花板无效。');
   const {mode, targetLufs, truePeakDbtp} = loudness;
-  return {version: SETTINGS_VERSION, rateRules: rules, loudness: {mode, targetLufs, truePeakDbtp}};
+  const normalized = {version: SETTINGS_VERSION, rateRules: rules, loudness: {mode, targetLufs, truePeakDbtp}};
+  if (record(value.filters)) normalized.filters = value.filters;
+  return normalized;
 }
 
 function pcmMeasurementProfile(rate) {
@@ -108,12 +196,15 @@ function projectPcmMeasurement({mode, analysis, segment, sourceRate, profile, so
 }
 
 function resolvePcmPolicy({preferences, deviceId, sourceRate, transport = 'pcm', endpoint,
-  measurement, sourceKey, albumKey} = {}) {
+  measurement, sourceKey, albumKey, filters, channels} = {}) {
   const rate = {status: 'follow-source', sourceRate: validRate(sourceRate) ? sourceRate : null,
     targetRate: null, quality: null};
   let loudness = {mode: 'off', status: 'off', gain: 1, gainDb: 0, peakProtection: 'off'};
+  let hasFilter = false, needsPeakEvidence = false, hasAppliedProcessing = false, filter = null;
+  let peakGuard = inactivePeakGuard();
+  const flags = () => ({hasFilter, needsPeakEvidence, hasAppliedProcessing, peakGuard, filter});
   const base = {deviceId, rate, loudness, active: false, measurementProfile: null};
-  const unable = (status, errorCode = null) => ({...base, loudness, status, errorCode});
+  const unable = (status, errorCode = null) => ({...base, loudness, status, errorCode, ...flags()});
   if (transport === 'dsd' || transport === 'dop') return unable('not-pcm');
   if (transport !== 'pcm') return unable('invalid', 'PCM_INVALID_TRANSPORT');
   let settings;
@@ -148,7 +239,43 @@ function resolvePcmPolicy({preferences, deviceId, sourceRate, transport = 'pcm',
       rate.quality = RESAMPLE_QUALITY;
     }
   }
-  const profile = pcmMeasurementProfile(rate.targetRate ?? sourceRate);
+  const outputRate = rate.targetRate ?? sourceRate;
+  const interpreted = interpretFilters(filters, sourceRate, outputRate, channels);
+  const profile = interpreted.hasFilter ? `${FILTER_DOMAIN}:${outputRate}` : pcmMeasurementProfile(outputRate);
+  if (interpreted.errorCode) {
+    hasFilter = true;
+    needsPeakEvidence = true;
+    return unable('invalid', interpreted.errorCode);
+  }
+  if (interpreted.hasFilter) {
+    hasFilter = true;
+    needsPeakEvidence = true;
+    filter = {deemphasis: interpreted.deemphasis, preampDb: interpreted.preampDb, peqSpec: interpreted.peqSpec,
+      bands: interpreted.bands};
+    const linear = readLinearPeak(measurement);
+    const loudnessReady = mode === 'off' || (bounded(measurement?.integratedLufs, -100, 120) &&
+      measurement?.scope === mode);
+    if (linear.missing || (mode !== 'off' && !loudnessReady))
+      return {...base, loudness, active: false, measurementProfile: profile, status: 'pending-measurement',
+        errorCode: null, ...flags()};
+    if (linear.illegal) return unable('invalid', 'PCM_INVALID_PLAN');
+    const guarded = evaluatePeakGuard({loudnessMode: mode, ceilingDbtp: truePeakDbtp, preampDb: interpreted.preampDb,
+      integratedLufs: measurement?.integratedLufs, targetLufs, peak: linear.peak, silent: linear.silent});
+    if (guarded.errorCode) return unable('invalid', guarded.errorCode);
+    if (guarded.pending)
+      return {...base, loudness, active: false, measurementProfile: profile, status: 'pending-measurement',
+        errorCode: null, ...flags()};
+    const protectiveGainDb = guarded.P > 0 ? decibels(guarded.totalGain) - decibels(guarded.D) : 0;
+    peakGuard = {active: true, ceilingDbtp: guarded.T, measuredPeakDbtp: guarded.P > 0 ? decibels(guarded.P) : 'silent',
+      effectivePeak: guarded.P, protectiveGain: guarded.totalGain, protectiveGainDb, cacheDomain: FILTER_DOMAIN};
+    hasAppliedProcessing = true;
+    loudness = {...loudness, status: mode === 'off' ? 'off' : 'planned', gain: guarded.totalGain,
+      gainDb: decibels(guarded.totalGain), peakProtection: guarded.totalGain < guarded.D ? 'gain-limited' : 'headroom-reserved',
+      ...(mode !== 'off' ? {integratedLufs: measurement.integratedLufs, inputTruePeakDbtp: decibels(Math.max(guarded.P, 1e-12)),
+        requestedGainDb: guarded.requestedGainDb, truePeakDbtp} : {})};
+    return {...base, loudness, active: true, measurementProfile: profile, status: 'planned', errorCode: null,
+      totalGain: guarded.totalGain, ...flags()};
+  }
   const expectedKey = mode === 'album' ? albumKey : sourceKey;
   const hasEvidence = mode !== 'off' && validKey(expectedKey) && validKey(sourceKey) &&
     measurement?.scope === mode && measurement.key === expectedKey && measurement.sourceKey === sourceKey &&
@@ -165,11 +292,33 @@ function resolvePcmPolicy({preferences, deviceId, sourceRate, transport = 'pcm',
   }
   const active = rate.quality !== null || hasEvidence;
   return {...base, loudness, active, measurementProfile: profile,
-    status: active ? 'planned' : mode === 'off' ? 'bypass' : 'pending-measurement', errorCode: null};
+    status: active ? 'planned' : mode === 'off' ? 'bypass' : 'pending-measurement', errorCode: null, ...flags()};
+}
+
+function encodePlanV2(plan) {
+  const outputRate = plan.rate.quality !== null ? plan.rate.targetRate : plan.rate.sourceRate;
+  const silent = plan.peakGuard?.measuredPeakDbtp === 'silent' || plan.peakGuard?.effectivePeak === 0;
+  let gain = plan.totalGain;
+  let gainText = formatWireNumber(gain);
+  const measuredText = silent ? 'silent' : formatWireNumber(plan.peakGuard.measuredPeakDbtp);
+  const ceilingText = formatWireNumber(plan.peakGuard.ceilingDbtp);
+  if (!silent) {
+    const limit = amplitude(plan.peakGuard.ceilingDbtp - PEAK_MEASUREMENT_MARGIN_DB) - QUANTIZATION_MARGIN;
+    if (amplitude(Number(measuredText)) * Number(gainText) > limit * (1 + 1e-12)) {
+      gain *= 1 - 1e-9;
+      gainText = formatWireNumber(gain);
+    }
+  }
+  const parts = ['2', Buffer.from(plan.deviceId, 'utf8').toString('base64'), String(plan.rate.sourceRate),
+    String(outputRate), plan.filter.deemphasis, plan.filter.peqSpec, formatWireNumber(plan.filter.preampDb),
+    plan.loudness.mode === 'track' || plan.loudness.mode === 'album' ? plan.loudness.mode : 'off',
+    gainText, ceilingText, measuredText];
+  return parts.concat(planDigestHex(parts.join('|'))).join('|');
 }
 
 function encodePcmPlan(plan) {
   if (!plan?.active) return null;
+  if (plan.hasFilter) return plan.hasAppliedProcessing ? encodePlanV2(plan) : null;
   const loudness = plan.loudness.status === 'planned' ? plan.loudness : null;
   return [1, Buffer.from(plan.deviceId, 'utf8').toString('base64'), plan.rate.sourceRate,
     plan.rate.quality === null ? 0 : plan.rate.targetRate, loudness?.mode ?? 'off',
@@ -177,6 +326,8 @@ function encodePcmPlan(plan) {
 }
 
 function pcmPlansCanContinue(current, next) {
+  if (current?.hasFilter || next?.hasFilter || current?.hasAppliedProcessing || next?.hasAppliedProcessing)
+    return false;
   // A segmented pipeline shares the resampler history and measurement boundary.
   // Only unprocessed routes can use P0 continuation today.
   return !!current && !!next && !current.active && !next.active && !current.errorCode && !next.errorCode &&
@@ -211,5 +362,7 @@ function hasCrossBoundaryPeakEvidence({pcmPolicy, segments, sourceRate, sourceLa
   return true;
 }
 
-module.exports = {MIN_TARGET_LUFS, MAX_TARGET_LUFS, MIN_PEAK_DBTP, normalizePcmPreferences, pcmMeasurementProfile,
-  projectPcmMeasurement, resolvePcmPolicy, encodePcmPlan, pcmPlansCanContinue, hasCrossBoundaryPeakEvidence};
+module.exports = {MIN_TARGET_LUFS, MAX_TARGET_LUFS, MIN_PEAK_DBTP, FILTER_CURVE_ID, FILTER_DOMAIN,
+  QUANTIZATION_MARGIN, PEAK_MEASUREMENT_MARGIN_DB, normalizePcmPreferences, pcmMeasurementProfile,
+  projectPcmMeasurement, resolvePcmPolicy, encodePcmPlan, pcmPlansCanContinue, hasCrossBoundaryPeakEvidence,
+  interpretFilters, evaluatePeakGuard, planDigestHex, formatWireNumber};
