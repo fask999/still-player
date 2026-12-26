@@ -1,5 +1,15 @@
 # STILL 公开安装版
 
+## 1.4.0 Windows x64 候选版
+
+本地候选安装包为 `STILL-1.4.0-Setup-x64.exe`，未签名。请先用 `SHA256SUMS-1.4.0.txt` 核对文件。包内自带 Electron 和 GStreamer 播放内核，无需另装 Node.js、foobar2000 或 WebView2。播放设置见[本地播放指南](gstreamer-playback.md)。
+
+试用前退出播放器，备份 `%LOCALAPPDATA%\STILL` 或自定义的数据目录。首次可写启动会升级数据格式。若已有旧版注册，请先通过正常卸载流程保留数据，再选择空的专用目录安装。回退时请先保存升级后的数据，使用旧版程序和升级前的数据副本。
+
+## 旧版 Windows 安装包存档
+
+以下内容记录旧版 foobar2000 和 Apple Music 架构，仅供维护历史安装包时查阅。
+
 本安装包面向 Windows 10 或更新版本的 x64 系统，为当前 Windows 用户安装 STILL。程序默认安装到 `%LOCALAPPDATA%\Programs\STILL`，可在安装器中选择其他专用本地目录。库、偏好、Apple 登录状态和专属播放内核始终位于独立的 `%LOCALAPPDATA%\STILL`，不随程序目录改变。导入音乐不会移动或复制原音频。
 
 本发布中的原生辅助程序统一要求系统具备 **.NET Framework 4.8 或更新版本**，运行已打包的 STILL 无需安装 Node.js、开发 SDK 或既有 foobar2000。Apple Music 功能另需系统提供 **Microsoft Edge WebView2 Runtime**；随包的 WebView2 SDK DLL 提供宿主接口，并不包含浏览器运行时。参见 Microsoft 的[支持环境说明](https://learn.microsoft.com/en-us/microsoft-edge/webview2/#supported-programming-environments-and-devices)和[Runtime 分发说明](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution)。

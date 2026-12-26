@@ -3,7 +3,7 @@
 STILL · 静室是一款面向 **Windows x64** 与 **Ubuntu x64** 的独立本地 Hi-Fi 桌面音乐播放器。基于原生 **GStreamer** 播放与离线分析引擎，配合 **Acoustic Gallery 2.0** 界面，在安静克制的唱片库、可视化信号路径与音频实验室之间专注本地无损聆听。
 
 > **当前发布概览**
-> - **当前源码：1.3.0**。新增发行版本分组、成色筛查、M3U8 播单、分设备音量保护、续听与定点停播，Windows 支持系统托盘和 WASAPI 独占输出健康监测。详见[更新日志](CHANGELOG.md)。
+> - **当前源码为 1.4.0 候选版**，新增曲库搬家重联、目录值守、作品分组、ABX 对齐、时频图与报告导出、可信响度缓存和听音室 A-B 循环。详见[更新日志](CHANGELOG.md)。Windows 独占输出下的 DSP 连续播放和 A-B 循环仍待实机验收。
 > - **历史预发布**：[`installers-1.1.3-preview.3`](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.3) — **STILL 1.1.3（Acoustic Gallery 2.0 + GStreamer 原生 Hi-Fi 引擎 + 真 20Hz 实时频谱）**，提供 Windows x64 与 Ubuntu x64 安装包。
 > - **历史稳定版（旧架构）**：[`v1.1.2`](https://github.com/fask999/still-player/releases/tag/v1.1.2) — 旧版 Windows（foobar2000 + Apple Music）发布包。
 
@@ -15,7 +15,9 @@ STILL · 静室是一款面向 **Windows x64** 与 **Ubuntu x64** 的独立本�
 
 ## 下载与安装
 
-Windows x64 正式版安装包名为 `STILL-1.3.0-Setup-x64.exe`，校验文件为 `SHA256SUMS-1.3.0.txt`。请在 [Releases](https://github.com/fask999/still-player/releases) 核对版本和附件。下方 Ubuntu 安装说明对应 [1.1.3 预发布版](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.3)。
+以下 Windows 安装说明对应 1.3.0 正式版，校验文件为 `SHA256SUMS-1.3.0.txt`。请在 [Releases](https://github.com/fask999/still-player/releases) 核对版本和附件。下方 Ubuntu 安装说明对应 [1.1.3 预发布版](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.3)。
+
+试用 1.4.0 前请退出播放器并备份数据目录。首次可写启动会迁移曲库和分析数据库。需要回退时请恢复旧版数据副本，避免用旧程序写入升级后的曲库。
 
 ### Windows x64（Windows 10 / 11）
 
@@ -59,7 +61,7 @@ Windows x64 正式版安装包名为 `STILL-1.3.0-Setup-x64.exe`，校验文件�
 
 ## 源码与开发
 
-本分支保存 STILL 1.3.0 源码。1.1.3 预发布安装包对应的源码见 [`244f7c06b1b38986c4ba5b5a534137d6837337e4`](https://github.com/fask999/still-player/commit/244f7c06b1b38986c4ba5b5a534137d6837337e4)。
+本分支保存 STILL 1.4.0 候选版源码。1.1.3 预发布安装包对应的源码见 [`244f7c06b1b38986c4ba5b5a534137d6837337e4`](https://github.com/fask999/still-player/commit/244f7c06b1b38986c4ba5b5a534137d6837337e4)。
 
 现有安装包的下载、校验值和源码出处以各自发布页为准。此分支的变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 
