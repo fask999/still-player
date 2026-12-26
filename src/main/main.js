@@ -5,7 +5,7 @@ const {pathToFileURL} = require('node:url');
 const {randomUUID} = require('node:crypto');
 const {isDeepStrictEqual} = require('node:util');
 const {createHandlers, resolveHifiAlbum, createLibraryView, refreshLibraryView, invokeSafely, mapPlayer, mapQueue, safeCoverPath, windowSize, validateDiagnosticLayout, registerApplicationSchemes, createLyricsTrackResolver, isTrustedApplicationSender, commandAvailability} = require('./ipc-handlers');
-const {withSmokeLyricsFixture, SMOKE_READ_CHANNELS, validateSmokePlan, runDesktopSmoke} = require('./smoke');
+const {withSmokeLyricsFixture, SMOKE_READ_CHANNELS, validateSmokePlan, runDesktopSmoke, smokeWindowOptions} = require('./smoke');
 const {isApprovedPublicRequest, createPublicFetchService} = require('./public-fetch');
 const {createRuntimeLog, installRuntimeFailureHandlers, safeRuntimeErrorCode} = require('./runtime-log');
 const {createRuntimePoll, comparablePlayer, comparableSources} = require('./runtime-poll');
@@ -115,6 +115,7 @@ async function publishMigratedBookmark({persistUIState, smokeMode, resumeBookmar
 }
 
 async function run({runtimeBoundary} = {}) {
+  const smokeMode = process.env.STILL_SMOKE_TEST === '1';
   // Install synchronously before Electron import, filesystem IO or any await.
   let runtimeApp = null, mainWindow, desktop, settings, coordinator, pollController, local, cancelCoverCollection = () => {};
   let reportService, cancelHifi, abxPreview, suspension;
@@ -140,7 +141,7 @@ async function run({runtimeBoundary} = {}) {
     runtimeLog.record('startup-failed', {level: 'error', code: safeRuntimeErrorCode(error)});
     caughtFailureWork = (async () => {
       const outcome = await settleWithin(Promise.resolve().then(caughtCleanup), 10000);
-      if ((outcome.settled && !Object.hasOwn(outcome, 'error')) || !mainWindow) {
+      if (smokeMode || (outcome.settled && !Object.hasOwn(outcome, 'error')) || !mainWindow) {
         failures.dispose();
         runtimeApp ? runtimeApp.exit(1) : process.exit(1);
         return;
@@ -171,7 +172,6 @@ async function run({runtimeBoundary} = {}) {
       localAppData: process.env.LOCALAPPDATA, dataOverride: process.env.STILL_DATA_DIR}) : null;
   }
   const dataDir = appDataDirectory({publicDataDir: publicPaths?.dataDir, runtimeRoot});
-  const smokeMode = process.env.STILL_SMOKE_TEST === '1';
   if (smokeMode) {
     const normalDir = appDataDirectory({runtimeRoot, env: {...process.env, STILL_DATA_DIR: ''},
       publicDataDir: publicInstallation ? path.join(process.env.LOCALAPPDATA, 'STILL') : undefined});
@@ -217,7 +217,7 @@ async function run({runtimeBoundary} = {}) {
     }
     mainWindow.webContents.send(name, value);
   };
-  app.on('second-instance', () => { if (mainWindow && !mainWindow.isDestroyed()) { if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.show(); mainWindow.focus(); } });
+  if (!smokeMode) app.on('second-instance', () => { if (mainWindow && !mainWindow.isDestroyed()) { if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.show(); mainWindow.focus(); } });
   app.on('window-all-closed', () => app.quit());
   await app.whenReady(); assertActive();
   let closeOnlineArtwork = async () => {}, closeMetadataCovers = async () => {};
@@ -424,11 +424,12 @@ async function run({runtimeBoundary} = {}) {
     } catch {return new Response('Cover unavailable', {status: 404});}
   });
   Menu.setApplicationMenu(null);
-  const placement = desktopWindowOptions({settings: settings.get(), screen});
-  mainWindow = new BrowserWindow({...placement.options, show: false, title: 'STILL · 静室', backgroundColor: '#0b0c0f', autoHideMenuBar: true,
+  const windowOptions = smokeMode ? smokeWindowOptions(screen) : desktopWindowOptions({settings: settings.get(), screen}).options;
+  mainWindow = new BrowserWindow({...windowOptions, show: false, title: 'STILL · 静室', backgroundColor: '#0b0c0f', autoHideMenuBar: true,
     ...(process.platform === 'win32' ? {titleBarStyle: 'hidden', titleBarOverlay: {color: '#0b0c0f00', symbolColor: '#d8dce6', height: 34}} : {}),
-    webPreferences: {preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, autoplayPolicy: 'user-gesture-required'}});
-  mainWindow.once('ready-to-show', () => {if (!mainWindow.isDestroyed()) mainWindow.show();});
+    webPreferences: {preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true,
+      backgroundThrottling: !smokeMode, autoplayPolicy: 'user-gesture-required'}});
+  if (!smokeMode) mainWindow.once('ready-to-show', () => {if (!mainWindow.isDestroyed()) mainWindow.show();});
   mainWindow.on('close', event => {
     if (shutdownComplete) return;
     event.preventDefault();
@@ -617,7 +618,7 @@ async function run({runtimeBoundary} = {}) {
   });
   const startup = await revealBeforeBackend({openWindow: async () => {
     await mainWindow.loadFile(rendererFile);
-    if (!mainWindow.isDestroyed()) mainWindow.show();
+    if (!smokeMode && !mainWindow.isDestroyed()) mainWindow.show();
   }, initialize: () => !smokeMode && !shuttingDown ? local.initialize() : null});
   startup.completion.catch(error => {
     runtimeLog.record('service-unavailable', {code: safeRuntimeErrorCode(error)});

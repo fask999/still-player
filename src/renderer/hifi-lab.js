@@ -562,7 +562,8 @@
     }
 
     async function syncAbxState() {
-      if (abxStarting || abxBusy) return;
+      // Read-only desktop smoke has no preview engine or ABX IPC permission.
+      if (app.state.capabilities?.persistUIState === false || abxStarting || abxBusy) return;
       const current = await invoke('hifi:abxState', {}, {quiet: true});
       if (!current || abxStarting || abxBusy) return;
       const wasLocked = isAbxLocked();
@@ -1920,7 +1921,7 @@
       abxDisposed = true;
       unmount();
       analysisRevision++;
-      void invoke('hifi:cancelAnalysis', {}, {quiet: true});
+      if (app.state.capabilities?.persistUIState !== false) void invoke('hifi:cancelAnalysis', {}, {quiet: true});
       if (abx?.sessionId && !['finished', 'failed', 'idle', 'aborted'].includes(abx.status)) {
         void invoke('hifi:abxCancel', {sessionId: abx.sessionId}, {quiet: true});
       }

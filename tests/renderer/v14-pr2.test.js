@@ -1102,6 +1102,17 @@ test('v14-pr2-report-export: exports md/json with measurementRef, handles saved/
   }
 });
 
+test('opening and leaving the lab in desktop smoke sends no restricted analysis or preview IPC', async t => {
+  const h = await bootRenderer(t, {capabilitiesOverrides: {persistUIState: false}});
+  h.runtime.app.setView('lab');
+  await flush(6);
+  assert.equal(h.$('hifiLabView').hidden, false);
+  assert.ok(h.ipcCalls.some(([channel]) => channel === 'audio:outputs'));
+  h.runtime.app.setView('albums');
+  await flush(6);
+  assert.deepEqual(h.ipcCalls.filter(([channel]) => channel.startsWith('hifi:')), []);
+});
+
 test('v14-pr2-budgets: app.js < 3400 lines, CSS <= 92928B, room.css:818 uses --hifi-warn, and zero new renderer source files', () => {
   const appSource = fs.readFileSync(path.join(RENDERER_DIR, 'app.js'), 'utf8');
   assert.ok(appSource.split('\n').length < 3400, `app.js split lines exceeded 3400: ${appSource.split('\n').length}`);

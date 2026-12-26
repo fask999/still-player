@@ -2,6 +2,34 @@
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const {record, string, numeric} = require('./ipc-handlers');
+
+// Never inherit the user's saved placement or resize a native window across displays.
+function smokeWindowOptions(screen) {
+  const primary = screen.getPrimaryDisplay();
+  const {x, y, width, height} = primary.bounds;
+  const secondary = screen.getAllDisplays().find(({id, workArea: area}) =>
+    id !== primary.id && area.width >= 360 && area.height >= 400 &&
+    (area.x >= x + width || area.y >= y + height || area.x + area.width <= x || area.y + area.height <= y));
+  if (!secondary) throw new Error('Desktop smoke requires a separate secondary display');
+  const area = secondary.workArea;
+  const w = Math.min(1100, Math.max(360, area.width - 32));
+  const h = Math.min(760, Math.max(400, area.height - 32));
+  return {x: area.x + Math.floor((area.width - w) / 2), y: area.y + Math.floor((area.height - h) / 2),
+    width: w, height: h, minWidth: Math.min(w, 480), minHeight: Math.min(h, 680),
+    show: false, focusable: false, skipTaskbar: true};
+}
+
+function setSmokeViewport(mainWindow, step, minimum) {
+  const width = step.allowBelowMinimum ? step.width : Math.max(step.width, minimum[0]);
+  const height = step.allowBelowMinimum ? step.height : Math.max(step.height, minimum[1]);
+  const [availableWidth, availableHeight] = mainWindow.getContentSize();
+  mainWindow.webContents.enableDeviceEmulation({
+    screenPosition: 'desktop', screenSize: {width, height}, viewPosition: {x: 0, y: 0},
+    deviceScaleFactor: 0, viewSize: {width, height}, scale: Math.min(1, availableWidth / width, availableHeight / height)
+  });
+  return {width, height};
+}
+
 function withSmokeLyricsFixture(handlers, {enabled, smokeMode, track} = {}) {
   if (!enabled) return handlers;
   if (!smokeMode) throw new Error('The lyric UI fixture is allowed only in read-only desktop smoke');
@@ -103,9 +131,14 @@ async function runDesktopSmoke({mainWindow, dataDir, version, getState, getActua
         const rect = row.getBoundingClientRect(); return {top:rect.top,bottom:rect.bottom,left:rect.left,width:rect.width,height:rect.height};
       }).filter(rect => clip && rect.width > 0 && rect.top >= Math.max(clip.top,0) && rect.bottom <= Math.min(clip.bottom,innerHeight));
       const play = document.querySelector('.detail-play'), playRect = play?.getBoundingClientRect();
+      const actions = document.getElementById('localTopActions')?.getBoundingClientRect();
+      const navigationOverlap = Boolean(actions?.width && [...document.querySelectorAll('#localNavigation .nav-item')].some(button => {
+        const r = button.getBoundingClientRect();
+        return r.width > 0 && r.left < actions.right && r.right > actions.left && r.top < actions.bottom && r.bottom > actions.top;
+      }));
       const detailPlay = playRect ? {disabled:play.disabled,top:playRect.top,bottom:playRect.bottom,height:playRect.height,
         visible:playRect.width>0 && playRect.top>=Math.max(clip?.top||0,0) && playRect.bottom<=Math.min(clip?.bottom||innerHeight,innerHeight)} : null;
-      return {view:window.StillApp?.state.view,immersive:window.StillApp?.state.immersive,
+      return {view:window.StillApp?.state.view,immersive:window.StillApp?.state.immersive,navigationOverlap,
       browseSource:window.StillApp?.state.browseSource,heading:document.querySelector('#pageTitle')?.textContent,
       dialog:document.querySelector('dialog[open] h2')?.textContent || null,width:innerWidth,height:innerHeight,devicePixelRatio,
       visibleTrackRows:visibleTrackRowRects.length,fullyVisibleRowCount:visibleTrackRowRects.length,visibleTrackRowRects,detailPlay,horizontalOverflow:document.documentElement.scrollWidth > innerWidth};
@@ -126,14 +159,23 @@ async function runDesktopSmoke({mainWindow, dataDir, version, getState, getActua
     })()`);
     if (report.bridge.nodeExposed || !report.bridge.bridgeReady) throw new Error('Renderer isolation or preload bridge failed');
     await capture('00-startup');
+    // The native title-bar rectangle stays fixed during viewport emulation.
+    // Keep the measured width of the system buttons, not the native window width.
+    report.titlebarInset = await execute(`(() => {
+      const rect = navigator.windowControlsOverlay?.getTitlebarAreaRect();
+      if (!rect?.width) return null;
+      const inset = Math.max(0, innerWidth - rect.right);
+      document.documentElement.style.setProperty('--titlebar-inset-right', inset + 'px');
+      return inset;
+    })()`);
     for (const step of validateSmokePlan(plan)) {
       if (step.action === 'wait') await pause(step.ms);
       else if (step.action === 'resize') {
-        if (step.allowBelowMinimum) {
-          mainWindow.setMinimumSize(Math.min(productMinimumWindow[0], step.width), Math.min(productMinimumWindow[1], step.height));
-          report.forcedBelowProductMinimum = step.width < productMinimumWindow[0] || step.height < productMinimumWindow[1];
-        }
-        mainWindow.setSize(step.width, step.height); await pause(150);
+        const {width, height} = setSmokeViewport(mainWindow, step, productMinimumWindow);
+        if (width < productMinimumWindow[0] || height < productMinimumWindow[1]) report.forcedBelowProductMinimum = true;
+        await pause(150);
+        const viewport = await execute('({width: innerWidth, height: innerHeight})');
+        if (viewport.width !== width || viewport.height !== height) throw new Error('Smoke viewport size mismatch');
       }
       else if (step.action === 'screenshot') await capture(step.name);
       else {
@@ -165,7 +207,8 @@ async function runDesktopSmoke({mainWindow, dataDir, version, getState, getActua
     if (getActualState) report.actualPlayer = await getActualState();
     await capture('desktop-smoke');
     report.diagnostics = readDiagnostics();
-    report.passed = !report.diagnostics.some(item => item.level === 'error') && !report.dom.missingImages.length && !report.screenshots.some(item => item.horizontalOverflow);
+    report.passed = !report.diagnostics.some(item => item.level === 'error') && !report.dom.missingImages.length &&
+      !report.screenshots.some(item => item.horizontalOverflow || item.navigationOverlap) && report.actualPlayer?.state !== 'playing';
   } catch (error) {report.diagnostics = readDiagnostics(); report.error = error.message; report.passed = false; await capture('desktop-smoke-failed').catch(() => {});}
   report.completedAt = new Date().toISOString();
   if (dataDir) await fs.writeFile(path.join(dataDir, 'desktop-smoke.json'), JSON.stringify(report, null, 2));
@@ -173,4 +216,4 @@ async function runDesktopSmoke({mainWindow, dataDir, version, getState, getActua
 }
 
 
-module.exports = {withSmokeLyricsFixture, SMOKE_READ_CHANNELS, validateSmokePlan, runDesktopSmoke};
+module.exports = {withSmokeLyricsFixture, SMOKE_READ_CHANNELS, validateSmokePlan, runDesktopSmoke, smokeWindowOptions, setSmokeViewport};
