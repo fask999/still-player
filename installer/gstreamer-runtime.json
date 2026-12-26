@@ -1145,6 +1145,29 @@
       }
     },
     {
+      "path": "lib/gstreamer-1.0/gstaudiobuffersplit.dll",
+      "component": "gst-plugins-bad",
+      "size": 38912,
+      "source": "sdk",
+      "inputSha256": "fdd0aa4d566fddeeacf6b6308ae0d3956b651978d962d9afd9f790aaf756bcbe",
+      "sha256": "ec040e3add32523871148285ea1d08b79a4ca1d0200795559ff2f8861e1c19c4",
+      "pe": true,
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "glib-2.0-0.dll",
+        "gobject-2.0-0.dll",
+        "gstaudio-1.0-0.dll",
+        "gstbase-1.0-0.dll",
+        "gstreamer-1.0-0.dll",
+        "kernel32.dll",
+        "vcruntime140.dll"
+      ],
+      "plugin": {
+        "name": "audiobuffersplit",
+        "license": "LGPL"
+      }
+    },
+    {
       "path": "lib/gstreamer-1.0/gstaudioconvert.dll",
       "component": "gst-plugins-base",
       "size": 37888,

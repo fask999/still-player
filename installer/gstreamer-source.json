@@ -332,8 +332,8 @@
     },
     {
       "path": "installer/gstreamer-runtime.json",
-      "size": 78084,
-      "sha256": "f5b26dc95d809ce06118674be7fc2b567a81fcc7df2fd7726314aff62c93c833"
+      "size": 78786,
+      "sha256": "9c0319646a7acf339fee0ce960c426137b79dbbbeece17cd3bb87c2d35d9ffcf"
     },
     {
       "path": "native/gstreamer/gst-media-source.c",

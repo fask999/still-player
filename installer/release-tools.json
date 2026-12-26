@@ -4,6 +4,11 @@
   "repositoryId": 1441748249,
   "allowedActors": ["fask999"],
   "candidateWorkflow": ".github/workflows/release-candidate.yml",
+  "upstreamArchive": {
+    "url": "https://github.com/fask999/still-player/releases/download/v1.4.0/STILL-GStreamer-1.28.9-Windows-x64-Source.tar",
+    "bytes": 97556480,
+    "sha256": "86da97397f5bbc6ea0d390584455851b45289dc37cbbae431abbaf116aba372b"
+  },
   "node": {"version": "24.22.1", "url": "https://nodejs.org/dist/v24.22.1/node-v24.22.1-win-x64.zip", "bytes": 37748064, "sha256": "d2046d28c2c3dcd211ac5145c0bf30e2047ef9dfb306693c8c6e2eccd8b95fa5", "prefix": "node-v24.22.1-win-x64/"},
   "electron": {"version": "45.1.0", "url": "https://github.com/electron/electron/releases/download/v45.1.0/electron-v45.1.0-win32-x64.zip", "bytes": 158224448, "sha256": "55eaba17abff7b5bba6c3bbc85068967379024fe742fe9c7fdba9118922ccbe2"},
   "nsis": {"version": "3.13", "url": "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip", "bytes": 2363925, "sha256": "ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8", "prefix": "nsis-3.13/"},
