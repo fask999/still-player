@@ -65,7 +65,7 @@ cl /nologo /c /TC /std:c11 /utf-8 /W4 /WX /O2 /MD /D_CRT_SECURE_NO_WARNINGS %GST
 if errorlevel 1 exit /b 1
 cl /nologo /c /TP /std:c++17 /utf-8 /W4 /WX /O2 /MD /EHsc /D_CRT_SECURE_NO_WARNINGS %GST_INCLUDES% "%STILL_GST_SOURCE_BUILD%\still-dsd-win.cpp"
 if errorlevel 1 exit /b 1
-link /nologo /out:still-gstreamer.exe "/LIBPATH:%STILL_GST_SDK_BUILD%\lib" still-gstreamer.obj still-spectrum.obj gst-output.obj gst-media-source.obj still-hifi-scan.obj still-pcm-processing.obj still-dop-guard.obj still-ab-loop.obj still-dsd-win.obj %GST_LIBS% gstapp-1.0.lib winmm.lib advapi32.lib user32.lib
+link /nologo /out:still-gstreamer.exe /MANIFEST:EMBED "/MANIFESTINPUT:%STILL_GST_SOURCE_BUILD%\still-gstreamer.manifest" "/LIBPATH:%STILL_GST_SDK_BUILD%\lib" still-gstreamer.obj still-spectrum.obj gst-output.obj gst-media-source.obj still-hifi-scan.obj still-pcm-processing.obj still-dop-guard.obj still-ab-loop.obj still-dsd-win.obj %GST_LIBS% gstapp-1.0.lib winmm.lib advapi32.lib user32.lib
 if errorlevel 1 exit /b 1
 if not "%STILL_GST_TEST_HEALTH%"=="1" goto plugin
 cl /nologo /TP /std:c++14 /utf-8 /W4 /WX /O2 /MD /EHsc %GST_INCLUDES% /I%WASAPI2% "%STILL_GST_SOURCE_BUILD%\test-wasapi-health.cpp" /link "/LIBPATH:%STILL_GST_SDK_BUILD%\lib" %GST_LIBS%

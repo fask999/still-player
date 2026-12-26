@@ -8,16 +8,21 @@ const {Script} = require('node:vm');
 const pkg = require('../package.json');
 const lock = require('../package-lock.json');
 const manifest = require('../installer/public-files.json');
+const {stillInputs} = require('../installer/gstreamer-source.json');
 const {assets} = require('../src/main/runtime-assets.json');
 const root = path.resolve(__dirname, '..');
 const files = new Set(manifest.files.map(row => row.path));
 
-function included(file) {
-  assert.ok(files.has(file), 'Missing from public file list: ' + file);
+function sourceFile(file) {
   const full = path.resolve(root, file);
   assert.equal(path.relative(root, fs.realpathSync(full)).split(path.sep).join('/'), file, 'Invalid file path: ' + file);
-  assert.ok(!file.startsWith('../') && fs.lstatSync(full).isFile(), 'Not a regular application file: ' + file);
+  assert.ok(!file.startsWith('../') && fs.lstatSync(full).isFile(), 'Not a regular source file: ' + file);
   return full;
+}
+
+function included(file) {
+  assert.ok(files.has(file), 'Missing from public file list: ' + file);
+  return sourceFile(file);
 }
 
 function verify(file, expected) {
@@ -30,6 +35,16 @@ assert.equal(pkg.version, lock.version);
 assert.equal(pkg.version, lock.packages[''].version);
 assert.equal(manifest.schemaVersion, 1);
 assert.equal(files.size, manifest.files.length, 'Duplicate public files');
+const nativeInputs = new Set(stillInputs.map(item => item.path));
+assert.equal(nativeInputs.size, stillInputs.length, 'Duplicate GStreamer source input');
+for (const name of fs.readdirSync(path.join(root, 'native/gstreamer'))) {
+  if (/\.(?:c|cpp|h|manifest)$/.test(name)) assert.ok(nativeInputs.has('native/gstreamer/' + name), 'Unlisted native source: ' + name);
+}
+for (const item of stillInputs) {
+  const bytes = fs.readFileSync(sourceFile(item.path));
+  assert.equal(bytes.length, item.size, 'Native input size mismatch: ' + item.path);
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), item.sha256, 'Native input mismatch: ' + item.path);
+}
 for (const file of files) included(file);
 for (const item of fs.readdirSync(path.join(root, 'src'), {recursive: true, withFileTypes: true})) {
   if (!item.isFile()) continue;

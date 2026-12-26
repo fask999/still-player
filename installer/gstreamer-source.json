@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
-  "releaseUrl": "https://github.com/fask999/still-player/releases/download/v1.1.3",
+  "releaseUrl": null,
   "archiveName": "STILL-GStreamer-1.28.9-Windows-x64-Source.tar",
   "version": "1.28.9",
   "wasapiCompilation": {
     "buildScript": "scripts/build-gstreamer-windows.ps1",
     "batch": {
       "path": "compile.cmd",
-      "size": 1605,
-      "sha256": "4aa27e16485f9eb3d92e17c4d095fda92df65f9a4cf0e0466dfdcbdda7cfae1f"
+      "size": 2390,
+      "sha256": "c30dc9f81e6dfeb8f067fd022b01c32c7a039cf975d3281a67e3605a894bede1"
     },
     "receipt": "wasapi2-source-build.json",
     "stages": [
@@ -327,8 +327,8 @@
   "stillInputs": [
     {
       "path": "docs/gstreamer-redistribution.md",
-      "size": 6756,
-      "sha256": "ec693a250b0d99e5e0ff445e784bf4f3852ca6ec147c76312f267bba88042f5b"
+      "size": 6115,
+      "sha256": "309affc1697e56c5e43b8238a57efb82bd62c2be94ee934abcd1c7b135e43e3d"
     },
     {
       "path": "installer/gstreamer-runtime.json",
@@ -337,8 +337,8 @@
     },
     {
       "path": "native/gstreamer/gst-media-source.c",
-      "size": 24655,
-      "sha256": "a4a709408186fca2e974519e6c05859d8085dbb07cf7e7cbee9fd5ddd2370a9d"
+      "size": 25353,
+      "sha256": "cc75199364ce7949dbc8484b48b9d18293076ac72e6b695f0a070aa581dae094"
     },
     {
       "path": "native/gstreamer/gst-media-source.h",
@@ -347,13 +347,23 @@
     },
     {
       "path": "native/gstreamer/gst-output.c",
-      "size": 28221,
-      "sha256": "531c6da119994dc97bdbd9fd86d8089e2aefee1607c64f8783534c06f1201a4d"
+      "size": 29071,
+      "sha256": "feca7c70f36b7656cecc0ea8d8245aa265751533226705735e85c0ab7d408a99"
     },
     {
       "path": "native/gstreamer/gst-output.h",
-      "size": 1132,
-      "sha256": "2d554f9dcf11dc440b39ff6dfe7cf13950f319407db95cb450e84903a3c682d5"
+      "size": 1203,
+      "sha256": "f8c1ddb56c55dc29c491b0e58e85750fb80d5d3a34521dea3a118aeee0f94ded"
+    },
+    {
+      "path": "native/gstreamer/still-ab-loop.c",
+      "size": 75042,
+      "sha256": "fdcc20e972d14ffe674c00f7464a662bd2ef60f36805ecaa01bd07dbcb81e4cd"
+    },
+    {
+      "path": "native/gstreamer/still-ab-loop.h",
+      "size": 1847,
+      "sha256": "96e2d979f2c8672ca9d9c49b818f0b3265f06a6edcd62f58d37f387987ee271e"
     },
     {
       "path": "native/gstreamer/still-dop-guard.c",
@@ -367,8 +377,8 @@
     },
     {
       "path": "native/gstreamer/still-dsd-win.cpp",
-      "size": 69293,
-      "sha256": "9a3e7f75cbb198cef2ece70be60d155c45dc80e893805dd335634df9d49fe4b0"
+      "size": 70265,
+      "sha256": "c516e311c63dc6aef802be50b7841e6a6594182ae95026e04f8f99618ada2390"
     },
     {
       "path": "native/gstreamer/still-dsd-win.h",
@@ -377,13 +387,18 @@
     },
     {
       "path": "native/gstreamer/still-gstreamer.c",
-      "size": 141607,
-      "sha256": "e4f19353f0fa573a7fe2170991c6742e0e9b7e9a50b6854b5eec121f3fbc039f"
+      "size": 155265,
+      "sha256": "55816f669f96020dd93ffae05ff12279a063ed96fee10df626e5746b343f9adf"
+    },
+    {
+      "path": "native/gstreamer/still-gstreamer.manifest",
+      "size": 466,
+      "sha256": "5cfdc0410ee3edb84c39dcaf3973695d2f98020189dcd7465bd2ffcdabec9ea4"
     },
     {
       "path": "native/gstreamer/still-hifi-scan.c",
-      "size": 20539,
-      "sha256": "01ff468915553122fccd185c4aead9dfd925913982bacf7c82474f95b6323786"
+      "size": 20601,
+      "sha256": "afadfbacf0c62875ba2c0a8d864acef0340fdd691eae629a846ed9cd8e4ace75"
     },
     {
       "path": "native/gstreamer/still-hifi-scan.h",
@@ -392,13 +407,13 @@
     },
     {
       "path": "native/gstreamer/still-pcm-processing.c",
-      "size": 30307,
-      "sha256": "eed61b3d3da887f6f935ab21f89df4064cb0ec4bd57d8660d43d89d87140fda3"
+      "size": 31302,
+      "sha256": "70d9d935b83448d456bce2a0d7545680047aaeec00cc2cd3d4b4972d34bc497f"
     },
     {
       "path": "native/gstreamer/still-pcm-processing.h",
-      "size": 3051,
-      "sha256": "27c9a6aab4d5a13f98850fea54df7c093829564658786e91c5ac1fb48dc31e5d"
+      "size": 3235,
+      "sha256": "b5f47bac0d527dc66a8e057c74a2e1ca6698c2eee7a0c4d319fded62302cb892"
     },
     {
       "path": "native/gstreamer/still-spectrum.c",
@@ -411,19 +426,19 @@
       "sha256": "8d746652ac82195bff4cafdab7799af3285213235aa63a367b8f9ae03a85ef82"
     },
     {
-      "path": "scripts/build-gstreamer-windows.ps1",
-      "size": 7891,
-      "sha256": "5d199232bb3f3bec5b94f5b69ab620680673cd27766940125133e409a73380ae"
+      "path": "native/gstreamer/test-wasapi-health.cpp",
+      "size": 4213,
+      "sha256": "0505f57483eafbb0e4167133c97eb4d480b913c9ff5321669506e883adfbe453"
     },
     {
-      "path": "scripts/prepare-gstreamer-distribution.js",
-      "size": 24013,
-      "sha256": "42a0ddf5372d715db32cfda8f159169e92a00f35f87470853b5078f18599961e"
+      "path": "scripts/build-gstreamer-windows.ps1",
+      "size": 9367,
+      "sha256": "1a031195847e05f66a60a26752684adf4901f575f951bdcd72a236f191256abf"
     },
     {
       "path": "scripts/prepare-gstreamer-wasapi2.ps1",
-      "size": 84732,
-      "sha256": "f5f415c0de6e0e75423a0b7ccd41bf2707c033b5edcffb42d3ebd249f5ce5b17"
+      "size": 86751,
+      "sha256": "2d75576b09b0d81cc745c623c1ab558f66a40f99bdbbf99da83ea19b60ad6c60"
     },
     {
       "path": "scripts/still-wasapi-capture.hpp",
@@ -432,8 +447,8 @@
     },
     {
       "path": "scripts/still-wasapi-exclusive.hpp",
-      "size": 27781,
-      "sha256": "6f7f4ff24fddd16b9736c5cc8ab833043aada9ab0adf59d227d7cf41603399c0"
+      "size": 31715,
+      "sha256": "28fbc96a6b25103bc0476aadaa1299852759efb5ea5bf16e90a2cf3aae752e3f"
     }
   ],
   "generatedWasapi2": [
@@ -474,13 +489,13 @@
     },
     {
       "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2rbuf.cpp",
-      "size": 138901,
-      "sha256": "6ceb7540ba3da05bc3b4c442fa2ec1bd77b75085e679c80b0ff5f609507ea0c1",
+      "size": 139945,
+      "sha256": "ec1540bce1e1015da40e26f78eb2a3b7fd7fc70b5bf43683b7374f44bc26fa1d",
       "beforeNotice": {
-        "size": 138779,
-        "sha256": "4d518bdf9478a2de7fde4b864fadfc2278cdd6eacf74383f8939e1b4255e27b5"
+        "size": 139728,
+        "sha256": "1e28884fca8190f75205f803ebb802d391433c0299ae22a1b6d81df54e4dd991"
       },
-      "modificationNotice": "STILL modified this file on 2026-11-29 for WASAPI2 exclusive buffering, PCM precision and submission reporting."
+      "modificationNotice": "STILL modified this file on 2026-11-29 for WASAPI2 exclusive buffering, PCM precision and submission reporting. STILL updated the generated source on 2026-12-26 to include exclusive output health reporting."
     },
     {
       "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2rbuf.h",
@@ -489,13 +504,13 @@
     },
     {
       "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2sink.cpp",
-      "size": 16432,
-      "sha256": "ba558c21910c9dc232d92c00496cf94507c40603febaacfdb53a7cdc8b8b619d",
+      "size": 17597,
+      "sha256": "be679d3ca5f8d92e1fbd6e84772cb1470bcd92a209696a3709f4b5eb21119746",
       "beforeNotice": {
-        "size": 16317,
-        "sha256": "63622b8b225169a3335da899c83ba7ed6761d23ab83eba104277ba303633e122"
+        "size": 17387,
+        "sha256": "c16980d96a2f389fa4150916c234cf751c1185bcf4f851faacc17e91af1a884b"
       },
-      "modificationNotice": "STILL modified this file on 2026-11-29 for WASAPI2 exclusive format negotiation and precision reporting."
+      "modificationNotice": "STILL modified this file on 2026-11-29 for WASAPI2 exclusive format negotiation and precision reporting. STILL updated the generated source on 2026-12-26 to include exclusive output health reporting."
     },
     {
       "path": "gst-plugins-bad-1.28.9/sys/wasapi2/gstwasapi2sink.h",
@@ -539,8 +554,8 @@
     },
     {
       "path": "gst-plugins-bad-1.28.9/sys/wasapi2/still-wasapi-exclusive.hpp",
-      "size": 27781,
-      "sha256": "6f7f4ff24fddd16b9736c5cc8ab833043aada9ab0adf59d227d7cf41603399c0"
+      "size": 31715,
+      "sha256": "28fbc96a6b25103bc0476aadaa1299852759efb5ea5bf16e90a2cf3aae752e3f"
     }
   ]
 }

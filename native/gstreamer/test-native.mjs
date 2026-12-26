@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
-import {mkdtemp, open as openFile, readFile, rm, stat, unlink, writeFile} from 'node:fs/promises';
+import {spawn, spawnSync} from 'node:child_process';
+import {copyFile, mkdtemp, open as openFile, readFile, rm, stat, unlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {createInterface} from 'node:readline';
@@ -156,6 +156,23 @@ async function writeSigned32Fixture(t) {
     }
   };
 }
+
+test('Windows cold start uses the external plugin scanner from a Unicode application path',
+  {skip: !executable || process.platform !== 'win32', timeout: 20000}, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), '静室 插件-'));
+    t.after(() => rm(dir, {recursive: true, force: true, maxRetries: 4}));
+    const helper = join(dir, 'still-gstreamer.exe'), registry = join(dir, 'registry.bin');
+    await copyFile(executable, helper);
+    const result = spawnSync(helper, ['--test-audio-sink'], {
+      windowsHide: true, timeout: 15000, encoding: 'utf8', input: '1\thello\n2\tquit\n',
+      env: {...process.env, GST_REGISTRY: registry, GST_REGISTRY_1_0: registry}
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout.split('\n')[0]).protocol, 1);
+    assert.doesNotMatch(result.stderr, /External plugin loader failed|Couldn't build cmd string/i);
+    assert.ok((await stat(registry)).size > 0);
+  });
 
 test('retains every nonzero S32LE sample through the shared sink while monitoring F32',
   {skip: !executable, timeout: 7_000}, async (t) => {
