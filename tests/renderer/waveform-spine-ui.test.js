@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const {createHash} = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
@@ -15,7 +16,6 @@ const glassHelpers = require(path.join(RENDERER_DIR, 'glass.js'));
 const STREAM_LIB = '11111111-1111-4111-8111-111111111111';
 const STREAM_META = '22222222-2222-4222-8222-222222222222';
 const OCC_1 = 'a'.repeat(64);
-const SHA_VALID = 'b'.repeat(64);
 
 function encodeBins(triples) {
   const buf = Buffer.alloc(triples.length * 12);
@@ -25,7 +25,8 @@ function encodeBins(triples) {
     buf.writeFloatLE(max, i * 12 + 4);
     buf.writeFloatLE(rms, i * 12 + 8);
   }
-  return {bins: triples.length, dataBase64: buf.toString('base64'), byteLength: buf.length, sha256: SHA_VALID};
+  const sha256 = createHash('sha256').update(buf).digest('hex');
+  return {bins: triples.length, dataBase64: buf.toString('base64'), byteLength: buf.length, sha256};
 }
 
 function makeReady(triples, extra = {}) {
@@ -201,6 +202,8 @@ function createDomEnv(htmlSource) {
   function matchesSimple(el, sel) {
     const s = sel.trim();
     if (!s || s === '*') return true;
+    const isMatch = s.match(/^:is\((.+)\)$/);
+    if (isMatch) return isMatch[1].split(',').some(sub => matchesSimple(el, sub));
     let rest = s;
     const notMatches = [];
     rest = rest.replace(/:not\(([^)]+)\)/g, (_, inner) => { notMatches.push(inner); return ''; });
@@ -259,6 +262,14 @@ function createDomEnv(htmlSource) {
       this.min = '0';
       this.max = '0';
       this.disabled = false;
+      this.checked = false;
+      this.type = '';
+      this.open = false;
+      this.scrollTop = 0;
+      this.scrollHeight = 400;
+      this.clientHeight = 600;
+      this.clientWidth = 960;
+      this.tabIndex = 0;
       this.dataset = new Proxy({}, {
         get: (_, prop) => this._attrs.get(`data-${String(prop).replace(/[A-Z]/g, m => `-${m.toLowerCase()}`)}`),
         set: (_, prop, val) => { this._attrs.set(`data-${String(prop).replace(/[A-Z]/g, m => `-${m.toLowerCase()}`)}`, String(val)); return true; },
@@ -273,7 +284,9 @@ function createDomEnv(htmlSource) {
     set hidden(v) { if (v) this._attrs.set('hidden', ''); else this._attrs.delete('hidden'); }
     get isConnected() { let cur = this; while (cur) { if (cur === doc.body || cur === doc.documentElement) return true; cur = cur.parentElement; } return false; }
     get childNodes() { return this.children; }
+    get firstChild() { return this.children[0] || null; }
     get firstElementChild() { return this.children[0] || null; }
+    get options() { return this.children.filter(c => c.tagName === 'OPTION'); }
     get textContent() { return this.children.length ? this.children.map(c => c.textContent).join('') : this._text; }
     set textContent(v) { this.children = []; this._text = v == null ? '' : String(v); }
     setAttribute(k, v) {
@@ -291,13 +304,31 @@ function createDomEnv(htmlSource) {
     append(...nodes) {
       for (const n of nodes) {
         if (n == null || n === false) continue;
-        if (typeof n === 'string') { this._text += n; continue; }
+        if (typeof n === 'string' || typeof n === 'number') { this._text += String(n); continue; }
+        if (n._isFragment) { this.append(...n.children); n.children = []; continue; }
         if (n.parentElement) n.remove();
         n.parentElement = this;
         this.children.push(n);
       }
     }
+    prepend(...nodes) {
+      const items = [];
+      for (const n of nodes) {
+        if (n == null || n === false) continue;
+        if (typeof n === 'string' || typeof n === 'number') { this._text = String(n) + this._text; continue; }
+        if (n._isFragment) { items.push(...n.children); n.children = []; continue; }
+        if (n.parentElement) n.remove();
+        n.parentElement = this;
+        items.push(n);
+      }
+      this.children.unshift(...items);
+    }
     appendChild(n) { this.append(n); return n; }
+    removeChild(n) {
+      const idx = this.children.indexOf(n);
+      if (idx >= 0) { this.children.splice(idx, 1); n.parentElement = null; }
+      return n;
+    }
     insertBefore(newNode, refNode) {
       if (!refNode) { this.append(newNode); return newNode; }
       if (newNode.parentElement) newNode.remove();
@@ -315,6 +346,10 @@ function createDomEnv(htmlSource) {
     }
     replaceChildren(...nodes) { for (const c of this.children) c.parentElement = null; this.children = []; this._text = ''; this.append(...nodes); }
     contains(other) { let cur = other; while (cur) { if (cur === this) return true; cur = cur.parentElement; } return false; }
+    closest(selector) { let cur = this; while (cur) { if (matchesSelector(cur, selector)) return cur; cur = cur.parentElement; } return null; }
+    matches(selector) { return matchesSelector(this, selector); }
+    showModal() { this.open = true; }
+    close() { if (this.open) { this.open = false; this.dispatchEvent(new MiniEvent('close')); } }
     querySelectorAll(selector) {
       const out = [];
       const walk = node => { for (const c of node.children) { if (matchesSelector(c, selector)) out.push(c); walk(c); } };
@@ -335,12 +370,15 @@ function createDomEnv(htmlSource) {
   }
   const doc = new MiniEventTarget();
   doc.hidden = false;
+  doc.visibilityState = 'visible';
   doc.documentElement = new MiniElement('html');
+  doc.head = new MiniElement('head');
   doc.body = new MiniElement('body');
-  doc.documentElement.append(doc.body);
+  doc.documentElement.append(doc.head, doc.body);
   doc.activeElement = doc.body;
   doc.createElement = tag => new MiniElement(tag);
   doc.createElementNS = (_ns, tag) => new MiniElement(tag);
+  doc.createDocumentFragment = () => ({_isFragment: true, children: [], append(...n) { this.children.push(...n); }});
   doc.createTextNode = text => ({nodeType: 3, textContent: String(text), remove() {}});
   doc.getElementById = id => {
     const walk = n => { if (n.id === id) return n; for (const c of n.children) { const f = walk(c); if (f) return f; } return null; };
@@ -369,7 +407,7 @@ function createDomEnv(htmlSource) {
       if (txt) stack[stack.length - 1]._text += txt;
     }
   }
-  return {doc, MiniEvent, MiniElement};
+  return {doc, MiniEvent, MiniEventTarget, MiniElement};
 }
 
 function makeBasePlayer(overrides = {}) {
@@ -398,7 +436,7 @@ function makeBasePlayer(overrides = {}) {
 }
 
 async function bootRenderer(t, {tracks, player, settings = {}, capabilities = {}, libraryStatus = {readOnly: false}, ipcOverrides = {}, timers = null} = {}) {
-  const {doc, MiniEvent, MiniElement} = createDomEnv(HTML_SOURCE);
+  const {doc, MiniEvent, MiniEventTarget, MiniElement} = createDomEnv(HTML_SOURCE);
   const sampleTracks = tracks || [
     {id: 't1', title: 'Track A', artist: 'Artist A', album: 'Album 1', codec: 'flac', sampleRate: 48000, bitsPerSample: 24, channels: 2, duration: 100, path: 'D:\\Music\\a.flac', valid: true, supported: true},
     {id: 't2', title: 'Track B', artist: 'Artist A', album: 'Album 1', codec: 'flac', sampleRate: 48000, bitsPerSample: 24, channels: 2, duration: 100, path: 'D:\\Music\\b.flac', valid: true, supported: true},
@@ -561,6 +599,12 @@ test('waveform-spine-malformed-payloads: rejects malformed base64, length mismat
   assert.equal(glassHelpers.decodeWaveformSpine({...valid, dataBase64: 'A==='}), null);
   assert.equal(glassHelpers.decodeWaveformSpine({...valid, dataBase64: 'AB=='}), null);
   assert.equal(glassHelpers.decodeWaveformSpine({...valid, sha256: 'not-a-sha'}), null);
+  assert.equal(glassHelpers.decodeWaveformSpine({...valid, sha256: undefined}), null);
+  assert.equal(glassHelpers.decodeWaveformSpine({...valid, sha256: null}), null);
+  assert.equal(glassHelpers.decodeWaveformSpine({...valid, sha256: '0'.repeat(64)}), null);
+  assert.equal(glassHelpers.decodeWaveformSpine({...valid, sha256: valid.sha256.toUpperCase()}), null);
+  const tampered = makeReady([[-0.5, 0.5, 0.25]]);
+  assert.equal(glassHelpers.decodeWaveformSpine({...tampered, sha256: valid.sha256}), null);
   assert.equal(glassHelpers.decodeWaveformSpine(makeReady([[NaN, 0.5, 0.2]])), null);
   assert.equal(glassHelpers.decodeWaveformSpine(makeReady([[-0.5, Infinity, 0.2]])), null);
   assert.equal(glassHelpers.decodeWaveformSpine(makeReady([[-Infinity, 0.5, 0.2]])), null);
@@ -847,12 +891,12 @@ test('waveform-spine-lru-stale-and-1000-switches: LRU <=3/48KiB, stale callbacks
   assert.equal(st.cacheSize, 1);
   assert.ok(st.cacheBytes <= 49152);
   assert.equal(h.$('waveSeek').querySelectorAll('.waveform-spine-canvas').length, 1);
-  assert.equal(h.observers.filter(o => !o.disconnected).length, 1);
+  assert.equal(h.observers.filter(o => !o.disconnected && o.targets.includes(h.$('waveSeek'))).length, 1);
   assert.ok(h.ipcCalls.some(([ch, p]) => ch === 'hifi:cancelWaveform' && p?.requestId === 'stale-0'));
 
   h.runtime.dispose();
   assert.equal(h.$('waveSeek').querySelectorAll('.waveform-spine-canvas').length, 0);
-  assert.equal(h.observers.filter(o => !o.disconnected).length, 0);
+  assert.equal(h.observers.filter(o => !o.disconnected && o.targets.includes(h.$('waveSeek'))).length, 0);
   assert.equal(timers.pendingCount(), 0);
 });
 
@@ -942,4 +986,279 @@ test('waveform-spine-ab-menu-themes-360x640-budgets: A-B coexistence, 3 themes, 
   const roomCss = fs.readFileSync(path.join(RENDERER_DIR, 'room.css'), 'utf8');
   assert.equal(roomCss.split(/\r?\n/)[817], '.lab-history-note.is-stale{color:var(--hifi-warn,var(--ar))}');
   assert.match(roomCss, /\.spectrum-canvas,\.waveform-spine-canvas\{[^}]*pointer-events:none[^}]*z-index:1/);
+});
+
+test('waveform-spine-same-path-replace-and-manual-bypass: assetId change and manual compute bypass stale renderer cache', async t => {
+  let peak = 0.25;
+  let fetchCount = 0;
+  const h = await bootRenderer(t, {
+    tracks: [
+      {id: 't1', assetId: 'ast1_old', title: 'Track A', codec: 'flac', sampleRate: 48000, bitsPerSample: 24, channels: 2, duration: 100, path: 'D:\\Music\\a.flac', valid: true, supported: true},
+      {id: 't2', assetId: 'ast1_t2', title: 'Track B', codec: 'flac', sampleRate: 48000, bitsPerSample: 24, channels: 2, duration: 100, path: 'D:\\Music\\b.flac', valid: true, supported: true}
+    ],
+    player: makeBasePlayer({
+      currentTrackId: 't1',
+      currentTrack: {id: 't1', assetId: 'ast1_old', title: 'Track A', codec: 'flac', sampleRate: 48000, bitsPerSample: 24, channels: 2, duration: 100, path: 'D:\\Music\\a.flac', valid: true, supported: true}
+    }),
+    settings: {appearance: {showWaveformSpine: true}},
+    ipcOverrides: {
+      'hifi:getWaveform': p => {
+        fetchCount++;
+        if (p.trackId === 't2') return makeReady([[-0.4, 0.4, 0.2]]);
+        return makeReady([[-peak, peak, peak * 0.6]]);
+      }
+    }
+  });
+  const canvas = h.$('waveSeek').querySelector('.waveform-spine-canvas');
+  assert.ok(Math.abs(Number(canvas.dataset.maxAbs) - 0.25) < 1e-4);
+
+  // Switch away to t2
+  h.emit('player', makeBasePlayer({revision: 2, currentTrackId: 't2', currentTrack: {id: 't2', assetId: 'ast1_t2', title: 'Track B', codec: 'flac', sampleRate: 48000, bitsPerSample: 24, channels: 2, duration: 100, path: 'D:\\Music\\b.flac'}}));
+  await flush(10);
+
+  // Same-path replace: trackId unchanged, assetId changed, peak 0.25 -> 0.875
+  peak = 0.875;
+  h.emit('library', {
+    tracks: [
+      {id: 't1', assetId: 'ast1_new', title: 'Track A', codec: 'flac', sampleRate: 48000, bitsPerSample: 24, channels: 2, duration: 100, path: 'D:\\Music\\a.flac', valid: true, supported: true},
+      {id: 't2', assetId: 'ast1_t2', title: 'Track B', codec: 'flac', sampleRate: 48000, bitsPerSample: 24, channels: 2, duration: 100, path: 'D:\\Music\\b.flac', valid: true, supported: true}
+    ],
+    playlists: [], folders: ['D:\\Music'], revision: 2,
+    eventCursors: {library: {streamId: STREAM_LIB, sequence: 2}, metadata: {streamId: STREAM_META, sequence: 1}},
+    status: {readOnly: false}
+  });
+  await flush(10);
+  const beforeSwitchBack = fetchCount;
+  h.emit('player', makeBasePlayer({revision: 3, currentTrackId: 't1', currentTrack: {id: 't1', assetId: 'ast1_old', title: 'Track A', codec: 'flac', sampleRate: 48000, bitsPerSample: 24, channels: 2, duration: 100, path: 'D:\\Music\\a.flac'}}));
+  await flush(10);
+  assert.ok(fetchCount > beforeSwitchBack, 'same-path replace must bypass stale cache');
+  assert.ok(Math.abs(Number(canvas.dataset.maxAbs) - 0.875) < 1e-4);
+
+  // Explicit manual compute bypasses frontend cache even without metadata change
+  peak = 0.625;
+  const callsBeforeManual = h.ipcCalls.filter(([ch]) => ch === 'hifi:getWaveform').length;
+  assert.equal(h.runtime.glass.requestCurrentWaveformSpine(), true);
+  await flush(10);
+  const waveCalls = h.ipcCalls.filter(([ch]) => ch === 'hifi:getWaveform');
+  assert.equal(waveCalls.length, callsBeforeManual + 1);
+  assert.equal(waveCalls[waveCalls.length - 1][1].requestCompute, true);
+  assert.ok(Math.abs(Number(canvas.dataset.maxAbs) - 0.625) < 1e-4);
+});
+
+test('waveform-spine-cue-recut-eviction: same trackId CUE recut changing duration or assetId evicts cached waveform', async t => {
+  let peak = 0.3;
+  let calls = 0;
+  const h = await bootRenderer(t, {
+    tracks: [
+      {id: 'cue-1', assetId: 'ast1_cue_v1', subsong: 1, title: 'CUE 1', codec: 'flac', sampleRate: 44100, bitsPerSample: 16, channels: 2, duration: 180, path: 'D:\\Music\\disc.cue', valid: true, supported: true},
+      {id: 'cue-2', assetId: 'ast1_cue_2', subsong: 2, title: 'CUE 2', codec: 'flac', sampleRate: 44100, bitsPerSample: 16, channels: 2, duration: 120, path: 'D:\\Music\\disc.cue', valid: true, supported: true}
+    ],
+    player: makeBasePlayer({
+      currentTrackId: 'cue-1',
+      currentTrack: {id: 'cue-1', assetId: 'ast1_cue_v1', subsong: 1, title: 'CUE 1', codec: 'flac', sampleRate: 44100, bitsPerSample: 16, channels: 2, duration: 180, path: 'D:\\Music\\disc.cue'}
+    }),
+    settings: {appearance: {showWaveformSpine: true}},
+    ipcOverrides: {
+      'hifi:getWaveform': p => {
+        calls++;
+        if (p.trackId === 'cue-2') return makeReady([[-0.2, 0.2, 0.1]]);
+        return makeReady([[-peak, peak, peak * 0.5]]);
+      }
+    }
+  });
+  const canvas = h.$('waveSeek').querySelector('.waveform-spine-canvas');
+  assert.ok(Math.abs(Number(canvas.dataset.maxAbs) - 0.3) < 1e-4);
+
+  // Switch to cue-2, then incremental delta recuts cue-1 duration 180 -> 142.5
+  h.emit('player', makeBasePlayer({revision: 2, currentTrackId: 'cue-2', currentTrack: {id: 'cue-2', assetId: 'ast1_cue_2', subsong: 2, title: 'CUE 2', codec: 'flac', sampleRate: 44100, bitsPerSample: 16, channels: 2, duration: 120, path: 'D:\\Music\\disc.cue'}}));
+  await flush(10);
+  peak = 0.75;
+  h.emit('library', {
+    kind: 'library-delta',
+    eventId: `library:${STREAM_LIB}:2`,
+    baseRevision: 1,
+    revision: 2,
+    tracks: [{id: 'cue-1', assetId: 'ast1_cue_v1', subsong: 1, title: 'CUE 1', codec: 'flac', sampleRate: 44100, bitsPerSample: 16, channels: 2, duration: 142.5, path: 'D:\\Music\\disc.cue', valid: true, supported: true}],
+    removedTrackIds: []
+  });
+  await flush(10);
+  const beforeBack = calls;
+  h.emit('player', makeBasePlayer({revision: 3, currentTrackId: 'cue-1', currentTrack: {id: 'cue-1', assetId: 'ast1_cue_v1', subsong: 1, title: 'CUE 1', codec: 'flac', sampleRate: 44100, bitsPerSample: 16, channels: 2, duration: 180, path: 'D:\\Music\\disc.cue'}}));
+  await flush(10);
+  assert.equal(calls, beforeBack + 1, 'CUE duration recut must evict stale cache');
+  assert.ok(Math.abs(Number(canvas.dataset.maxAbs) - 0.75) < 1e-4);
+
+  // Full snapshot changing assetId also evicts immediately while active
+  peak = 0.9;
+  const beforeAsset = calls;
+  h.emit('library', {
+    tracks: [
+      {id: 'cue-1', assetId: 'ast1_cue_v2', subsong: 1, title: 'CUE 1', codec: 'flac', sampleRate: 44100, bitsPerSample: 16, channels: 2, duration: 142.5, path: 'D:\\Music\\disc.cue', valid: true, supported: true},
+      {id: 'cue-2', assetId: 'ast1_cue_2', subsong: 2, title: 'CUE 2', codec: 'flac', sampleRate: 44100, bitsPerSample: 16, channels: 2, duration: 120, path: 'D:\\Music\\disc.cue', valid: true, supported: true}
+    ],
+    playlists: [], folders: ['D:\\Music'], revision: 3,
+    eventCursors: {library: {streamId: STREAM_LIB, sequence: 3}, metadata: {streamId: STREAM_META, sequence: 1}},
+    status: {readOnly: false}
+  });
+  await flush(10);
+  assert.ok(calls > beforeAsset, 'CUE assetId change must re-fetch');
+  assert.ok(Math.abs(Number(canvas.dataset.maxAbs) - 0.9) < 1e-4);
+});
+
+test('waveform-spine-slow-scan-backoff-and-timeout: 8s scan completes via backoff, >120s exits pending to retryable timeout', async t => {
+  // 8-second scan completes smoothly with backoff
+  const timers = createFakeTimers();
+  const hSlow = await bootRenderer(t, {
+    timers,
+    settings: {appearance: {showWaveformSpine: true}},
+    ipcOverrides: {
+      'hifi:getWaveform': () => timers.now() >= 8000 ? makeReady([[-0.5, 0.5, 0.3]]) : {status: 'pending', requestId: 'slow-8s'}
+    }
+  });
+  assert.equal(hSlow.runtime.glass.getWaveformSpineState().status, 'pending');
+  for (let i = 0; i < 20 && hSlow.runtime.glass.getWaveformSpineState().status === 'pending'; i++) {
+    timers.fireAtLeast(1000);
+    await flush(10);
+  }
+  assert.equal(hSlow.runtime.glass.getWaveformSpineState().status, 'ready');
+  assert.equal(hSlow.runtime.glass.getWaveformSpineState().active, true);
+
+  // Exceeding 120s timeout exits pending cleanly into unavailable/timeout and allows retry
+  const t2 = createFakeTimers();
+  let timedOut = false;
+  const hTimeout = await bootRenderer(t, {
+    timers: t2,
+    settings: {appearance: {showWaveformSpine: true}},
+    ipcOverrides: {
+      'hifi:getWaveform': () => timedOut ? makeReady([[-0.7, 0.7, 0.4]]) : {status: 'pending', requestId: 'stuck-1'}
+    }
+  });
+  for (let i = 0; i < 130 && hTimeout.runtime.glass.getWaveformSpineState().status === 'pending'; i++) {
+    t2.fireAtLeast(1000);
+    await flush(8);
+  }
+  const st = hTimeout.runtime.glass.getWaveformSpineState();
+  assert.equal(st.status, 'unavailable');
+  assert.equal(st.reason, 'timeout');
+  assert.equal(st.inFlight, false);
+  assert.equal(st.pollScheduled, false);
+  assert.ok(hTimeout.ipcCalls.some(([ch, p]) => ch === 'hifi:cancelWaveform' && p?.requestId === 'stuck-1'));
+
+  // Context menu re-enables manual retry after timeout
+  hTimeout.runtime.features.enterImmersive();
+  await flush(6);
+  hTimeout.$('waveSeek').dispatchEvent(new hTimeout.MiniEvent('contextmenu', {bubbles: true, cancelable: true, clientX: 200, clientY: 718}));
+  assert.equal(hTimeout.$('stillContextMenu').textContent.includes('波形书脊生成超时，可重试'), true);
+  const retryBtn = hTimeout.$('stillContextMenu').querySelectorAll('.ctx-item').find(b => b.textContent.includes('按需生成波形书脊'));
+  assert.equal(retryBtn.disabled, false);
+
+  // Retrying succeeds
+  timedOut = true;
+  retryBtn.click();
+  await flush(12);
+  assert.equal(hTimeout.runtime.glass.getWaveformSpineState().status, 'ready');
+  assert.equal(hTimeout.runtime.glass.getWaveformSpineState().active, true);
+
+  // Hung in-flight poll >120s: independent deadline timer exits pending, cancels, enables retry, and drops late ready
+  const t3 = createFakeTimers();
+  let hungCalls = 0, releaseHung = null;
+  const hHung = await bootRenderer(t, {
+    timers: t3,
+    settings: {appearance: {showWaveformSpine: true}},
+    ipcOverrides: {
+      'hifi:getWaveform': () => {
+        hungCalls++;
+        if (hungCalls === 1) return {status: 'pending', requestId: 'hung-1'};
+        if (hungCalls === 2) return new Promise(resolve => { releaseHung = resolve; });
+        return makeReady([[-0.8, 0.8, 0.45]]);
+      }
+    }
+  });
+  assert.equal(hHung.runtime.glass.getWaveformSpineState().status, 'pending');
+  t3.fireAtLeast(180);
+  await flush(6);
+  assert.equal(hungCalls, 2);
+  assert.equal(hHung.runtime.glass.getWaveformSpineState().inFlight, true);
+  assert.equal(hHung.runtime.glass.getWaveformSpineState().pollScheduled, false);
+
+  t3.fireAtLeast(125000);
+  await flush(8);
+  const hungSt = hHung.runtime.glass.getWaveformSpineState();
+  assert.equal(hungSt.status, 'unavailable');
+  assert.equal(hungSt.reason, 'timeout');
+  assert.equal(hungSt.inFlight, false);
+  assert.equal(hungSt.pollScheduled, false);
+  assert.ok(hHung.ipcCalls.some(([ch, p]) => ch === 'hifi:cancelWaveform' && p?.requestId === 'hung-1'));
+
+  // Late ready resolution after deadline MUST be discarded
+  releaseHung(makeReady([[-0.5, 0.5, 0.25]]));
+  await flush(10);
+  assert.equal(hHung.runtime.glass.getWaveformSpineState().status, 'unavailable');
+  assert.equal(hHung.runtime.glass.getWaveformSpineState().active, false);
+  assert.equal(hHung.$('waveSeek').querySelector('.waveform-spine-canvas'), null);
+
+  // Manual retry succeeds cleanly
+  assert.equal(hHung.runtime.glass.requestCurrentWaveformSpine(), true);
+  await flush(10);
+  assert.equal(hHung.runtime.glass.getWaveformSpineState().status, 'ready');
+  assert.equal(hHung.runtime.glass.getWaveformSpineState().active, true);
+});
+
+test('waveform-spine-manual-precompute-off-and-pause: manual generate keeps polling when display off & paused, then renders instantly on enable', async t => {
+  const timers = createFakeTimers();
+  let polls = 0;
+  const h = await bootRenderer(t, {
+    timers,
+    settings: {appearance: {showWaveformSpine: false}},
+    ipcOverrides: {
+      'hifi:getWaveform': p => {
+        polls++;
+        if (polls === 1) { assert.equal(p.requestCompute, true); return {status: 'pending', requestId: 'manual-1'}; }
+        assert.equal(p.requestCompute, false);
+        if (polls === 2) return {status: 'pending', requestId: 'manual-1'};
+        return makeReady([[-0.65, 0.65, 0.35]]);
+      }
+    }
+  });
+  assert.equal(h.runtime.glass.requestCurrentWaveformSpine(), true);
+  await flush(10);
+  assert.equal(h.runtime.glass.getWaveformSpineState().status, 'pending');
+  assert.equal(h.runtime.glass.getWaveformSpineState().manualPending, true);
+
+  // Pause the SAME track -> MUST NOT cancel manual precompute
+  h.emit('player', makeBasePlayer({revision: 2, state: 'paused'}));
+  await flush(10);
+  assert.equal(h.ipcCalls.filter(([ch]) => ch === 'hifi:cancelWaveform').length, 0);
+  assert.equal(h.runtime.glass.getWaveformSpineState().pollScheduled, true);
+
+  // Advance timers through backoff polls until ready (cached while display remains off)
+  timers.fireAtLeast(180);
+  await flush(10);
+  assert.equal(h.runtime.glass.getWaveformSpineState().status, 'pending');
+  timers.fireAtLeast(300);
+  await flush(10);
+  assert.equal(h.runtime.glass.getWaveformSpineState().hasCached, true);
+  assert.equal(h.runtime.glass.getWaveformSpineState().active, false);
+  assert.equal(h.$('waveSeek').querySelector('.waveform-spine-canvas'), null);
+
+  // Turning display on renders immediately from cache with ZERO extra getWaveform calls
+  const callsBeforeEnable = h.ipcCalls.filter(([ch]) => ch === 'hifi:getWaveform').length;
+  await h.runtime.glass.toggleWaveformSpine(true);
+  await flush(10);
+  assert.equal(h.ipcCalls.filter(([ch]) => ch === 'hifi:getWaveform').length, callsBeforeEnable);
+  assert.equal(h.runtime.glass.getWaveformSpineState().active, true);
+  assert.ok(h.$('waveSeek').querySelector('.waveform-spine-canvas'));
+
+  // Switching to another track while manualPending cancels the pending manual request
+  const t2 = createFakeTimers();
+  const hCancel = await bootRenderer(t, {
+    timers: t2,
+    settings: {appearance: {showWaveformSpine: false}},
+    ipcOverrides: {'hifi:getWaveform': () => ({status: 'pending', requestId: 'manual-cancel-1'})}
+  });
+  hCancel.runtime.glass.requestCurrentWaveformSpine();
+  await flush(8);
+  hCancel.emit('player', makeBasePlayer({revision: 3, currentTrackId: 't2', currentTrack: {id: 't2', title: 'Track B', codec: 'flac', path: 'D:\\Music\\b.flac', duration: 100}}));
+  await flush(8);
+  assert.ok(hCancel.ipcCalls.some(([ch, p]) => ch === 'hifi:cancelWaveform' && p?.requestId === 'manual-cancel-1'));
 });

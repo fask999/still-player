@@ -266,8 +266,64 @@
   const WAVEFORM_MAX_BASE64_CHARS = Math.ceil(WAVEFORM_MAX_BYTES / 3) * 4;
   const WAVEFORM_CACHE_MAX_ENTRIES = 3;
   const WAVEFORM_CACHE_MAX_BYTES = 49152;
-  const WAVEFORM_POLL_MS = 180;
-  const WAVEFORM_MAX_POLLS = 40;
+  const WAVEFORM_POLL_DELAYS_MS = Object.freeze([180, 300, 500, 1000]);
+  const WAVEFORM_MAX_PENDING_MS = 120000;
+  const SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ]);
+  function sha256Hex(bytes) {
+    const len = bytes.byteLength, bitLen = len * 8;
+    const paddedLen = Math.ceil((len + 9) / 64) * 64;
+    const buf = new Uint8Array(paddedLen);
+    buf.set(bytes);
+    buf[len] = 0x80;
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+    dv.setUint32(paddedLen - 4, bitLen >>> 0, false);
+    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    const w = new Uint32Array(64);
+    for (let off = 0; off < paddedLen; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+      for (let i = 16; i < 64; i++) {
+        const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+        const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ ((~e) & g);
+        const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+      h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+    }
+    return [h0, h1, h2, h3, h4, h5, h6, h7].map(v => v.toString(16).padStart(8, '0')).join('');
+  }
+  const WAVEFORM_ID_FIELDS = ['assetId', 'subsong', 'duration', 'sampleRate', 'bitsPerSample', 'channels', 'size', 'fileSize', 'mtime', 'mtimeMs', 'path'];
+  function waveformTrackSignature(track) {
+    if (!track || typeof track !== 'object') return '';
+    return JSON.stringify(WAVEFORM_ID_FIELDS.map(f => {
+      const v = track[f];
+      return typeof v === 'number' ? (Number.isFinite(v) ? v : null) : (typeof v === 'string' || typeof v === 'boolean' ? v : null);
+    }));
+  }
+  function waveformCacheKey(trackId, track) {
+    if (typeof trackId !== 'string' || !trackId) return '';
+    return `${trackId}\u0000${waveformTrackSignature(track)}`;
+  }
   const B64_TABLE = new Int8Array(128).fill(-1);
   for (let i = 0; i < 64; i++) B64_TABLE['ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'.charCodeAt(i)] = i;
   function decodeBase64Strict(input, maxBytes = WAVEFORM_MAX_BYTES) {
@@ -306,9 +362,10 @@
     const expectedBytes = bins * WAVEFORM_BYTES_PER_BIN;
     if (expectedBytes > WAVEFORM_MAX_BYTES) return null;
     if (typeof payload.dataBase64 !== 'string' || payload.dataBase64.length > WAVEFORM_MAX_BASE64_CHARS) return null;
-    if (payload.sha256 !== undefined && payload.sha256 !== null && (typeof payload.sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(payload.sha256))) return null;
+    if (typeof payload.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(payload.sha256)) return null;
     const bytes = decodeBase64Strict(payload.dataBase64, expectedBytes);
     if (!bytes || bytes.byteLength !== expectedBytes) return null;
+    if (sha256Hex(bytes) !== payload.sha256) return null;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const samples = new Float32Array(bins * 3);
     let maxAbs = 0;
@@ -331,7 +388,7 @@
       samples,
       maxAbs,
       hasSignal: maxAbs > 0,
-      sha256: typeof payload.sha256 === 'string' ? payload.sha256.toLowerCase() : null
+      sha256: payload.sha256
     };
   }
   function isWaveformDsdTrack(track, player) {
@@ -344,13 +401,23 @@
   }
   function createWaveformSpineController({fetchWaveform, cancelWaveform = () => {}, onChange = () => {}, now = () => Date.now(),
     schedule = setTimeout, cancel = clearTimeout, maxEntries = WAVEFORM_CACHE_MAX_ENTRIES, maxBytes = WAVEFORM_CACHE_MAX_BYTES,
-    pollMs = WAVEFORM_POLL_MS, maxPendingPolls = WAVEFORM_MAX_POLLS} = {}) {
+    pollDelaysMs = WAVEFORM_POLL_DELAYS_MS, pollMs, maxPendingMs = WAVEFORM_MAX_PENDING_MS} = {}) {
+    const delays = Array.isArray(pollDelaysMs) && pollDelaysMs.length ? pollDelaysMs : (Number.isFinite(pollMs) && pollMs > 0 ? [pollMs] : WAVEFORM_POLL_DELAYS_MS);
     const cache = new Map();
-    let cacheBytes = 0, enabled = false, restricted = false, activeTrackId = null, activeIsDsd = false;
+    let cacheBytes = 0, enabled = false, restricted = false, activeTrackId = null, activeCacheKey = '', activeIsDsd = false;
     let status = 'off', reason = null, activeData = null, lastQueryKey = '', epoch = 0, inFlight = null, pendingRequestId = null;
-    let pollTimer = null, pendingPolls = 0, disposed = false;
+    let pollTimer = null, deadlineTimer = null, pollAttempt = 0, pendingSince = null, manualPending = false, disposed = false;
     function emit() { if (!disposed) onChange(); }
     function clearPoll() { if (pollTimer !== null) { cancel(pollTimer); pollTimer = null; } }
+    function clearDeadline() { if (deadlineTimer !== null) { cancel(deadlineTimer); deadlineTimer = null; } }
+    function ensureDeadline() {
+      if (deadlineTimer !== null || disposed) return;
+      const remaining = pendingSince === null ? maxPendingMs : Math.max(1, maxPendingMs - Math.max(0, now() - pendingSince));
+      deadlineTimer = schedule(() => {
+        deadlineTimer = null;
+        if (!disposed && pendingSince !== null) handlePendingTimeout();
+      }, remaining);
+    }
     function safeCancelBackend(requestId) {
       if (restricted || disposed || typeof cancelWaveform !== 'function') return;
       try {
@@ -360,77 +427,124 @@
     }
     function cancelInFlight(notifyBackend) {
       clearPoll();
-      pendingPolls = 0;
-      const hadWork = Boolean(inFlight || pendingRequestId || pollTimer !== null);
+      clearDeadline();
+      pollAttempt = 0;
+      pendingSince = null;
+      manualPending = false;
+      const hadWork = Boolean(inFlight || pendingRequestId);
       const reqId = pendingRequestId || inFlight?.requestId || null;
       inFlight = null;
       pendingRequestId = null;
       epoch++;
       if (hadWork && notifyBackend && !restricted && !disposed) safeCancelBackend(reqId);
     }
-    function touchCache(trackId) {
-      const entry = cache.get(trackId);
+    function handlePendingTimeout() {
+      clearPoll();
+      clearDeadline();
+      const reqId = pendingRequestId || inFlight?.requestId || null;
+      inFlight = null;
+      pendingRequestId = null;
+      pollAttempt = 0;
+      pendingSince = null;
+      manualPending = false;
+      epoch++;
+      if (reqId && !restricted && !disposed) safeCancelBackend(reqId);
+      status = 'unavailable';
+      reason = 'timeout';
+      activeData = null;
+      emit();
+    }
+    function deleteCacheKey(key) {
+      const existing = cache.get(key);
+      if (!existing) return false;
+      cacheBytes -= existing.byteLength;
+      cache.delete(key);
+      return true;
+    }
+    function evictTrackId(trackId, keepKey = '') {
+      let removed = false;
+      for (const [key, entry] of [...cache.entries()]) {
+        if (entry.trackId === trackId && key !== keepKey) {
+          cacheBytes -= entry.byteLength;
+          cache.delete(key);
+          removed = true;
+        }
+      }
+      return removed;
+    }
+    function touchCache(key) {
+      const entry = cache.get(key);
       if (!entry) return null;
-      cache.delete(trackId);
+      cache.delete(key);
       entry.lastUsedAt = now();
-      cache.set(trackId, entry);
+      cache.set(key, entry);
       return entry;
     }
-    function putCache(trackId, data) {
-      if (!trackId || !data || data.byteLength > maxBytes) return;
-      const existing = cache.get(trackId);
-      if (existing) { cacheBytes -= existing.byteLength; cache.delete(trackId); }
+    function putCache(key, trackId, data) {
+      if (!key || !trackId || !data || data.byteLength > maxBytes) return;
+      evictTrackId(trackId);
       while (cache.size >= maxEntries || cacheBytes + data.byteLength > maxBytes) {
         const oldestKey = cache.keys().next().value;
         if (oldestKey === undefined) break;
         cacheBytes -= cache.get(oldestKey).byteLength;
         cache.delete(oldestKey);
       }
-      cache.set(trackId, {trackId, data, byteLength: data.byteLength, lastUsedAt: now()});
+      cache.set(key, {cacheKey: key, trackId, data, byteLength: data.byteLength, lastUsedAt: now()});
       cacheBytes += data.byteLength;
     }
-    function schedulePoll(targetTrackId, callEpoch) {
+    function schedulePoll(targetTrackId, targetCacheKey, callEpoch) {
       clearPoll();
-      if (disposed || !enabled || restricted || activeTrackId !== targetTrackId || callEpoch !== epoch || pendingPolls >= maxPendingPolls) return;
-      pendingPolls++;
+      if (disposed || (!enabled && !manualPending) || restricted || activeTrackId !== targetTrackId || activeCacheKey !== targetCacheKey || callEpoch !== epoch) return;
+      if (pendingSince === null) pendingSince = now();
+      const elapsed = Math.max(0, now() - pendingSince);
+      if (elapsed >= maxPendingMs) { handlePendingTimeout(); return; }
+      const rawDelay = delays[Math.min(pollAttempt, delays.length - 1)];
+      const nextDelay = Math.min(rawDelay, Math.max(1, maxPendingMs - elapsed));
+      pollAttempt++;
       pollTimer = schedule(() => {
         pollTimer = null;
-        if (disposed || !enabled || restricted || activeTrackId !== targetTrackId || callEpoch !== epoch) return;
-        dispatchFetch(targetTrackId, false, true);
-      }, pollMs);
+        if (disposed || (!enabled && !manualPending) || restricted || activeTrackId !== targetTrackId || activeCacheKey !== targetCacheKey || callEpoch !== epoch) return;
+        if (pendingSince !== null && Math.max(0, now() - pendingSince) >= maxPendingMs) { handlePendingTimeout(); return; }
+        dispatchFetch(targetTrackId, targetCacheKey, false, true);
+      }, nextDelay);
     }
-    function dispatchFetch(targetTrackId, allowCompute, isPoll) {
+    function dispatchFetch(targetTrackId, targetCacheKey, allowCompute, isPoll) {
       if (disposed || !targetTrackId || typeof fetchWaveform !== 'function') return false;
       const requestCompute = Boolean(allowCompute && !restricted);
-      if (!isPoll) { clearPoll(); pendingPolls = 0; }
+      if (!isPoll) { clearPoll(); clearDeadline(); pollAttempt = 0; pendingSince = null; }
       const callEpoch = ++epoch;
-      const tracker = {epoch: callEpoch, trackId: targetTrackId, requestId: isPoll ? pendingRequestId : null};
+      const tracker = {epoch: callEpoch, trackId: targetTrackId, cacheKey: targetCacheKey, requestId: isPoll ? pendingRequestId : null};
       inFlight = tracker;
       let task;
       try { task = Promise.resolve(fetchWaveform({trackId: targetTrackId, requestCompute})); }
       catch {
         if (inFlight === tracker && callEpoch === epoch && !disposed) {
-          inFlight = null; pendingRequestId = null; status = 'unavailable'; reason = 'error'; activeData = null; emit();
+          clearDeadline();
+          inFlight = null; pendingRequestId = null; pendingSince = null; pollAttempt = 0; manualPending = false;
+          status = 'unavailable'; reason = 'error'; activeData = null; emit();
         }
         return false;
       }
       task.then(response => {
         const reqId = typeof response?.requestId === 'string' && response.requestId ? response.requestId : null;
-        if (disposed || callEpoch !== epoch || inFlight !== tracker || activeTrackId !== targetTrackId) {
+        if (disposed || callEpoch !== epoch || inFlight !== tracker || activeTrackId !== targetTrackId || activeCacheKey !== targetCacheKey) {
           if (reqId && response?.status === 'pending' && !restricted && !disposed) safeCancelBackend(reqId);
           return;
         }
         inFlight = null;
         if (!response || typeof response !== 'object') {
-          pendingRequestId = null; status = 'invalid'; reason = 'malformed'; activeData = null; emit(); return;
+          clearDeadline();
+          pendingRequestId = null; pendingSince = null; pollAttempt = 0; manualPending = false;
+          status = 'invalid'; reason = 'malformed'; activeData = null; emit(); return;
         }
         if (response.status === 'ready') {
-          pendingRequestId = null;
+          clearDeadline();
+          pendingRequestId = null; pendingSince = null; pollAttempt = 0; manualPending = false;
           const decoded = decodeWaveformSpine(response);
           if (!decoded) {
             status = 'invalid'; reason = 'malformed'; activeData = null; emit(); return;
           }
-          putCache(targetTrackId, decoded);
+          putCache(targetCacheKey, targetTrackId, decoded);
           if (enabled && !activeIsDsd) {
             activeData = decoded; status = 'ready'; reason = null;
           } else {
@@ -441,13 +555,17 @@
         }
         if (response.status === 'pending') {
           pendingRequestId = reqId || tracker.requestId || pendingRequestId;
+          if (pendingSince === null) pendingSince = now();
+          if (Math.max(0, now() - pendingSince) >= maxPendingMs) { handlePendingTimeout(); return; }
+          ensureDeadline();
           status = 'pending'; reason = null; activeData = null; emit();
-          if (enabled && !restricted && pendingPolls < maxPendingPolls) {
-            schedulePoll(targetTrackId, epoch);
+          if ((enabled || manualPending) && !restricted) {
+            schedulePoll(targetTrackId, targetCacheKey, epoch);
           }
           return;
         }
-        pendingRequestId = null;
+        clearDeadline();
+        pendingRequestId = null; pendingSince = null; pollAttempt = 0; manualPending = false;
         if (response.status === 'unsupported') {
           status = 'unsupported'; reason = typeof response.reason === 'string' && response.reason ? response.reason : 'dsd'; activeData = null; emit(); return;
         }
@@ -457,24 +575,30 @@
         status = 'invalid'; reason = 'malformed'; activeData = null; emit();
       }, () => {
         if (disposed || callEpoch !== epoch || inFlight !== tracker) return;
-        inFlight = null;
-        pendingRequestId = null;
+        clearDeadline();
+        inFlight = null; pendingRequestId = null; pendingSince = null; pollAttempt = 0; manualPending = false;
         status = 'unavailable'; reason = 'error'; activeData = null; emit();
       });
       return true;
     }
-    function update({enabled: nextEnabled = false, restricted: nextRestricted = false, trackId = null, isDsd = false} = {}) {
+    function update({enabled: nextEnabled = false, restricted: nextRestricted = false, trackId = null, cacheKey, isDsd = false} = {}) {
       if (disposed) return;
-      const prevRestricted = restricted, prevEnabled = enabled, prevTrackId = activeTrackId, prevIsDsd = activeIsDsd;
+      const prevRestricted = restricted, prevEnabled = enabled, prevTrackId = activeTrackId, prevCacheKey = activeCacheKey, prevIsDsd = activeIsDsd;
       const normTrackId = typeof trackId === 'string' && trackId ? trackId : null;
+      const normCacheKey = normTrackId ? (typeof cacheKey === 'string' && cacheKey ? cacheKey : normTrackId) : '';
       enabled = Boolean(nextEnabled);
       restricted = Boolean(nextRestricted);
       activeTrackId = normTrackId;
+      activeCacheKey = normCacheKey;
       activeIsDsd = Boolean(isDsd);
       const enteringRestricted = !prevRestricted && restricted;
       if (enteringRestricted) cancelInFlight(false);
+      const sameIdentity = prevTrackId === activeTrackId && prevCacheKey === activeCacheKey && prevIsDsd === activeIsDsd;
+      if (prevTrackId && prevTrackId === activeTrackId && (prevCacheKey !== activeCacheKey || activeIsDsd)) evictTrackId(prevTrackId, activeIsDsd ? '' : activeCacheKey);
       if (!enabled) {
-        if (prevEnabled || inFlight || pendingRequestId || pollTimer !== null) cancelInFlight(!prevRestricted && !restricted);
+        const keepManual = manualPending && !restricted && !enteringRestricted && !activeIsDsd && Boolean(activeTrackId) && sameIdentity && Boolean(inFlight || pendingRequestId || pollTimer !== null);
+        if (keepManual) return;
+        if (prevEnabled || inFlight || pendingRequestId || pollTimer !== null || manualPending) cancelInFlight(!prevRestricted && !restricted);
         const nextStatus = activeIsDsd && activeTrackId ? 'unsupported' : 'off';
         const nextReason = activeIsDsd && activeTrackId ? 'dsd' : null;
         const changed = activeData !== null || status !== nextStatus || reason !== nextReason || lastQueryKey !== '';
@@ -483,28 +607,34 @@
         return;
       }
       if (!activeTrackId) {
-        if (inFlight || pendingRequestId || pollTimer !== null) cancelInFlight(!prevRestricted && !restricted);
+        if (inFlight || pendingRequestId || pollTimer !== null || manualPending) cancelInFlight(!prevRestricted && !restricted);
         const changed = activeData !== null || status !== 'idle' || reason !== null || lastQueryKey !== '';
         activeData = null; status = 'idle'; reason = null; lastQueryKey = '';
         if (changed) emit();
         return;
       }
       if (activeIsDsd) {
-        if (inFlight || pendingRequestId || pollTimer !== null) cancelInFlight(!prevRestricted && !restricted);
-        const changed = activeData !== null || status !== 'unsupported' || reason !== 'dsd' || prevTrackId !== activeTrackId;
-        activeData = null; status = 'unsupported'; reason = 'dsd'; lastQueryKey = `${activeTrackId}:${restricted ? 'r' : 'w'}:d`;
+        if (inFlight || pendingRequestId || pollTimer !== null || manualPending) cancelInFlight(!prevRestricted && !restricted);
+        const changed = activeData !== null || status !== 'unsupported' || reason !== 'dsd' || !sameIdentity;
+        activeData = null; status = 'unsupported'; reason = 'dsd'; lastQueryKey = `${activeCacheKey}:${restricted ? 'r' : 'w'}:d`;
         if (changed) emit();
         return;
       }
-      const queryKey = `${activeTrackId}:${restricted ? 'r' : 'w'}:p`;
-      const trackChanged = prevTrackId !== activeTrackId || prevIsDsd !== activeIsDsd;
+      const queryKey = `${activeCacheKey}:${restricted ? 'r' : 'w'}:p`;
       const enabledChanged = !prevEnabled && enabled;
-      if (!trackChanged && !enabledChanged && !enteringRestricted && prevRestricted === restricted && queryKey === lastQueryKey) return;
-      if (trackChanged || enabledChanged || enteringRestricted || prevRestricted !== restricted) {
-        if (inFlight || pendingRequestId || pollTimer !== null) cancelInFlight(!prevRestricted && !restricted);
+      if (sameIdentity && !enabledChanged && !enteringRestricted && prevRestricted === restricted && queryKey === lastQueryKey) return;
+      if (enabledChanged && sameIdentity && !enteringRestricted && !restricted && manualPending && (inFlight || pendingRequestId || pollTimer !== null)) {
+        lastQueryKey = queryKey;
+        status = pendingRequestId ? 'pending' : 'loading';
+        reason = null;
+        emit();
+        return;
+      }
+      if (!sameIdentity || enabledChanged || enteringRestricted || prevRestricted !== restricted) {
+        if (inFlight || pendingRequestId || pollTimer !== null || manualPending) cancelInFlight(!prevRestricted && !restricted);
       }
       lastQueryKey = queryKey;
-      const cached = touchCache(activeTrackId);
+      const cached = touchCache(activeCacheKey);
       if (cached) {
         activeData = cached.data; status = 'ready'; reason = null; emit();
         return;
@@ -513,30 +643,51 @@
       status = restricted ? 'unavailable' : 'loading';
       reason = null;
       emit();
-      dispatchFetch(activeTrackId, !restricted, false);
+      dispatchFetch(activeTrackId, activeCacheKey, !restricted, false);
+    }
+    function invalidate(predicate) {
+      if (disposed) return false;
+      let removedAny = false, removedActive = false;
+      for (const [key, entry] of [...cache.entries()]) {
+        if (!predicate || predicate(entry)) {
+          if (key === activeCacheKey || entry.trackId === activeTrackId) removedActive = true;
+          deleteCacheKey(key);
+          removedAny = true;
+        }
+      }
+      if (removedActive) {
+        lastQueryKey = '';
+        if (inFlight || pendingRequestId || pollTimer !== null || manualPending) cancelInFlight(!restricted);
+        activeData = null;
+        status = enabled ? 'idle' : 'off';
+        reason = null;
+        emit();
+      }
+      return removedAny;
     }
     function requestComputeCurrent() {
       if (disposed || restricted || !activeTrackId || activeIsDsd) return false;
-      const cached = touchCache(activeTrackId);
-      if (cached && enabled) {
-        activeData = cached.data; status = 'ready'; reason = null; emit();
-        return true;
-      }
+      evictTrackId(activeTrackId);
       cancelInFlight(true);
-      lastQueryKey = `${activeTrackId}:w:p`;
+      manualPending = true;
+      lastQueryKey = `${activeCacheKey}:w:p`;
       status = 'loading'; reason = null; activeData = null;
       emit();
-      return dispatchFetch(activeTrackId, true, false);
+      return dispatchFetch(activeTrackId, activeCacheKey, true, false);
     }
     function dispose() {
       if (disposed) return;
       const notify = !restricted;
       disposed = true;
       clearPoll();
+      clearDeadline();
       const hadWork = Boolean(inFlight || pendingRequestId);
       const reqId = pendingRequestId || inFlight?.requestId || null;
       inFlight = null;
       pendingRequestId = null;
+      pendingSince = null;
+      pollAttempt = 0;
+      manualPending = false;
       epoch++;
       if (hadWork && notify && typeof cancelWaveform === 'function') {
         try {
@@ -548,20 +699,22 @@
       cacheBytes = 0;
       activeData = null;
       activeTrackId = null;
+      activeCacheKey = '';
       lastQueryKey = '';
       status = 'off';
       reason = null;
     }
     return {
       update,
+      invalidate,
       requestComputeCurrent,
       dispose,
       getActiveData: () => activeData,
       isReady: () => enabled && !activeIsDsd && status === 'ready' && activeData !== null,
-      snapshot: () => ({enabled, restricted, trackId: activeTrackId, status, reason, cacheSize: cache.size, cacheBytes, hasData: activeData !== null, bins: activeData?.bins ?? 0, inFlight: inFlight !== null || pendingRequestId !== null, pollScheduled: pollTimer !== null, epoch})
+      snapshot: () => ({enabled, restricted, trackId: activeTrackId, cacheKey: activeCacheKey, status, reason, cacheSize: cache.size, cacheBytes, hasData: activeData !== null, hasCached: Boolean(activeCacheKey && cache.has(activeCacheKey)), bins: activeData?.bins ?? 0, inFlight: inFlight !== null || pendingRequestId !== null, manualPending, pollScheduled: pollTimer !== null, epoch})
     };
   }
-  const api = {DEFAULT_ACCENT, PRESETS, normalize, contrast, deriveAccent, createAccentController, createBackdropController, createSleeveGesture, createSpectrumController, decodeWaveformSpine, isWaveformDsdTrack, createWaveformSpineController, contextNeighbors, layoutMode};
+  const api = {DEFAULT_ACCENT, PRESETS, normalize, contrast, deriveAccent, createAccentController, createBackdropController, createSleeveGesture, createSpectrumController, decodeWaveformSpine, isWaveformDsdTrack, waveformTrackSignature, waveformCacheKey, createWaveformSpineController, contextNeighbors, layoutMode};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (typeof window === 'undefined' || !window.document) return;
   const helpers = api;
@@ -1283,43 +1436,84 @@
         if (isWaveformRestricted()) return;
         return app().invoke('hifi:cancelWaveform', payload, {quiet: true});
       },
+      now: () => window.performance?.now?.() ?? Date.now(),
       onChange: paintWaveformSpine
     });
     return waveformController;
   }
+  function mergeWaveformTrack(libTrack, playerTrack) {
+    if (!libTrack && !playerTrack) return null;
+    const merged = {...(playerTrack || {}), ...(libTrack || {})};
+    for (const f of WAVEFORM_ID_FIELDS) {
+      if (libTrack && libTrack[f] !== undefined) merged[f] = libTrack[f];
+      else if (playerTrack && playerTrack[f] !== undefined) merged[f] = playerTrack[f];
+    }
+    return merged;
+  }
   function currentWaveformTrackInfo() {
     const player = app().state.player;
     const trackId = player?.source === 'local' ? (player.currentTrackId || player.currentTrack?.id || null) : null;
-    const track = trackId ? (player.currentTrack?.id === trackId ? player.currentTrack : app().getTrack(trackId)) : null;
+    if (typeof trackId !== 'string' || !trackId) return {trackId: null, cacheKey: '', isDsd: false};
+    const libTrack = app().getTrack(trackId) || null;
+    const playerTrack = player.currentTrack?.id === trackId ? player.currentTrack : null;
+    const track = mergeWaveformTrack(libTrack, playerTrack);
     return {
-      trackId: typeof trackId === 'string' && trackId ? trackId : null,
-      isDsd: Boolean(trackId && isWaveformDsdTrack(track, player))
+      trackId,
+      cacheKey: waveformCacheKey(trackId, track),
+      isDsd: isWaveformDsdTrack(track, player)
     };
   }
   function syncWaveformSpine() {
     if (spectrumDisposed) return;
-    const {trackId, isDsd} = currentWaveformTrackInfo();
+    const {trackId, cacheKey, isDsd} = currentWaveformTrackInfo();
     ensureWaveformController().update({
       enabled: isWaveformSpineEnabled(),
       restricted: isWaveformRestricted(),
       trackId,
+      cacheKey,
       isDsd
     });
   }
+  function invalidateWaveformSpine(changedTrackIds) {
+    if (spectrumDisposed || !waveformController) return false;
+    if (changedTrackIds === undefined) return waveformController.invalidate();
+    const idSet = new Set(Array.isArray(changedTrackIds) ? changedTrackIds : []);
+    if (!idSet.size) return false;
+    return waveformController.invalidate(entry => idSet.has(entry.trackId));
+  }
+  function libraryChanged(library, change) {
+    if (spectrumDisposed) return;
+    const tracks = Array.isArray(library?.tracks) ? library.tracks : [];
+    const byId = new Map(tracks.map(track => [track.id, track]));
+    const changedIds = new Set(Array.isArray(change?.changedTrackIds) ? change.changedTrackIds : []);
+    if (waveformController) {
+      waveformController.invalidate(entry => {
+        if (!change?.full && !change?.structural && !changedIds.has(entry.trackId)) return false;
+        const latest = byId.get(entry.trackId);
+        if (!latest) return true;
+        if (!change?.full && changedIds.has(entry.trackId) && change?.structural === true) return true;
+        return waveformCacheKey(entry.trackId, latest) !== entry.cacheKey;
+      });
+    }
+    syncWaveformSpine();
+  }
   api.syncWaveformSpine = syncWaveformSpine;
+  api.invalidateWaveformSpine = invalidateWaveformSpine;
+  api.libraryChanged = libraryChanged;
   api.isWaveformSpineEnabled = isWaveformSpineEnabled;
   api.getWaveformSpineState = () => {
+    const info = currentWaveformTrackInfo();
     const snap = waveformController?.snapshot() || {
       enabled: isWaveformSpineEnabled(), restricted: isWaveformRestricted(),
-      trackId: currentWaveformTrackInfo().trackId, status: isWaveformSpineEnabled() ? 'idle' : 'off',
-      reason: null, cacheSize: 0, cacheBytes: 0, hasData: false, bins: 0, inFlight: false, pollScheduled: false, epoch: 0
+      trackId: info.trackId, cacheKey: info.cacheKey, status: isWaveformSpineEnabled() ? 'idle' : 'off',
+      reason: null, cacheSize: 0, cacheBytes: 0, hasData: false, hasCached: false, bins: 0, inFlight: false, manualPending: false, pollScheduled: false, epoch: 0
     };
-    const info = currentWaveformTrackInfo();
     return {
       ...snap,
       enabled: isWaveformSpineEnabled(),
       restricted: isWaveformRestricted(),
       trackId: info.trackId,
+      cacheKey: info.cacheKey,
       status: info.isDsd && info.trackId ? 'unsupported' : snap.status,
       reason: info.isDsd && info.trackId ? 'dsd' : snap.reason,
       active: isWaveformSpineActive()

@@ -2121,7 +2121,8 @@
   function acceptLibrary(library, change) {
     state.library = library;
     if (!state.ready) return;
-    if (change.full || change.statusChanged) { paintLibraryStatus(); extensions.glass?.syncWaveformSpine?.(); }
+    if (change.full || change.statusChanged) paintLibraryStatus();
+    extensions.glass?.libraryChanged?.(library, change);
     if (change.full || change.structural || change.playlistsChanged || change.foldersChanged) { if (state.immersive || state.browseSource !== 'local') state.viewDirty = true; else render(); }
     syncLocateButtons();
     refreshTrackCovers(change.coverTrackIds);

@@ -1515,10 +1515,11 @@
     if (contextTimer !== null) { clearTimeout(contextTimer); contextTimer = null; }
   }
   function scheduleContextRead(delay, attempt = 0) {
+    if (lifecycleController?.signal?.aborted) return;
     const token = contextRevision;
     contextTimer = setTimeout(() => {
       contextTimer = null;
-      if (token !== contextRevision || !state.immersive || contextKey !== playbackContextKey()) return;
+      if (lifecycleController?.signal?.aborted || token !== contextRevision || !state.immersive || contextKey !== playbackContextKey()) return;
       if (app.isPlaybackPending()) scheduleContextRead(CONTEXT_LEGACY_MS, attempt);
       else void loadPlaybackContext(false, attempt);
     }, delay);
@@ -1538,7 +1539,7 @@
     }
   }
   async function loadPlaybackContext(clearFirst = true, attempt = 0) {
-    if (!state.immersive) return;
+    if (lifecycleController?.signal?.aborted || !state.immersive) return;
     clearContextTimer();
     const source = state.player.source, body = $('cabinQueueBody');
     const key = playbackContextKey(), token = ++contextRevision;
@@ -1552,10 +1553,10 @@
     if (clearFirst) showContextLoading(body, source);
     if (contextReads.has(source)) return;
     contextReads.add(source);
-    const isCurrent = () => token === contextRevision && state.immersive && key === playbackContextKey();
+    const isCurrent = () => !lifecycleController?.signal?.aborted && token === contextRevision && state.immersive && key === playbackContextKey();
     const result = await invoke('player:context', {source}, {quiet: true, isCurrent}).finally(() => contextReads.delete(source));
     if (!isCurrent()) {
-      if (state.immersive && contextLoading && state.player.source === source) void loadPlaybackContext(false);
+      if (!lifecycleController?.signal?.aborted && state.immersive && contextLoading && state.player.source === source) void loadPlaybackContext(false);
       return;
     }
     const player = state.player;
@@ -2664,6 +2665,7 @@
     const statusLabel = isDsd ? 'DSD 不支持波形书脊'
       : envDisabled ? '波形书脊已由环境关闭'
       : wave.status === 'pending' ? '波形书脊生成中…'
+      : wave.status === 'unavailable' && wave.reason === 'timeout' ? '波形书脊生成超时，可重试'
       : restricted ? '受限只读模式（仅可读缓存）'
       : '';
     const actions = [];
@@ -3540,6 +3542,7 @@
     lastSourceOutputName = '';
     if (volumeLimitHintTimer) { clearTimeout(volumeLimitHintTimer); volumeLimitHintTimer = null; }
     lifecycleController?.abort();
+    contextRevision++;
     stopLyricSchedule();
     clearContextTimer();
     cancelCoverMotion();
