@@ -244,9 +244,9 @@ async function setupEnv(t, {native = ownedChild(), sourceRate = 48000, editionKe
     setLibraryRevision: rev => {libraryRevision = rev;}};
 }
 
-test('IPC channel counts stay unchanged at PR2 baseline (SMOKE 19 / RECOVERY 20)', () => {
-  assert.equal(SMOKE_READ_CHANNELS.size, 19);
-  assert.equal(RECOVERY_READ_CHANNELS.size, 20);
+test('IPC channel counts stay aligned after PR3 (SMOKE 20 / RECOVERY 21)', () => {
+  assert.equal(SMOKE_READ_CHANNELS.size, 20);
+  assert.equal(RECOVERY_READ_CHANNELS.size, 21);
 });
 
 test('bootstrap exposes trustedLoudnessCacheEnabled and dspGaplessEnabled switches independently', async t => {

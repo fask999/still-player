@@ -201,6 +201,10 @@
         label: preEmphasisWritable() ? '预加重确认…' : '预加重确认（只读）…', icon: 'status',
         run: () => openPreEmphasisDialog({tracks: [track], title: clean(track.title, '')})
       }] : []),
+      ...(typeof track?.assetId === 'string' && track.assetId && journalEnabled() ? [{
+        label: journalWritable() ? '听音手帐…' : '听音手帐（只读）…', icon: 'edit',
+        run: () => openJournalDialog({mode: 'track', track, title: clean(track.title, '')})
+      }] : []),
       {
         label: '在文件夹中显示', icon: 'folder',
         disabled: !hasTrackId || track.valid === false, dividerBefore: !(typeof track?.assetId === 'string' && track.assetId),
@@ -1157,6 +1161,433 @@
     body.append(listEl, summaryEl, actions);
     syncSubmitState();
   }
+  const JOURNAL_MAX_CHARS = 2000, JOURNAL_MAX_BYTES = 8192, JOURNAL_PAGE_LIMIT = 50;
+  const journalUtf8Encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+  function journalCharCount(text) { return [...String(text || '')].length; }
+  function journalByteLength(text) {
+    const str = String(text || '');
+    if (journalUtf8Encoder) return journalUtf8Encoder.encode(str).length;
+    let bytes = 0;
+    for (const ch of str) {
+      const cp = ch.codePointAt(0);
+      bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    }
+    return bytes;
+  }
+  function journalEnabled() { return state.capabilities?.journalEnabled !== false; }
+  function journalRestricted() {
+    return state.capabilities?.persistUIState === false ||
+      state.library?.status?.readOnly === true ||
+      state.library?.status?.recovered === true ||
+      state.player?.readOnly === true ||
+      state.capabilities?.journalEnabled === false;
+  }
+  function journalWritable() { return journalEnabled() && !journalRestricted(); }
+  function journalReadOnlyMessage() {
+    if (!journalEnabled()) return '听音手帐已由环境关闭（STILL_JOURNAL=0）。';
+    if (state.library?.status?.readOnly === true) return '当前曲库为只读状态，仅可查看已有手帐快照，无法新建、编辑、删除或导出。';
+    if (state.library?.status?.recovered === true) return '当前曲库处于恢复态，仅可查看已有手帐快照，无法新建、编辑、删除或导出。';
+    if (state.player?.readOnly === true) return '当前播放处于只读状态，仅可查看已有手帐快照，无法新建、编辑、删除或导出。';
+    return '当前处于受限只读状态，仅可查看已有手帐快照，无法新建、编辑、删除或导出。';
+  }
+  function journalErrorMessage(code, fallback = '') {
+    switch (code) {
+      case 'ERR_JOURNAL_REVISION': return '该手帐条目已在别处更新，已刷新列表，请核对后重试。';
+      case 'ERR_JOURNAL_LIMIT': return '已达到听音手帐数量或体积上限，旧数据已保全。';
+      case 'ERR_JOURNAL_UNAVAILABLE': return '听音手帐库当前不可用或已损坏，原文件已保留。';
+      case 'ERR_JOURNAL_NOT_FOUND': return '未找到该手帐条目，可能已被删除，已刷新列表。';
+      case 'ERR_REPORT_DESTINATION': return '导出目标路径无效或不受允许（已拒绝音频/CUE/数据库别名或符号链接）。';
+      case 'ERR_REPORT_WRITE': return '手帐导出写入失败，请检查目标目录权限与空间。';
+      case 'ERR_STILL_BAD_INPUT': return '手帐内容或参数无效（正文上限 2000 字符 / 8192 字节）。';
+      case 'JOURNAL_READ_ONLY': return journalReadOnlyMessage();
+      default: return fallback || '听音手帐操作未完成，请稍后重试。';
+    }
+  }
+  function resolveJournalEditionKey(trackList, explicitKey = '') {
+    if (typeof explicitKey === 'string' && explicitKey.trim()) return explicitKey.trim();
+    const first = (Array.isArray(trackList) ? trackList : []).find(Boolean);
+    if (typeof first?.editionKey === 'string' && first.editionKey.trim()) return first.editionKey.trim();
+    return first && typeof app.albumKey === 'function' ? String(app.albumKey(first) || '').trim() : '';
+  }
+  function formatJournalSnapshot(snap) {
+    if (!snap || typeof snap !== 'object') return '';
+    const parts = [];
+    if (typeof snap.deviceDisplayName === 'string' && snap.deviceDisplayName.trim()) parts.push(snap.deviceDisplayName.trim());
+    if (typeof snap.outputMode === 'string' && snap.outputMode.trim()) {
+      const modeMap = {'wasapi-exclusive': 'WASAPI 独占', 'wasapi-shared': 'WASAPI 共享'};
+      parts.push(modeMap[snap.outputMode] || snap.outputMode.trim());
+    }
+    if (Number.isFinite(snap.sampleRate) && snap.sampleRate > 0) {
+      const khz = snap.sampleRate / 1000;
+      parts.push(`${Number.isInteger(khz) ? khz : khz.toFixed(1)} kHz`);
+    }
+    if (Number.isFinite(snap.bitsPerSample) && snap.bitsPerSample > 0) parts.push(`${Math.round(snap.bitsPerSample)}-bit`);
+    if (typeof snap.transport === 'string' && snap.transport.trim()) parts.push(snap.transport.trim());
+    if (typeof snap.bitPerfect === 'boolean') parts.push(snap.bitPerfect ? 'Bit-Perfect' : '非 Bit-Perfect');
+    if (typeof snap.deemphasisApplied === 'boolean') parts.push(snap.deemphasisApplied ? '已去加重' : '未去加重');
+    if (typeof snap.peqPresetName === 'string' && snap.peqPresetName.trim()) parts.push(`PEQ: ${snap.peqPresetName.trim()}`);
+    if (typeof snap.loudnessMode === 'string' && snap.loudnessMode.trim()) {
+      const lMap = {off: '关闭', track: '逐曲', album: '专辑'};
+      parts.push(`响度: ${lMap[snap.loudnessMode] || snap.loudnessMode.trim()}`);
+    }
+    if (Number.isFinite(snap.positionSec) && snap.positionSec >= 0) parts.push(`位置 ${time(snap.positionSec)}`);
+    return parts.join(' · ');
+  }
+  async function openJournalDialog({mode = 'track', track = null, editionKey = '', tracks = [], title = '', subtitle = ''} = {}) {
+    const resolvedMode = mode === 'edition' || mode === 'orphaned' ? mode : 'track';
+    const trackList = Array.isArray(tracks) ? tracks.filter(Boolean) : [];
+    const targetTrack = resolvedMode === 'track' ? (track || trackList[0] || null) : null;
+    const assetId = typeof targetTrack?.assetId === 'string' && targetTrack.assetId ? targetTrack.assetId : '';
+    const resolvedEditionKey = resolvedMode === 'edition' ? resolveJournalEditionKey(trackList, editionKey) : '';
+    const memberAssetIds = [...new Set(trackList.map(t => t?.assetId).filter(id => typeof id === 'string' && id))];
+    const baseTitle = resolvedMode === 'orphaned'
+      ? '未关联手帐档案'
+      : resolvedMode === 'edition'
+        ? (clean(title, '') ? `唱片手帐 · ${clean(title, '')}` : '唱片手帐')
+        : (clean(title, '') ? `听音手帐 · ${clean(title, '')}` : '听音手帐');
+    const dialogTitle = journalWritable() ? baseTitle : `${baseTitle}（只读）`;
+    const body = node('div', 'pre-dialog jrn-dialog');
+    const owner = setDialog(dialogTitle, body);
+    const current = () => owner === dialogRevision && $('dialog').open && $('dialogBody').contains(body);
+
+    if (!journalEnabled()) {
+      body.append(node('p', 'relocate-warn', journalReadOnlyMessage()));
+      const actions = node('div', 'dialog-actions');
+      actions.append(button('关闭', 'button', resetDialog));
+      body.append(actions);
+      return;
+    }
+    if ((resolvedMode === 'track' && !assetId) || (resolvedMode === 'edition' && !resolvedEditionKey && !memberAssetIds.length)) {
+      body.append(paragraph('当前目标缺少稳定曲目身份或版本标识，无法关联听音手帐。'));
+      const actions = node('div', 'dialog-actions');
+      actions.append(button('关闭', 'button', resetDialog));
+      body.append(actions);
+      return;
+    }
+
+    let items = [], nextCursor = null, total = 0;
+    let loading = false, submitting = false, loadedOnce = false;
+    let backendAvailable = true, backendCorrupted = false, backendReadOnly = false;
+    let errorBanner = '', infoBanner = '';
+    let editing = null, draftBody = '', capturePlayback = false, confirmDeleteId = null;
+    const canWrite = () => journalWritable() && backendAvailable && !backendCorrupted && !backendReadOnly;
+    const canCreate = () => (resolvedMode === 'track' && Boolean(assetId)) ||
+      (resolvedMode === 'edition' && Boolean(resolvedEditionKey) && memberAssetIds.length <= 100);
+
+    function listPayload(cursor = null) {
+      const payload = {limit: JOURNAL_PAGE_LIMIT};
+      if (resolvedMode === 'orphaned') payload.orphanedOnly = true;
+      else if (resolvedMode === 'edition') payload.editionKey = resolvedEditionKey;
+      else payload.assetId = assetId;
+      if (cursor) payload.cursor = cursor;
+      return payload;
+    }
+
+    async function fetchEntries({cursor = null, append = false, preserveBanner = false} = {}) {
+      if (loading || !journalEnabled()) return;
+      loading = true;
+      if (!preserveBanner) errorBanner = '';
+      renderDialog();
+      const res = await app.tryInvoke('journal:list', listPayload(cursor), {quiet: true});
+      loading = false;
+      if (!current()) return;
+      loadedOnce = true;
+      if (!res.ok) {
+        errorBanner = journalErrorMessage(res.code, res.error);
+        if (res.code === 'ERR_JOURNAL_UNAVAILABLE') backendAvailable = false;
+        renderDialog();
+        return;
+      }
+      const data = res.value || {};
+      backendAvailable = data.available !== false;
+      backendCorrupted = data.corrupted === true;
+      backendReadOnly = data.readOnly === true;
+      const pageItems = Array.isArray(data.items) ? data.items : [];
+      if (append) {
+        const seen = new Set(items.map(it => it?.entryId).filter(Boolean));
+        items = [...items, ...pageItems.filter(it => !it?.entryId || !seen.has(it.entryId))];
+      } else {
+        items = pageItems;
+      }
+      nextCursor = typeof data.nextCursor === 'string' && data.nextCursor ? data.nextCursor : null;
+      total = Number.isSafeInteger(data.total) && data.total >= 0 ? data.total : items.length;
+      renderDialog();
+    }
+
+    async function runExport(format, scope, entryId = '') {
+      if (!canWrite() || submitting) return;
+      submitting = true;
+      errorBanner = '';
+      infoBanner = '';
+      renderDialog();
+      try {
+        const payload = {format, scope, ...(scope === 'entry' && entryId ? {entryId} : {})};
+        const res = await app.tryInvoke('journal:export', payload, {quiet: true});
+        if (!current()) return;
+        if (!res.ok) {
+          errorBanner = journalErrorMessage(res.code, res.error);
+          notify(errorBanner, {tone: 'error'});
+          return;
+        }
+        if (res.value?.saved === true) {
+          infoBanner = format === 'md' ? '已导出为 Markdown。' : '已导出为 JSON。';
+          notify(infoBanner);
+        }
+      } finally {
+        submitting = false;
+        if (current()) renderDialog();
+      }
+    }
+
+    async function runSave() {
+      if (!canWrite() || submitting) return;
+      const chars = journalCharCount(draftBody), bytes = journalByteLength(draftBody);
+      if (!draftBody.trim() || chars > JOURNAL_MAX_CHARS || bytes > JOURNAL_MAX_BYTES) return;
+      submitting = true;
+      errorBanner = '';
+      infoBanner = '';
+      renderDialog();
+      let shouldRefresh = false;
+      try {
+        const payload = editing
+          ? {
+              entryId: editing.entryId,
+              expectedRevision: editing.revision,
+              targetKind: editing.targetKind === 'edition' ? 'edition' : 'track',
+              ...(editing.targetKind === 'track' && editing.assetIds?.[0] ? {assetId: editing.assetIds[0]} : {}),
+              ...(editing.targetKind === 'edition' && resolvedEditionKey ? {editionKey: resolvedEditionKey} : {}),
+              body: draftBody
+            }
+          : {
+              targetKind: resolvedMode === 'edition' ? 'edition' : 'track',
+              ...(resolvedMode === 'edition' ? {editionKey: resolvedEditionKey} : {assetId}),
+              body: draftBody,
+              capturePlayback: Boolean(capturePlayback)
+            };
+        const res = await app.tryInvoke('journal:save', payload, {quiet: true});
+        if (!current()) return;
+        if (!res.ok) {
+          errorBanner = journalErrorMessage(res.code, res.error);
+          notify(errorBanner, {tone: 'error'});
+          if (res.code === 'ERR_JOURNAL_REVISION' || res.code === 'ERR_JOURNAL_NOT_FOUND') {
+            editing = null;
+            draftBody = '';
+            capturePlayback = false;
+            shouldRefresh = true;
+          }
+          return;
+        }
+        editing = null;
+        draftBody = '';
+        capturePlayback = false;
+        confirmDeleteId = null;
+        infoBanner = '已保存听音手帐。';
+        notify(infoBanner);
+        shouldRefresh = true;
+      } finally {
+        submitting = false;
+        if (current()) {
+          if (shouldRefresh) await fetchEntries({append: false, preserveBanner: true});
+          else renderDialog();
+        }
+      }
+    }
+
+    async function runDelete(entry) {
+      if (!canWrite() || submitting || !entry?.entryId) return;
+      submitting = true;
+      errorBanner = '';
+      infoBanner = '';
+      renderDialog();
+      let shouldRefresh = false;
+      try {
+        const res = await app.tryInvoke('journal:delete', {entryId: entry.entryId, expectedRevision: entry.revision}, {quiet: true});
+        if (!current()) return;
+        if (!res.ok) {
+          errorBanner = journalErrorMessage(res.code, res.error);
+          notify(errorBanner, {tone: 'error'});
+          confirmDeleteId = null;
+          if (res.code === 'ERR_JOURNAL_REVISION' || res.code === 'ERR_JOURNAL_NOT_FOUND') shouldRefresh = true;
+          return;
+        }
+        if (editing?.entryId === entry.entryId) { editing = null; draftBody = ''; capturePlayback = false; }
+        confirmDeleteId = null;
+        infoBanner = '已删除该条手帐。';
+        notify(infoBanner);
+        shouldRefresh = true;
+      } finally {
+        submitting = false;
+        if (current()) {
+          if (shouldRefresh) await fetchEntries({append: false, preserveBanner: true});
+          else renderDialog();
+        }
+      }
+    }
+
+    function renderDialog({focusEditor = false} = {}) {
+      if (!current()) return;
+      body.replaceChildren();
+      const writable = canWrite();
+      if (clean(subtitle, '')) body.append(paragraph(clean(subtitle, '')));
+      if (journalRestricted()) body.append(node('p', 'relocate-warn', journalReadOnlyMessage()));
+      else if (backendCorrupted) body.append(node('p', 'relocate-warn', '听音手帐库已损坏或版本不受支持，原文件已保留，当前仅可只读查看。'));
+      else if (backendReadOnly) body.append(node('p', 'relocate-warn', '听音手帐库当前处于只读保护状态，无法写入、删除或导出。'));
+      else if (!backendAvailable) body.append(node('p', 'relocate-warn', '听音手帐库当前不可用，原文件已保留。'));
+      if (resolvedMode === 'edition' && memberAssetIds.length > 100) {
+        body.append(node('p', 'relocate-warn', '当前唱片超过 100 首曲目上限，无法新建唱片手帐，可改为记录单曲手帐。'));
+      }
+      if (errorBanner) {
+        const errEl = node('p', 'relocate-warn', errorBanner);
+        errEl.setAttribute('role', 'alert');
+        body.append(errEl);
+      }
+      if (infoBanner) body.append(node('p', 'pre-summary', infoBanner));
+
+      if (writable) {
+        const exportBar = node('div', 'jrn-a');
+        const exportMd = button('导出 Markdown', 'button', () => runExport('md', 'all'));
+        const exportJson = button('导出 JSON', 'button', () => runExport('json', 'all'));
+        exportMd.disabled = submitting;
+        exportJson.disabled = submitting;
+        exportBar.append(exportMd, exportJson);
+        body.append(exportBar);
+      }
+
+      if (writable && (editing !== null || canCreate())) {
+        const editorSec = section(editing ? '编辑手帐' : (resolvedMode === 'edition' ? '新建唱片手帐' : '新建曲目手帐'));
+        if (editing) editorSec.append(paragraph('编辑已有条目不会重新拍摄回放快照。'));
+        const textarea = node('textarea', 'jrn-t');
+        textarea.id = 'journalBodyInput';
+        textarea.placeholder = '记下此刻听感、版本差异或录音笔记（最多 2000 字符 / 8192 字节）';
+        textarea.setAttribute('aria-label', '听音手帐正文');
+        textarea.value = draftBody;
+        textarea.disabled = submitting;
+        const counterMeta = node('div', 'pre-row-meta');
+        const counterEl = node('small', '', '');
+        counterEl.dataset.journalCounter = 'true';
+        counterMeta.append(counterEl);
+
+        const saveBtn = button(editing ? '保存修改' : '保存手帐', 'button primary', () => runSave());
+        const syncCounter = () => {
+          const chars = journalCharCount(draftBody), bytes = journalByteLength(draftBody);
+          const over = chars > JOURNAL_MAX_CHARS || bytes > JOURNAL_MAX_BYTES;
+          counterEl.textContent = `${chars} / ${JOURNAL_MAX_CHARS} 字符 · ${bytes} / ${JOURNAL_MAX_BYTES} 字节${over ? ' · 已超出上限' : ''}`;
+          counterEl.className = over ? 'is-warn' : '';
+          saveBtn.disabled = submitting || !canWrite() || !draftBody.trim() || over;
+        };
+        textarea.addEventListener('input', () => {
+          draftBody = textarea.value;
+          syncCounter();
+        });
+        editorSec.append(textarea, counterMeta);
+
+        if (!editing) {
+          const captureLabel = node('label', 'relocate-check');
+          const captureInput = node('input');
+          captureInput.type = 'checkbox';
+          captureInput.checked = capturePlayback;
+          captureInput.disabled = submitting;
+          captureInput.dataset.journalCapture = 'true';
+          captureInput.addEventListener('change', () => { capturePlayback = Boolean(captureInput.checked); });
+          captureLabel.append(captureInput, node('span', '', '记录此刻播放状态'));
+          editorSec.append(captureLabel);
+        }
+
+        const editorActions = node('div', 'jrn-a');
+        editorActions.append(saveBtn);
+        if (editing) {
+          const cancelEdit = button('取消编辑', 'button', () => {
+            editing = null;
+            draftBody = '';
+            capturePlayback = false;
+            renderDialog();
+          });
+          cancelEdit.disabled = submitting;
+          editorActions.append(cancelEdit);
+        }
+        editorSec.append(editorActions);
+        syncCounter();
+        body.append(editorSec);
+        if (focusEditor) textarea.focus?.();
+      }
+
+      const listSec = section(resolvedMode === 'orphaned' ? '未关联档案列表' : '手帐记录');
+      const countText = total > items.length ? `已加载 ${items.length} / ${total} 条` : `共 ${total} 条`;
+      listSec.append(node('p', 'pre-summary', loadedOnce ? countText : '正在读取听音手帐…'));
+      if (loadedOnce && !items.length) {
+        listSec.append(paragraph(resolvedMode === 'orphaned' ? '暂无未关联的手帐档案。' : '还没有听音手帐记录。'));
+      } else if (items.length) {
+        const listEl = node('div', 'pre-list');
+        for (const entry of items) {
+          const card = node('div', 'pre-row');
+          card.dataset.entryId = entry.entryId || '';
+          const meta = node('div', 'pre-row-meta');
+          const kindLabel = entry.targetKind === 'edition' ? '唱片' : '单曲';
+          meta.append(node('strong', '', `${clean(entry.titleSnapshot, '未命名')} · ${kindLabel}`));
+          const subParts = [
+            clean(entry.artistSnapshot, ''),
+            clean(entry.albumSnapshot, ''),
+            clean(entry.updatedAt || entry.createdAt, ''),
+            Number.isSafeInteger(entry.revision) ? `r${entry.revision}` : ''
+          ].filter(Boolean);
+          if (subParts.length) meta.append(node('small', '', subParts.join(' · ')));
+          if (typeof entry.editionHint === 'string' && entry.editionHint.trim()) {
+            meta.append(node('small', 'is-detected', `原版本提示：${entry.editionHint.trim()}`));
+          }
+          if (entry.orphaned === true) {
+            const orphanEl = node('small', 'is-warn', '未关联档案（曲目已移除或文件已替换）');
+            orphanEl.dataset.journalOrphan = 'true';
+            meta.append(orphanEl);
+          }
+          const snapText = formatJournalSnapshot(entry.playbackSnapshot);
+          if (snapText) meta.append(node('small', '', `回放快照：${snapText}`));
+          const contentEl = node('p', 'jrn-b', entry.body || '');
+          card.append(meta, contentEl);
+
+          if (writable) {
+            const rowActions = node('div', 'jrn-a');
+            if (confirmDeleteId === entry.entryId) {
+              const confirmBtn = button('确认删除', 'button danger', () => runDelete(entry));
+              const cancelBtn = button('取消', 'button', () => { confirmDeleteId = null; renderDialog(); });
+              confirmBtn.disabled = submitting;
+              cancelBtn.disabled = submitting;
+              rowActions.append(confirmBtn, cancelBtn);
+            } else {
+              const editBtn = button('编辑', 'button', () => {
+                editing = entry;
+                draftBody = entry.body || '';
+                capturePlayback = false;
+                confirmDeleteId = null;
+                renderDialog({focusEditor: true});
+              });
+              const expMd = button('导出 MD', 'button', () => runExport('md', 'entry', entry.entryId));
+              const expJson = button('导出 JSON', 'button', () => runExport('json', 'entry', entry.entryId));
+              const delBtn = button('删除', 'button danger', () => { confirmDeleteId = entry.entryId; renderDialog(); });
+              editBtn.disabled = submitting;
+              expMd.disabled = submitting;
+              expJson.disabled = submitting;
+              delBtn.disabled = submitting;
+              rowActions.append(editBtn, expMd, expJson, delBtn);
+            }
+            card.append(rowActions);
+          }
+          listEl.append(card);
+        }
+        listSec.append(listEl);
+        if (nextCursor) {
+          const moreBtn = button(loading ? '加载中…' : '加载更多', 'button', () => fetchEntries({cursor: nextCursor, append: true}));
+          moreBtn.disabled = loading || submitting;
+          listSec.append(moreBtn);
+        }
+      }
+      body.append(listSec);
+      const footerActions = node('div', 'dialog-actions');
+      footerActions.append(button('关闭', 'button', resetDialog));
+      body.append(footerActions);
+    }
+
+    await fetchEntries({append: false});
+  }
   let m3u8ImportPending = false;
   async function importM3U8() {
     if (m3u8ImportPending) return null;
@@ -1295,6 +1726,15 @@
       actions.push({label: '管理版本分组…', icon: 'album', dividerBefore: true, run: () => openEditionManagerDialog({tracks: ordered, title: menuTitle})});
       if (hasPreEmphasisCandidates(ordered)) {
         actions.push({label: preEmphasisWritable() ? '预加重确认…' : '预加重确认（只读）…', icon: 'status', run: () => openPreEmphasisDialog({tracks: ordered, title: menuTitle})});
+      }
+      if (journalEnabled()) {
+        const isSingleTrack = detail?.type !== 'album' && ordered.length === 1;
+        actions.push({
+          label: journalWritable() ? '听音手帐…' : '听音手帐（只读）…', icon: 'edit',
+          run: () => openJournalDialog(isSingleTrack
+            ? {mode: 'track', track: ordered[0], title: clean(ordered[0].title, menuTitle)}
+            : {mode: 'edition', editionKey: detail?.type === 'album' ? detail.key : resolveJournalEditionKey(ordered), tracks: ordered, title: menuTitle})
+        });
       }
     }
     app.openContextMenu({title: menuTitle, actions, anchor});
@@ -2686,12 +3126,23 @@
     }
     return actions;
   }
+  function journalListeningActions() {
+    if (!journalEnabled()) return [];
+    const track = currentTrack();
+    if (typeof track?.assetId !== 'string' || !track.assetId) return [];
+    return [{
+      label: journalWritable() ? '听音手帐…' : '听音手帐（只读）…',
+      icon: 'edit',
+      run: () => openJournalDialog({mode: 'track', track, title: clean(track.title, '')})
+    }];
+  }
   function openAbLoopContextMenu(anchor, relFrame = null) {
     const phase = abLoopState()?.phase || 'off';
     const eligible = abLoopEligible();
     const canClear = canClearAbLoop();
     const waveActions = waveformContextActions();
-    if (!eligible && !canClear && !waveActions.length) return;
+    const journalActions = journalListeningActions();
+    if (!eligible && !canClear && !waveActions.length && !journalActions.length) return;
     const hasFrame = Number.isSafeInteger(relFrame) && relFrame >= 0;
     const actions = [];
     if (eligible || canClear) {
@@ -2720,8 +3171,11 @@
     if (waveActions.length) {
       actions.push(...waveActions.map((entry, idx) => idx === 0 && actions.length ? {...entry, dividerBefore: true} : entry));
     }
+    if (journalActions.length) {
+      actions.push(...journalActions.map((entry, idx) => idx === 0 && actions.length ? {...entry, dividerBefore: true} : entry));
+    }
     app.openContextMenu({
-      title: eligible || canClear ? 'A-B 段落针脚' : '波形书脊',
+      title: eligible || canClear ? 'A-B 段落针脚' : (waveActions.length ? '波形书脊' : '听音手帐'),
       anchor,
       actions
     });
@@ -2754,7 +3208,7 @@
   }
   const waveSeekEl = $('waveSeek');
   if (waveSeekEl) {
-    const canOpenWaveMenu = () => abLoopEligible() || canClearAbLoop() || waveformContextActions().length > 0;
+    const canOpenWaveMenu = () => abLoopEligible() || canClearAbLoop() || waveformContextActions().length > 0 || journalListeningActions().length > 0;
     waveSeekEl.addEventListener('contextmenu', event => {
       if (!state.immersive || !canOpenWaveMenu()) return;
       event.preventDefault();
@@ -3551,6 +4005,6 @@
     reducedMotionMedia?.removeEventListener?.('change', motionPreferenceChanged);
     document.removeEventListener?.('visibilitychange', onVisibilityChange);
   }
-  return Object.freeze({trackActions, playlistActions, openTrackMenu, openPlaylistMenu, openCollectionMenu, openMultiTrackMenu, openEditionManagerDialog, openPreEmphasisDialog, openRelocateDialog, choosePlaylistForTracks, confirmRemoveTracks, addTracksToQueue, importM3U8, renderQualityView, appendAlbumDetailMeta, formatEditionDisplay, createWorkHeader, createVirtualWorkLayout, flashVolumeLimit, setEndLatch, syncOrderLatchMenu, getAbLoopContext, triggerAbLoop, handleAbLoopKey, openAbLoopContextMenu, resumeFromBookmark, receiveBookmark, flushPendingBookmark, syncBookmarkBootstrap, suppressBookmark, noteBookmarkCleared, showQueue, showAudioSettings, getAudioOutputLabel, playerChanged, settingsChanged, libraryChanged, enterImmersive, leaveImmersive, openLyrics, layoutChanged, stashSettingsControls, registerSettingsSection, dispose});
+  return Object.freeze({trackActions, playlistActions, openTrackMenu, openPlaylistMenu, openCollectionMenu, openMultiTrackMenu, openEditionManagerDialog, openPreEmphasisDialog, openJournalDialog, openRelocateDialog, choosePlaylistForTracks, confirmRemoveTracks, addTracksToQueue, importM3U8, renderQualityView, appendAlbumDetailMeta, formatEditionDisplay, createWorkHeader, createVirtualWorkLayout, flashVolumeLimit, setEndLatch, syncOrderLatchMenu, getAbLoopContext, triggerAbLoop, handleAbLoopKey, openAbLoopContextMenu, resumeFromBookmark, receiveBookmark, flushPendingBookmark, syncBookmarkBootstrap, suppressBookmark, noteBookmarkCleared, showQueue, showAudioSettings, getAudioOutputLabel, playerChanged, settingsChanged, libraryChanged, enterImmersive, leaveImmersive, openLyrics, layoutChanged, stashSettingsControls, registerSettingsSection, dispose});
   }});
 })();

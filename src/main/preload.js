@@ -7,6 +7,7 @@ const channels = new Set([
   'source:status', 'backend:retry',
   'library:list', 'library:quality', 'library:requestCovers', 'library:import', 'library:refresh', 'library:remove', 'library:reveal',
   'library:watchStatus', 'library:relocatePreview', 'library:relocateApply', 'edition:listOverrides', 'edition:updateOverride', 'library:setPreEmphasisOverride',
+  'journal:list', 'journal:save', 'journal:delete', 'journal:export',
   'playlist:importM3U8', 'playlist:exportM3U8', 'playlist:create', 'playlist:rename', 'playlist:delete', 'playlist:addTracks', 'playlist:removeItem', 'playlist:moveItem',
   'player:resumeBookmark', 'player:endLatch', 'player:abLoop',
   'player:state', 'player:context', 'player:spectrum', 'player:play', 'player:toggle', 'player:pause', 'player:stop', 'player:next', 'player:previous', 'player:seek', 'player:volume', 'player:order',

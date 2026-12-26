@@ -143,6 +143,12 @@
       "path": "src/main/ipc-handlers.js"
     },
     {
+      "path": "src/main/journal-store.js"
+    },
+    {
+      "path": "src/main/journal-store-worker.js"
+    },
+    {
       "path": "src/main/library-metadata.js"
     },
     {

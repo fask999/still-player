@@ -88,6 +88,56 @@
           return out;
         })(),
         {id: 'cmd:settings', group: '音频', icon: 'settings', title: '音频与设置', sub: '', hint: '', run: () => extensions.features?.showAudioSettings?.('audio')},
+        ...(() => {
+          if (app.state.capabilities?.journalEnabled === false) return [];
+          const restricted = app.state.capabilities?.persistUIState === false ||
+            app.state.library?.status?.readOnly === true ||
+            app.state.library?.status?.recovered === true ||
+            app.state.player?.readOnly === true;
+          const hint = restricted ? '只读' : '';
+          const stored = app.getTrack?.(app.state.player?.currentTrackId);
+          const track = stored && app.state.player?.currentTrack ? {...app.state.player.currentTrack, ...stored} : (stored || app.state.player?.currentTrack || null);
+          const hasAsset = typeof track?.assetId === 'string' && Boolean(track.assetId);
+          const edKey = hasAsset ? (track.editionKey || (typeof app.albumKey === 'function' ? app.albumKey(track) : '')) : '';
+          const out = [];
+          if (hasAsset) {
+            out.push({
+              id: 'cmd:journal-track',
+              group: '手帐',
+              icon: 'edit',
+              title: '打开当前曲目手帐',
+              sub: clean(track.title, ''),
+              hint,
+              run: () => extensions.features?.openJournalDialog?.({mode: 'track', track, title: clean(track.title, '')})
+            });
+          }
+          if (edKey) {
+            const albumTracks = app.tracks().filter(t => {
+              const k = t?.editionKey || (typeof app.albumKey === 'function' ? app.albumKey(t) : '');
+              return k && k === edKey;
+            });
+            const albumTitle = clean(track.album || track.editionShortLabel, '');
+            out.push({
+              id: 'cmd:journal-edition',
+              group: '手帐',
+              icon: 'edit',
+              title: '打开当前唱片手帐',
+              sub: albumTitle,
+              hint,
+              run: () => extensions.features?.openJournalDialog?.({mode: 'edition', editionKey: edKey, tracks: albumTracks.length ? albumTracks : [track], title: albumTitle})
+            });
+          }
+          out.push({
+            id: 'cmd:journal-orphaned',
+            group: '手帐',
+            icon: 'edit',
+            title: '查看未关联手帐档案',
+            sub: '已移除或被替换曲目的只读归档',
+            hint,
+            run: () => extensions.features?.openJournalDialog?.({mode: 'orphaned', title: '未关联手帐档案'})
+          });
+          return out;
+        })(),
         ...(writable ? [
           {id: 'cmd:import-folder', group: '曲库', icon: 'folder', title: '导入文件夹', sub: '', hint: '', run: () => app.importMusic('folder')},
           {id: 'cmd:import-files', group: '曲库', icon: 'plus', title: '导入文件', sub: '', hint: '', run: () => app.importMusic('files')},

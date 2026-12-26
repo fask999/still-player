@@ -8,11 +8,12 @@ const {emptySpectrum} = require('./empty-spectrum');
 const {qualityInput, emptyQuality} = require('./quality-query');
 const {createPlaybackCoordinator} = require('./playback-coordinator');
 const {createPlaybackContextService, canonicalPlaybackContextPath} = require('./playback-context');
-const {fields, isManualEditionId} = require('./edition-overrides');
+const {fields, isAssetId, isManualEditionId} = require('./edition-overrides');
 const {sanitizeAbLoopPayload, publicAbLoopResult} = require('./ab-loop');
 const pre = require('./pre-emphasis');
 const {createWaveformService} = require('./waveform-spine');
-const RECOVERY_READ_CHANNELS = new Set(['hifi:getWaveform', 'app:bootstrap', 'app:window', 'app:openDataFolder', 'app:restoreInfo', 'app:exportDiagnostics',
+const journalStoreApi = require('./journal-store');
+const RECOVERY_READ_CHANNELS = new Set(['journal:list', 'hifi:getWaveform', 'app:bootstrap', 'app:window', 'app:openDataFolder', 'app:restoreInfo', 'app:exportDiagnostics',
   'app:safeOwnedExitStatus', 'source:status', 'library:list', 'library:quality', 'settings:get', 'player:state', 'player:context', 'player:spectrum',
   'queue:list', 'audio:outputs', 'audio:details', 'desktop:status', 'library:watchStatus', 'edition:listOverrides']);
 const READ_ONLY_MESSAGE = '安全退出尚未完成；当前仅保留只读状态与诊断，播放和更改操作已关闭。请查看诊断后再次退出。';
@@ -355,7 +356,7 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
   libraryView, resumeBookmark, libraryWatcher, libraryRelocate, runEditionEdit = action => action(), exportDiagnostics, observeDiagnosticPlayer, observeDiagnosticSources, getLyricsTrack, decorateLibrarySnapshot = value => value, decorateTrack, decorateLibraryTrack = decorateTrack, readSpectrum, spectrumSupported = false, hifiAnalysis, analysisStore, abxPreview,
   waveformService, waveformRuntime, smokeMode = false,
   abxAlignmentEnabled = true, stftEnabled = true, reportExportEnabled = true,
-  trustedLoudnessCacheEnabled = true, dspGaplessEnabled = true, abLoopEnabled = true, showSaveDialog}) {
+  trustedLoudnessCacheEnabled = true, dspGaplessEnabled = true, abLoopEnabled = true, showSaveDialog, journalStore}) {
   const localPlayback = localEngine || {};
   const playback = coordinator || createPlaybackCoordinator({engines: {local: localPlayback}});
   const withNormalOutput = action => playback.withNormalOutput ? playback.withNormalOutput(action) : action();
@@ -386,6 +387,14 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     return Object.assign(new Error('当前模式不允许生成或取消波形。'), {code: 'ERR_WAVEFORM_RESTRICTED'});
   }
   const reportAllowed = () => reportExportEnabled && persistUIState && hifiAllowed();
+  function journalWriteAllowed() {
+    const state = getRuntimeState();
+    return journalStoreApi.journalEnabled() && persistUIState && unrestricted(state) && !state.restricted && !state.closing && !state.closed;
+  }
+  const journal = journalStore || (typeof dataDir === 'string' && dataDir ? journalStoreApi.createJournalStore({
+    dataDir, persistUIState, getRestricted: () => !journalWriteAllowed(),
+    showSaveDialog: showSaveDialog ?? (options => dialog?.showSaveDialog?.(window?.(), options))
+  }) : null);
   function requireHifi() {
     if (!hifiAllowed()) throw Object.assign(new Error('当前模式已停用音频分析与盲听。'), {code: 'ERR_HIFI_UNAVAILABLE'});
   }
@@ -698,6 +707,117 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     }
     return finalizeLibraryImport('files', await library.importFiles(regularFiles, options));
   }
+  async function journalTracks() {
+    try {
+      if (typeof getLibraryTracks === 'function') {
+        const value = await getLibraryTracks();
+        if (Array.isArray(value)) return value;
+      }
+      if (typeof library?.list === 'function') {
+        const listed = await library.list();
+        if (Array.isArray(listed?.tracks)) return listed.tracks;
+      }
+    } catch {return [];}
+    return [];
+  }
+  function journalText(value) {
+    return typeof value === 'string' ? value.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 500) : '';
+  }
+  function journalHint(track) {
+    const short = journalText(track?.editionShortLabel);
+    if (short) return short;
+    const display = track?.editionDisplay;
+    if (!display || typeof display !== 'object') return null;
+    const parts = ['label', 'country', 'catalogNumber'].map(key => journalText(display[key])).filter(Boolean);
+    return parts.length ? parts.join(' · ').slice(0, 200) : null;
+  }
+  function orderedAssets(tracks) {
+    const ids = [];
+    const seen = new Set();
+    for (const track of [...tracks].sort((a, b) => (a.discNumber || 1) - (b.discNumber || 1) || (a.trackNumber || 0) - (b.trackNumber || 0) || String(a.id || '').localeCompare(String(b.id || '')))) {
+      if (!isAssetId(track?.assetId) || seen.has(track.assetId)) continue;
+      seen.add(track.assetId);
+      ids.push(track.assetId);
+    }
+    return ids;
+  }
+  function editionMembers(tracks, editionKey) {
+    return tracks.filter(track => track?.editionKey === editionKey && !track.editionOrphan && track.editionAmbiguous !== true && track.valid !== false && track.supported !== false && isAssetId(track.assetId));
+  }
+  function requireJournalWrite() {
+    if (!journal || !journalWriteAllowed()) throw journalStoreApi.journalFailure('ERR_JOURNAL_UNAVAILABLE');
+  }
+  async function journalList(p) {
+    const input = journalStoreApi.acceptJournalFields(p, [], ['assetId', 'editionKey', 'orphanedOnly', 'cursor', 'limit']);
+    if (input.assetId != null && !isAssetId(input.assetId)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    if (input.editionKey != null && !journalStoreApi.isEditionKey(input.editionKey)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    if (input.orphanedOnly != null && typeof input.orphanedOnly !== 'boolean') throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    if (input.cursor != null && (typeof input.cursor !== 'string' || !input.cursor || input.cursor.length > 512)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    if (input.limit != null && (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 100)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    const tracks = await journalTracks();
+    const liveAssetIds = orderedAssets(tracks);
+    const query = {liveAssetIds, orphanedOnly: input.orphanedOnly === true};
+    if (Object.hasOwn(input, 'cursor')) query.cursor = input.cursor;
+    if (Object.hasOwn(input, 'limit')) query.limit = input.limit;
+    if (input.assetId) query.assetId = input.assetId;
+    if (input.editionKey) query.anyAssetIds = orderedAssets(editionMembers(tracks, input.editionKey));
+    if (!journal) return {items: [], nextCursor: null, total: 0, available: true, readOnly: true, enabled: journalStoreApi.journalEnabled()};
+    return journal.list(query);
+  }
+  async function journalSave(p) {
+    requireJournalWrite();
+    const input = journalStoreApi.acceptJournalFields(p, ['targetKind', 'body'], ['entryId', 'expectedRevision', 'assetId', 'editionKey', 'capturePlayback']);
+    if (!['track', 'edition'].includes(input.targetKind)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    if (input.capturePlayback != null && typeof input.capturePlayback !== 'boolean') throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    if (input.assetId != null && !isAssetId(input.assetId)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    if (input.editionKey != null && !journalStoreApi.isEditionKey(input.editionKey)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    const body = journalStoreApi.validateJournalBody(input.body);
+    const tracks = await journalTracks();
+    const liveAssetIds = orderedAssets(tracks);
+    if (input.entryId) {
+      if (!journalStoreApi.isEntryId(input.entryId) || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+      return journal.save({entryId: input.entryId, expectedRevision: input.expectedRevision, targetKind: input.targetKind, body, liveAssetIds});
+    }
+    let assetIds, titleSnapshot, artistSnapshot, albumSnapshot, editionHint, editionKey;
+    if (input.targetKind === 'track') {
+      const track = tracks.find(item => item.assetId === input.assetId);
+      if (!track) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+      assetIds = [track.assetId];
+      titleSnapshot = journalText(track.title);
+      artistSnapshot = journalText(track.artist);
+      albumSnapshot = journalText(track.album);
+      editionHint = journalHint(track);
+    } else {
+      editionKey = input.editionKey;
+      const members = editionMembers(tracks, editionKey);
+      assetIds = orderedAssets(members);
+      if (assetIds.length > journalStoreApi.MAX_JOURNAL_EDITION_ASSETS) throw journalStoreApi.journalFailure('ERR_JOURNAL_LIMIT');
+      if (!assetIds.length) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+      titleSnapshot = journalText(members.find(item => journalText(item.album))?.album) || journalText(members[0]?.title);
+      artistSnapshot = journalText(members.find(item => journalText(item.albumArtist))?.albumArtist) || journalText(members.find(item => journalText(item.artist))?.artist);
+      albumSnapshot = titleSnapshot;
+      editionHint = members.map(journalHint).find(Boolean) || null;
+    }
+    let playbackSnapshot = null;
+    if (input.capturePlayback === true) {
+      let state = null;
+      try {state = await player();} catch {state = null;}
+      playbackSnapshot = journalStoreApi.provePlaybackSnapshot(state, {targetKind: input.targetKind, assetIds, editionKey});
+    }
+    return journal.save({targetKind: input.targetKind, assetIds, titleSnapshot, artistSnapshot, albumSnapshot, editionHint, body, playbackSnapshot, liveAssetIds});
+  }
+  async function journalDelete(p) {
+    requireJournalWrite();
+    const input = journalStoreApi.acceptJournalFields(p, ['entryId', 'expectedRevision']);
+    return journal.delete(input);
+  }
+  async function journalExport(p) {
+    requireJournalWrite();
+    const input = journalStoreApi.acceptJournalFields(p, ['format', 'scope'], ['entryId']);
+    const tracks = await journalTracks();
+    const choose = showSaveDialog ?? (options => dialog.showSaveDialog(window?.(), options));
+    return journal.exportJournal(input, {chooser: choose, liveAssetIds: orderedAssets(tracks)});
+  }
   const h = {
     'app:safeOwnedExitStatus': async p => {
       validateSafeOwnedExitPayload(p);
@@ -723,6 +843,7 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
           trustedLoudnessCacheEnabled: Boolean(trustedLoudnessCacheEnabled),
           dspGaplessEnabled: Boolean(dspGaplessEnabled),
           abLoopEnabled: Boolean(abLoopEnabled),
+          journalEnabled: journalStoreApi.journalEnabled(),
           spectrum: spectrumSupported === true},
         safeOwnedExit: {label: '安全退出遗留后台', ...await h['app:safeOwnedExitStatus']({})}, version};
     },
@@ -1182,6 +1303,10 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     'lyrics:bind': p => lyrics.bind({trackId: string(p.trackId), candidate: record(p.candidate)}),
     'lyrics:offset': p => lyrics.setOffset({trackId: string(p.trackId), offsetMs: numeric(p.offsetMs, -600000, 600000, 'lyrics offset')}),
     'lyrics:unbind': p => lyrics.unbind({trackId: string(p.trackId)}),
+    'journal:list': async p => journalList(p),
+    'journal:save': async p => journalSave(p),
+    'journal:delete': async p => journalDelete(p),
+    'journal:export': async p => journalExport(p),
     'lyrics:import': async p => {
       const trackId = string(p.trackId);
       if (!await (getLyricsTrack || (id => library.getTrack(id)))(trackId)) throw new Error('Track not found');
@@ -1213,7 +1338,8 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     }
     return handler(payload, caller);
   };
-  Object.defineProperties(h, {closePlaybackContext: {value: () => {cancelHifi(); return playbackContext.close();}},
+  Object.defineProperties(h, {closePlaybackContext: {value: () => {cancelHifi(); return Promise.all([playbackContext.close(), journal?.close()]);}},
+    journalStore: {value: journal},
     invalidatePlaybackContext: {value: () => playbackContext.invalidate()}, readRuntimeStatus: {value: readRuntimeStatus},
     reportService: {value: reports}, cancelHifi: {value: cancelHifi}, waveformService: {value: waveform}});
   return h;

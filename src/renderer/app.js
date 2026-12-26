@@ -240,6 +240,7 @@
   async function tryInvoke(channel, payload = {}, options = {}) {
     const waveformRestricted = state.capabilities?.persistUIState === false || state.library?.status?.readOnly === true || state.library?.status?.recovered === true || state.player?.readOnly === true;
     if (waveformRestricted && (channel === 'hifi:cancelWaveform' || (channel === 'hifi:getWaveform' && payload?.requestCompute === true) || (channel === 'settings:update' && Object.hasOwn(payload?.patch?.appearance || {}, 'showWaveformSpine')))) return {ok: false, error: '当前处于受限只读状态', code: 'WAVEFORM_RESTRICTED', canceled: false};
+    if ((waveformRestricted || state.capabilities?.journalEnabled === false) && (channel === 'journal:save' || channel === 'journal:delete' || channel === 'journal:export')) return {ok: false, error: '当前处于受限只读状态，无法写入或导出听音手帐。', code: 'JOURNAL_READ_ONLY', canceled: false};
     if (channel === 'library:setPreEmphasisOverride' ? !preEmphasisWritable() : (libraryWriteChannels.has(channel) && !libraryWritable())) {
       const error = '音乐库为只读状态';
       if (!options.quiet) notify(error);

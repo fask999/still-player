@@ -18,6 +18,7 @@ const {createMediaFileReader, isWithin} = require('./media-file-safety');
 const {COVER_LIMITS} = require('./local-covers');
 const {createHifiAnalysis} = require('./hifi-analysis');
 const {createAnalysisStore} = require('./analysis-store');
+const {createJournalStore} = require('./journal-store');
 const {createTrustedLoudnessCache} = require('./trusted-loudness-cache');
 const {createNativeCoverTransform} = require('./native-cover-transform');
 const {createDesktopIntegration, desktopWindowOptions} = require('./desktop-integration');
@@ -253,6 +254,9 @@ async function run({runtimeBoundary} = {}) {
   const analysisStore = createAnalysisStore({dataDir, persistUIState: !smokeMode, sealEnabled: trustedLoudnessCacheEnabled,
     record: (event, details) => runtimeLog.record(event, details)});
   fatalServices.push(() => analysisStore.close());
+  const journalStore = createJournalStore({dataDir, persistUIState: !smokeMode,
+    getRestricted: () => smokeMode || Boolean(shutdownFailure) || failures.isFatal() || shuttingDown});
+  fatalServices.push(() => journalStore.close());
   let libraryWatcher, libraryRelocate, cancelLibraryAnalysis = () => {};
   const persistUIState = !smokeMode;
   const library = createLibraryService({dataDir, analysisStore, resumeBookmark, backgroundProofs: true,
@@ -461,7 +465,7 @@ async function run({runtimeBoundary} = {}) {
   const observePlayer = (state, options) => {if (rememberPlayer(state, options)) diagnosticExport.observePlayer(state);};
   const observeSources = value => {desktop?.observeSources(value); diagnosticExport.observeSources(value);};
   let handlers = createHandlers({library, localEngine: local, coordinator, resumeBookmark, libraryWatcher, libraryRelocate,
-    runEditionEdit: runLibraryEdit, hifiAnalysis, analysisStore, abxPreview, lyrics, settings, dialog, shell, dataDir, emit,
+    runEditionEdit: runLibraryEdit, hifiAnalysis, analysisStore, journalStore, abxPreview, lyrics, settings, dialog, shell, dataDir, emit,
     waveformRuntime: nativeRuntime, smokeMode,
     abxAlignmentEnabled, stftEnabled, reportExportEnabled, trustedLoudnessCacheEnabled, dspGaplessEnabled, abLoopEnabled,
     window: () => mainWindow, version: app.getVersion(), getRestoreInfo, libraryView,
@@ -559,7 +563,7 @@ async function run({runtimeBoundary} = {}) {
   });
   let shutdownWork = null, normalShutdownResult;
   const closeReadServices = () => waitForShutdownServices(
-    closeMetadataCovers(), closeOnlineArtwork(), library.close().finally(() => analysisStore.close()), lyrics.close(), closePublicFetch()
+    closeMetadataCovers(), closeOnlineArtwork(), library.close().finally(() => Promise.all([analysisStore.close(), journalStore.close()])), lyrics.close(), closePublicFetch()
   );
   const beginShutdown = ({forceCloseReadServices = false} = {}) => {
     if (!shutdownWork) {

@@ -62,7 +62,7 @@ function withSmokeLyricsFixture(handlers, {enabled, smokeMode, track} = {}) {
     'lyrics:resolve': async p => {if (p.trackId !== track.id) throw new Error('测试歌词仅适用于当前测试曲目。'); return structuredClone(document);},
     'lyrics:search': async () => ({results: [], source: 'smoke-fixture', status: 'not-found', simulatedUIFixture: true, fixtureLabel})};
 }
-const SMOKE_READ_CHANNELS = new Set(['hifi:getWaveform', 'app:bootstrap', 'app:restoreInfo', 'source:status', 'library:list', 'library:quality', 'library:watchStatus', 'edition:listOverrides',
+const SMOKE_READ_CHANNELS = new Set(['journal:list', 'hifi:getWaveform', 'app:bootstrap', 'app:restoreInfo', 'source:status', 'library:list', 'library:quality', 'library:watchStatus', 'edition:listOverrides',
   'player:state', 'player:context', 'player:spectrum', 'queue:list', 'audio:outputs', 'audio:details', 'settings:get', 'desktop:status', 'lyrics:resolve', 'lyrics:search', 'lyrics:preview']);
 const DEFAULT_SMOKE_PLAN = [
   {action: 'click', selector: '[data-view="library"]'},
