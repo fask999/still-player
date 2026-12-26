@@ -568,7 +568,6 @@ async function run({runtimeBoundary} = {}) {
   const beginShutdown = ({forceCloseReadServices = false} = {}) => {
     if (!shutdownWork) {
       const waveformDone = waveformService.close();
-      void local?.revokeAbLoop?.('shutdown');
       const desktopDone = desktop?.beginShutdown();
       const coordinated = coordinator.beginShutdown().settled;
       const localExit = Promise.resolve().then(() => local.close());

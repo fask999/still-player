@@ -61,6 +61,7 @@ function playbackTrack(value) {
   return Object.freeze(track);
 }
 
+const isExclusiveLoad = load => Boolean(load && (load.output?.mode !== 'default' || load.dsd));
 const stoppedSnapshot = Object.freeze({token: 0, epoch: 0, state: 'stopped', positionNs: 0, durationNs: -1, released: true,
   signalPath: null, submittedSignalPath: null});
 
@@ -99,6 +100,18 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   let playlist = null, cursor = null, shuffle = [], queue = [], queueRevision = 0;
   let autoAllowed = false, ended = null, autoTask = null;
   let lastSubmission = null, outputHealth = null;
+  // The helper is genuinely stopped while a released, resumable occurrence is paused.
+  let pausedHold = null, resumingHold = null, exclusiveTogglePauseIntent = null;
+  const playbackState = () => pausedHold ? 'paused' : native.state;
+  const hasActiveExclusive = () => Boolean(
+    resumingHold ||
+    (!pausedHold && (
+      (native.state === 'playing' && isExclusiveLoad(current)) ||
+      isExclusiveLoad(ended) ||
+      isExclusiveLoad(opening?.load) ||
+      (Boolean(autoTask) && isExclusiveLoad(current))
+    ))
+  );
 
   function report(event) {try {onDiagnostic?.(event);} catch {}}
   function publish() {try {onUpdate?.(snapshot());} catch {}}
@@ -112,6 +125,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   }
   function cancelIntents() {
     intent++;
+    exclusiveTogglePauseIntent = null;
     intentController.abort();
     intentController = new AbortController();
     autoTask = null;
@@ -144,9 +158,14 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     if (['play', 'preview', 'quit', 'cancel'].includes(hint.intent) || ['stop', 'next', 'previous', 'selectPlaybackContext'].includes(hint.method)) {
       abLoop.invalidate({reason: hint.origin || hint.method || hint.intent, keepBookmarkFreeze: true});
     }
+    const wantsExclusivePause = hint.intent === 'command' && hint.source === 'local' &&
+      (hint.method === 'pause' || hint.method === 'toggle') && hasActiveExclusive();
     cancelIntents();
     if (!hint.preserveVolume) cancelVolumeIntents();
-    if (hint.intent !== 'command' || hint.source !== 'local' || !retainedControls.has(hint.method)) disableAuto();
+    if (wantsExclusivePause) {
+      disableAuto();
+      if (hint.method === 'toggle') exclusiveTogglePauseIntent = intent;
+    } else if (hint.intent !== 'command' || hint.source !== 'local' || !retainedControls.has(hint.method)) disableAuto();
     return inFlight?.then(() => {}, () => {}) || Promise.resolve();
   }
   function act(external, run, preserveAuto = false, {volumeOnly = false, release = false} = {}) {
@@ -260,19 +279,32 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       dsdMode: audioPreferences.dsdModeFor(selection?.id), dsdTransportSupported: negotiated.dsdTransport === 1,
       verifiedDsdModes: audioPreferences.dsdModes(selectedDevice()?.id)};
   }
-  function timeline() {
-    if (!current || native.token !== current.token) return {position: 0, duration: 0};
-    const {startNs, stopNs} = current.segment;
-    const end = stopNs >= 0 ? (native.durationNs > 0 ? Math.min(stopNs, native.durationNs) : stopNs) : native.durationNs;
-    const duration = Math.max(0, end - startNs) / NS;
-    const position = Math.max(0, native.positionNs - startNs) / NS;
+  function segmentEnd({stopNs}, durationNs) {
+    return Math.min(stopNs < 0 ? Infinity : stopNs, durationNs > 0 ? durationNs : Infinity);
+  }
+  function releasedClock(load, before) {
+    const {segment} = load;
+    const durationNs = before.durationNs > 0 ? before.durationNs : native.durationNs;
+    const end = segmentEnd(segment, durationNs);
+    const positionNs = integer(native.positionNs, segment.startNs, end) ? native.positionNs
+      : integer(before.positionNs, segment.startNs, end) ? before.positionNs : segment.startNs;
+    return {load, positionNs, durationNs};
+  }
+  function timeline(clock = pausedHold || native) {
+    const valid = Boolean(current && (clock === pausedHold ? pausedHold.load === current : native.token === current.token));
+    if (!valid) return {position: 0, duration: 0};
+    const {startNs} = current.segment;
+    const end = segmentEnd(current.segment, clock.durationNs);
+    const duration = Number.isFinite(end) ? Math.max(0, end - startNs) / NS : 0;
+    const position = Math.max(0, clock.positionNs - startNs) / NS;
     return {position: duration ? Math.min(position, duration) : position, duration};
   }
-  function bookmarkSample() {
-    if (!bookmark || !current || current.removed || current.token !== native.token || !activeState(native.state)) return null;
-    const {position, duration} = timeline();
-    if (native.positionNs < current.segment.startNs || position >= duration) return null;
-    return {source: 'local', state: native.state, track: current.entry.track, segment: current.segment, position, duration};
+  function bookmarkSample(state = playbackState(), clock = pausedHold || native) {
+    const valid = Boolean(current && (clock === pausedHold ? pausedHold.load === current : current.token === native.token));
+    if (!bookmark || !valid || current.removed || !activeState(state)) return null;
+    const {position, duration} = timeline(clock);
+    if (clock.positionNs < current.segment.startNs || position >= duration) return null;
+    return {source: 'local', state, track: current.entry.track, segment: current.segment, position, duration};
   }
   function saveBookmark(reason, previous) {
     if (abLoop.isBookmarkFrozen(current)) return;
@@ -280,16 +312,16 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     if (!sample && previous?.sample && previous.load === current && !current.removed && !current.eventEpoch) sample = previous.sample;
     if (sample) return bookmark.observe(sample, reason);
   }
-  async function flushBookmark(reason) {
+  function captureBookmark() {
+    return bookmark && activeState(native.state) && current?.token === native.token
+      ? {load: current, before: native, sample: bookmarkSample()} : null;
+  }
+  async function flushReleasedBookmark(reason, previous) {
     if (!bookmark) return;
-    const host = connection;
-    if (activeState(native.state) && host && !host.failure() && !host.exitEvidence()) {
-      const previous = {load: current, sample: bookmarkSample()};
-      // Capture the last position while the pipeline still owns its timeline.
-      await request(host, 'state', [], row => {
-        if (row.ok) applyNative(decodeState(row, negotiated), host, 'state');
-      }).catch(() => {});
-      if (!abLoop.isBookmarkFrozen(current)) await saveBookmark(reason, previous);
+    if (previous && previous.load === current && !current.removed && !current.eventEpoch && !abLoop.isBookmarkFrozen(current)) {
+      const clock = releasedClock(current, previous.before);
+      const sample = bookmarkSample(previous.before.state, clock) || previous.sample;
+      if (sample) await bookmark.observe(sample, reason);
     }
     await bookmark.drain();
   }
@@ -337,19 +369,19 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   }
   function snapshot() {
     const available = status === 'ready';
-    const values = timeline();
+    const values = timeline(), state = playbackState();
     // A superseded open can still hold an output while its compensating stop runs.
     const occurrence = uncommittedPlayback() ? null : current;
     const cold = enabled && !current && (status === 'idle' || status === 'starting');
-    return {available, backendReachable: available, state: available || cold ? native.state : 'unavailable', ...values, ...gain(),
+    return {available, backendReachable: available, state: available || cold ? state : 'unavailable', ...values, ...gain(),
       currentTrack: occurrence?.entry.track || null, playbackOccurrence: occurrence?.proof || null, signalPath: presentSignalPath(),
       abLoop: observedAbLoop(),
-      endLatch: boundary.snapshot(available && activeState(native.state) && !controlsUncertain() ? occurrence : null, order),
+      endLatch: boundary.snapshot(available && activeState(state) && !controlsUncertain() ? occurrence : null, order),
       submittedSignalPath: observeSignalPath('submittedSignalPath'),
       outputHealth: outputHealth && Object.freeze({...outputHealth,
-        status: available || native.released ? native.state : 'unavailable'}),
+        status: available || native.released ? state : 'unavailable'}),
       pcmProcessing: observeSignalPath('pcmProcessing'), pcmPolicy: occurrence?.pcmPolicy ?? null,
-      dsdTransport: occurrence?.token === native.token ? native.dsdTransport ?? null : null,
+      dsdTransport: !pausedHold && occurrence?.token === native.token ? native.dsdTransport ?? null : null,
       ...(occurrence && {playbackList: {id: occurrence.playlist?.id || `gstreamer-queue-${occurrence.entry.id}`, index: occurrence.index ?? 0}}),
       playbackOrder: orders[order], playbackOrders: orders, output: selectionView(), outputConnection: outputConnection(),
       backend: {name: 'GStreamer', version}, connectionStatus: available ? 'connected' : 'disconnected',
@@ -462,11 +494,13 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       onDiagnostic: report,
       onFailure(error) {
         if (connection !== host) return;
+        pausedHold = null;
         status = closed ? 'closed' : 'offline'; abLoop.invalidate({reason: 'disconnected', keepBookmarkFreeze: true});
         disableAuto(); clearFrame(true); setError(error); publish();
       },
       onExit(evidence, error) {
         if (connection !== host) return;
+        pausedHold = null;
         status = closed ? 'closed' : 'offline';
         abLoop.invalidate({reason: 'exited', keepBookmarkFreeze: true});
         native = {...native, state: 'stopped', released: true, signalPath: null, submittedSignalPath: null}; releaseEvidence = evidence;
@@ -518,11 +552,11 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   }
   async function getState() {
     await readVolume();
-    if (status !== 'ready' || inFlight || closed) return snapshot();
+    if (pausedHold || status !== 'ready' || inFlight || closed) return snapshot();
     const host = connection;
     if (stateRead?.host === host) return stateRead.work;
     const work = request(host, 'state', [], row => {
-      if (row.ok) {
+      if (row.ok && !pausedHold && !closed) {
         const observed = decodeState(row, negotiated);
         // An EOS bus message can follow the stopped poll in the same pipe read.
         applyNative(observed, host, 'state');
@@ -1019,7 +1053,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   }
   function commitLoad(load) {
     if (boundary.armed() && current?.entry !== load.entry && (!current || !boundary.allows(current, load))) boundary.reset();
-    current = load; ended = null;
+    current = load; ended = null; pausedHold = null;
     bookmark?.deferProgress();
     bookmark?.clear(id => id !== load.entry.track.id);
     if (load.playlist) {
@@ -1271,25 +1305,41 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       spectrumBlocked = false;
     }
   }
-  async function start(target, context, guard = () => true, resume = null, verifyResume) {
+  async function start(target, context, guard = () => true, {resume, verifyResume, hold} = {}) {
     context.check();
+    if (!hold) pausedHold = null;
+    if (hold) {
+      await initialize({refreshOutputs: true}); context.check();
+      const device = selectedDevice();
+      if (!device || device.id !== hold.load.output.id || device.mode !== hold.load.output.mode || device.device !== hold.load.output.device)
+        throw errorWith('STILL_OUTPUT_DISCONNECTED', '暂停前的音频设备已断开。');
+    }
     const segment = await resolveSegment(target.entry.track);
+    context.check();
+    if (hold) {
+      const saved = hold.load.segment;
+      if (['uri', 'witness', 'rangeWitness', 'startNs', 'stopNs'].some(key => segment[key] !== saved[key])) {
+        if (pausedHold === hold) {pausedHold = null; publish();}
+        throw CONTEXT_CHANGED();
+      }
+    }
     // The helper seeks before GST_STATE_PLAYING and passes start_ns to the DSD driver.
     // Keep segment.startNs unchanged: the UI timeline remains subsong-relative.
-    const openStartNs = resume ? bookmarkStart(resume, target.entry.track, segment) : segment.startNs;
+    const openStartNs = hold ? Math.min(hold.positionNs, segmentEnd(segment, hold.durationNs) - 1)
+      : resume ? bookmarkStart(resume, target.entry.track, segment) : segment.startNs;
     context.check();
     // Native open resolves the system default sink itself. Explicit endpoints
     // still need a fresh availability check before replacing existing playback.
-    await initialize({refreshOutputs: selection?.mode !== 'default'}); context.check();
+    if (!hold) {await initialize({refreshOutputs: selection?.mode !== 'default'}); context.check();}
     const host = connection;
     const resolvedOutput = selectedDevice();
     const pcmMeta = resolvedOutput ? await planPcm(segment, target, resolvedOutput, context) : null;
     const pcmPolicy = pcmMeta?.plan ?? null;
     context.check();
     const initialLibraryRevision = typeof getLibraryRevision === 'function' ? getLibraryRevision() : null;
-    const dspGaplessCandidate = Boolean(!resume && !pcmPolicy?.errorCode && pcmPolicy?.active &&
+    const dspGaplessCandidate = Boolean(!resume && !hold && !pcmPolicy?.errorCode && pcmPolicy?.active &&
       canUseDspGapless(target, segment, resolvedOutput, pcmPolicy));
-    let kind = resume || pcmPolicy?.errorCode ? null
+    let kind = resume || hold || pcmPolicy?.errorCode ? null
       : pcmPolicy?.active ? (dspGaplessCandidate ? 'cue' : null)
         : continuationKind(target, segment);
     // The future decoded rate is not yet known. With a fixed rule or loudness
@@ -1328,7 +1378,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
         const error = errorWith(pcmPolicy.errorCode, '所选设备无法使用此采样率配置。');
         setError(error); publish(); throw error;
       }
-      if (pcmPolicy?.hasFilter && !pcmPolicy.active) {
+      if ((pcmPolicy?.hasFilter && !pcmPolicy.active) || (hold?.load.pcmPolicy?.hasFilter && !pcmPolicy?.hasFilter)) {
         const error = errorWith('PCM_PEAK_EVIDENCE_REQUIRED', '未能取得滤波后的真峰安全证据，已拒绝播放。');
         setError(error); publish(); throw error;
       }
@@ -1344,9 +1394,11 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
           filterCheckpoints: pcmMeta?.filterCheckpoints ?? null}
         : null;
       let effectiveOpenStartNs = openStartNs;
-      if (pcmPolicy?.hasFilter && openStartNs > segment.startNs) {
+      if (pcmPolicy?.hasFilter && (hold || openStartNs > segment.startNs)) {
         const planWire = encodePcmPlan(pcmPolicy);
         const planDigest = planWire ? planWire.split('|')[11] : null;
+        if (!dspMeta.filterCheckpoints?.length && hold && segment.witness && hold.load.filterPlanDigest === planDigest)
+          dspMeta.filterCheckpoints = hold.load.filterCheckpoints;
         let cpInfo = prepareFilterCheckpoint(segment, pcmPolicy, dspMeta?.filterCheckpoints, planDigest, openStartNs);
         if (!cpInfo && analysis && pcmPolicy.rate?.quality == null) {
           const fresh = await analysis.analyze(segment, {signal: context.signal, fresh: true,
@@ -1476,7 +1528,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       .then(result => finish(result?.released === true), () => finish(false));
   }
   function receiveEvent(host, event) {
-    if (host !== connection || closed) return;
+    if (host !== connection || closed || (pausedHold && !opening)) return;
     if (opening?.private) {
       if (event.token === opening.load.token && ['end', 'error', 'transition'].includes(event.event)) {
         opening.pendingEvent = event;
@@ -1529,17 +1581,25 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     return {released: true, evidence: {...releaseEvidence}};
   }
   async function proveReleased(context, reason = 'stop') {
-    if (bookmark && context && activeState(native.state)) {await flushBookmark(reason); context.check();}
+    if (pausedHold && !opening && releaseEvidence) {
+      pausedHold = null;
+      return {released: true, evidence: {...releaseEvidence}};
+    }
+    pausedHold = null;
+    const preStopSample = context && captureBookmark();
     const host = connection;
     if (!host || host.exitEvidence()) return {released: true, evidence: {...(host?.exitEvidence() || releaseEvidence)}};
     if (host.failure()) return {released: true, evidence: await host.waitForExit(exitTimeoutMs)};
-    try {return await stopNative(host);}
+    let release;
+    try {release = await stopNative(host);}
     catch (error) {
       // A stopped state without the affirmative NULL acknowledgement does
       // not transfer ownership. Confirm OS exit when native teardown failed.
       host.fault(error);
-      return {released: true, evidence: await host.waitForExit(exitTimeoutMs)};
+      release = {released: true, evidence: await host.waitForExit(exitTimeoutMs)};
     }
+    if (preStopSample) await flushReleasedBookmark(reason, preStopSample);
+    return release;
   }
   async function retire(host) {
     if (host.exitEvidence()) return host.exitEvidence();
@@ -1652,7 +1712,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       context.check();
       if (!enabled || host !== connection || load !== current || token !== native.token ||
           (playbackOccurrence !== undefined && playbackOccurrence !== current?.proof) ||
-          (mode !== 'off' && (!load || token !== load.token || !activeState(native.state) || controlsUncertain() || status !== 'ready')))
+          (mode !== 'off' && (!load || token !== load.token || !activeState(playbackState()) || controlsUncertain() || status !== 'ready')))
         throw CONTEXT_CHANGED();
     };
     return write(context, async () => {
@@ -1667,17 +1727,52 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       publish(); return snapshot();
     });
   }
+  async function pauseExclusive(context) {
+    const host = connection, before = native;
+    disableAuto();
+    abLoop.invalidate({reason: 'pause', keepBookmarkFreeze: true});
+    try {await stopNative(host, 'stop');}
+    catch (error) {
+      if (!releaseEvidence) host.fault(error);
+      throw error;
+    }
+    // A gapless transition may have committed just before the stop ACK. Use
+    // that occurrence, never the earlier track's time or an EOS/error event.
+    if (closed || status !== 'ready' || native.token !== current?.token || current.eventEpoch ||
+        releaseEvidence?.command !== 'stop') throw CONTEXT_CHANGED();
+    pausedHold = releasedClock(current, before.token === native.token ? before : native);
+    setError(null);
+    await saveBookmark('pause');
+    context.check(); publish(); return snapshot();
+  }
   async function changePlayback(method, context) {
+    let hold;
     const result = await write(context, () => {
+      if (pausedHold) {
+        if (method === 'pause') return snapshot();
+        hold = pausedHold;
+        return null;
+      }
       if (native.state === 'stopped') {
         if (method === 'resume') throw CONTEXT_CHANGED();
         return method === 'toggle' ? null : snapshot();
       }
       const name = method === 'toggle' ? (native.state === 'playing' ? 'pause' : 'resume') : method;
+      if (name === 'pause' && native.state === 'playing' && isExclusiveLoad(current)) return pauseExclusive(context);
       const expected = name === 'pause' ? 'paused' : 'playing';
       return native.state === expected ? snapshot() : controlNative(name, [], context, expected);
     });
     if (result) return result;
+    if (hold) {
+      const {entry, playlist, index, removed} = hold.load;
+      const attemptHold = {hold, context};
+      resumingHold = attemptHold;
+      try {
+        return await start({entry, playlist, index, removed}, context, undefined, {hold});
+      } finally {
+        if (resumingHold === attemptHold) resumingHold = null;
+      }
+    }
     if (!current) throw CONTEXT_CHANGED();
     boundary.reset();
     return start({entry: current.entry, playlist: current.playlist, index: current.index}, context);
@@ -1688,7 +1783,9 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   }
   function contextSnapshot({signal, maxItems = 500} = {}) {
     if (status !== 'ready' || signal?.aborted) return {status: 'unavailable', reason: 'backend-unavailable'};
-    if (!current || !activeState(native.state) || current.token !== native.token) return {status: 'unavailable', reason: 'no-active-playlist'};
+    if (!current || !activeState(playbackState()) || (pausedHold ? pausedHold.load !== current : current.token !== native.token)) {
+      return {status: 'unavailable', reason: 'no-active-playlist'};
+    }
     if (!integer(maxItems, 1, 500)) throw new Error('播放列表范围无效。');
     const list = current.playlist, entries = list?.entries || [current.entry], currentIndex = current.index ?? 0;
     const id = list?.id || `gstreamer-queue-${current.entry.id}`, total = entries.length, partial = total > maxItems;
@@ -1985,6 +2082,9 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
         if (blocks() || uncertain()) throw libraryBusy();
         await write(null, () => clearContinuations());
         const result = await action(() => !closed && !uncertain() && !blocks());
+        if (pausedHold && (affected?.has(current.entry.track.id) || playlistAffected())) {
+          pausedHold = null; current = null; disableAuto(); boundary.reset();
+        }
         if (!activeState(native.state) && playlistAffected()) {playlist = null; cursor = null; shuffle = [];}
         publish();
         return result;
@@ -2028,10 +2128,20 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       boundary.reset();
       const tracks = locationsFrom(input), index = input?.startIndex ?? 0;
       if (!integer(index, 0, tracks.length - 1)) throw new Error('播放起始位置无效。');
-      return start(targetFor(await makePlaylist(tracks, input?.playlistName, context), index), context, undefined, input?.resumeBookmark, input?.verifyResume);
+      pausedHold = null;
+      return start(targetFor(await makePlaylist(tracks, input?.playlistName, context), index), context, undefined,
+        {resume: input?.resumeBookmark, verifyResume: input?.verifyResume});
     });},
-    toggle: external => act(external, context => changePlayback('toggle', context), true),
-    pause: external => act(external, context => changePlayback('pause', context), true),
+    toggle: external => {
+      const wantsExclusivePause = hasActiveExclusive() || exclusiveTogglePauseIntent === intent;
+      exclusiveTogglePauseIntent = null;
+      return act(external, context => changePlayback(wantsExclusivePause ? 'pause' : 'toggle', context), !wantsExclusivePause);
+    },
+    pause: external => {
+      const exclusivePause = hasActiveExclusive();
+      exclusiveTogglePauseIntent = null;
+      return act(external, context => changePlayback('pause', context), !exclusivePause);
+    },
     resume: external => act(external, context => changePlayback('resume', context), true),
     discardRemovedTracks(ids, preserveBookmark = () => false) {
       if (!bookmark) return;
@@ -2043,21 +2153,29 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     },
     stop: external => act(external, context => write(context, async () => {
       if (!external?.origin) boundary.reset();
-      await proveReleased(context, external?.origin); context.check(); publish(); return snapshot();
+      const held = Boolean(pausedHold);
+      const release = await proveReleased(context, external?.origin);
+      context.check(); publish(); return held ? {...snapshot(), ...release} : snapshot();
     }), false, {release: true}),
     releaseOutput: external => act(external, context => write(context, async () => {
       const release = await proveReleased(context); context.check(); return release;
     }), false, {release: true}),
-    next: external => act(external, context => {boundary.reset(); return advance(1, context);}, true),
-    previous: external => act(external, context => {boundary.reset(); return advance(-1, context);}, true),
+    next: external => act(external, context => {pausedHold = null; boundary.reset(); return advance(1, context);}, true),
+    previous: external => act(external, context => {pausedHold = null; boundary.reset(); return advance(-1, context);}, true),
     seek(target, external) {return act(external, context => write(context, async () => {
       const {position, playbackOccurrence} = typeof target === 'number' ? {position: target} : (target || {});
-      if (!current || !activeState(native.state) || (playbackOccurrence !== undefined && playbackOccurrence !== current.proof)) throw CONTEXT_CHANGED();
+      if (!current || !activeState(playbackState()) || (playbackOccurrence !== undefined && playbackOccurrence !== current.proof)) throw CONTEXT_CHANGED();
       const {duration} = timeline(), {segment} = current;
       const physical = segment.startNs + Math.round(position * NS);
       if (!Number.isFinite(position) || position < 0 || !integer(physical) || (duration > 0 && position > duration)) throw new Error('播放位置无效。');
-      const end = Math.min(segment.stopNs < 0 ? Infinity : segment.stopNs, native.durationNs <= 0 ? Infinity : native.durationNs);
+      const end = segmentEnd(segment, (pausedHold || native).durationNs);
       const positionNs = Math.min(physical, end - 1);
+      if (pausedHold) {
+        pausedHold.positionNs = positionNs;
+        abLoop.afterLinearSeek();
+        await saveBookmark('pause');
+        context.check(); publish(); return snapshot();
+      }
       if (abLoop.isEngaged() && negotiated.abLoop === 1) {
         const load = current;
         await clearAbLoopOnNative(context, load, 'seek');
@@ -2175,8 +2293,11 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     selectPlaybackContext({selectionToken, index} = {}, external) {return act(external, context => {
       const matches = () => contextSnapshot().selectionToken === selectionToken && typeof selectionToken === 'string';
       if (!matches() || !integer(index, 0, playlist.entries.length - 1)) throw CONTEXT_CHANGED();
-      boundary.reset();
-      return start(targetFor(playlist, index), context, matches).then(result => {if (!result) throw CONTEXT_CHANGED(); return result;});
+      const list = playlist, anchor = current;
+      const guard = pausedHold ? () => playlist === list && current === anchor : matches;
+      pausedHold = null; boundary.reset();
+      return start(targetFor(list, index), context, guard)
+        .then(result => {if (!result) throw CONTEXT_CHANGED(); return result;});
     }, true);},
     queueList: queueSnapshot,
     queueAdd(input) {
@@ -2243,7 +2364,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
         if (dsdMode !== undefined && (negotiated.dsdTransport !== 1 ||
             (dsdMode !== 'off' && !audioPreferences.dsdModes(selectedDevice()?.id).includes(dsdMode))))
           throw errorWith('DSD_ROUTE_UNVERIFIED', '当前输出没有已核验的所选 DSD 路线。');
-        disableAuto(); boundary.reset(); abLoop.invalidate({reason: 'audio-preferences', keepBookmarkFreeze: true});
+        pausedHold = null; disableAuto(); boundary.reset(); abLoop.invalidate({reason: 'audio-preferences', keepBookmarkFreeze: true});
         if (!releaseEvidence) {await proveReleased(context); context.check();}
         if (pcm !== undefined) await audioPreferences.setPcm(pcm, context.check);
         if (dsdMode !== undefined) await audioPreferences.setDsdMode(dsdMode, selectedDevice()?.id, context.check);
@@ -2256,7 +2377,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       return write(context, async () => {
         if (negotiated.precisionPolicy !== 1) throw errorWith('STILL_PRECISION_POLICY_UNAVAILABLE', '当前本地内核不支持设置 WASAPI 有效位策略。');
         if (value !== audioPreferences.precisionPolicy) {
-          if (activeState(native.state) && current?.output.mode === 'wasapi-exclusive') {
+          if (activeState(playbackState()) && current?.output.mode === 'wasapi-exclusive') {
             disableAuto(); boundary.reset(); abLoop.invalidate({reason: 'precision-policy', keepBookmarkFreeze: true});
             await proveReleased(context); context.check();
           }
@@ -2280,6 +2401,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
           };
           if (!availableOutputs.some(item => item.id === id)) {await readOutputs(host); context.check();}
           online();
+          if (pausedHold) {pausedHold = null; disableAuto(); boundary.reset();}
           if (selection?.id !== id) {
             disableAuto(); boundary.reset(); abLoop.invalidate({reason: 'output-changed', keepBookmarkFreeze: true});
             if (!releaseEvidence) {await proveReleased(context); context.check();}
@@ -2316,12 +2438,16 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     },
     close() {
       if (closing) return closing;
+      const preQuitSample = captureBookmark(), held = Boolean(pausedHold);
+      pausedHold = null;
       closed = true; status = 'closed'; abLoop.invalidate({reason: 'close', keepBookmarkFreeze: true});
       const barrier = cancelPending();
       closing = (async () => {
         await barrier; await initialization?.catch(() => {});
-        await flushBookmark('quit');
         const evidence = connection ? await retire(connection) : releaseEvidence;
+        // Held pauses and seeks have already persisted their logical time.
+        // The idle helper's quit reply still contains the old hardware time.
+        if (!held) await flushReleasedBookmark('quit', preQuitSample);
         return {released: true, evidence: {...evidence}};
       })();
       const attempt = closing;

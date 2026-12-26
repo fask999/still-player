@@ -1466,6 +1466,8 @@ holds_output(const Playback *playback)
     return playback->pipeline != NULL || playback->teardown_failed;
 }
 
+static void update_position(Playback *playback);
+
 static gboolean
 playback_release(Playback *playback)
 {
@@ -1488,6 +1490,9 @@ playback_release(Playback *playback)
     if (!playback->pipeline)
         return !playback->teardown_failed;
 
+    /* Once NULL, the sink clock and logical A-B position are unavailable. */
+    if (!playback->teardown_failed)
+        update_position(playback);
     still_ab_loop_prepare_stop(playback->ab_loop);
     GstState current = GST_STATE_VOID_PENDING;
     GstState pending = GST_STATE_VOID_PENDING;
@@ -3522,7 +3527,6 @@ static void
 handle_stop(Playback *playback, gint64 id)
 {
     if (holds_output(playback)) {
-        update_position(playback);
         playback_invalidate(playback);
         if (!playback_release(playback)) {
             send_error(playback, id, "RELEASE_FAILED", "The audio sink did not close");

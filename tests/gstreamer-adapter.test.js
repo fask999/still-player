@@ -835,14 +835,19 @@ test('per-open output health survives control epochs, failed opens and release, 
   child.state.outputHealth = healthEvidence(child.state.token, child.state.epoch, '9007199254740993');
   const live = (await service.getState()).outputHealth;
   assert.equal(live.submittedFrames, '9007199254740993');
-  assert.deepEqual((await service.pause()).outputHealth, {...live, status: 'paused'});
-  assert.deepEqual((await service.seek(2)).outputHealth, {...live, status: 'paused'});
-  assert.deepEqual((await service.resume()).outputHealth, live);
   child.state.outputHealth = healthEvidence(child.state.token, child.state.epoch, '1');
   assert.deepEqual((await service.getState()).outputHealth, live);
+  assert.deepEqual((await service.pause()).outputHealth, {...live, status: 'paused'});
+  assert.equal(native.commands.at(-1).name, 'stop');
+  assert.equal((await service.audioDetails()).released, true);
+  assert.deepEqual((await service.seek(2)).outputHealth, {...live, status: 'paused'});
+  const resumed = await service.resume();
+  assert.equal(native.opens().length, 2);
+  assert.deepEqual(resumed.outputHealth, {...first.outputHealth, playbackOccurrence: resumed.playbackOccurrence,
+    openedOccurrence: resumed.playbackOccurrence});
   const stopped = await service.stop();
   assert.equal(stopped.submittedSignalPath, null);
-  assert.deepEqual(stopped.outputHealth, {...live, status: 'stopped'});
+  assert.deepEqual(stopped.outputHealth, {...resumed.outputHealth, status: 'stopped'});
   assert.deepEqual(mapPlayer({...stopped, source: 'local'}, []).outputHealth, stopped.outputHealth);
   assert.equal(mapPlayer({...stopped, source: 'other'}, []).outputHealth, null);
   failOpen = true;
@@ -969,7 +974,11 @@ test('negotiated signal-path caps and volume reach the public local state withou
   assert.deepEqual(details.measured, {exclusive: null, sampleRate: 96000, bitsPerSample: 32, channels: 2});
   assert.match(details.unknowns[0], /DAC.*未独立测量/u);
   assert.deepEqual((await service.setVolume(1)).signalPath, {...expected, volume: 1});
-  assert.deepEqual((await service.pause()).signalPath, {...expected, volume: 1});
+  assert.equal((await service.pause()).signalPath, null);
+  assert.equal(native.commands.at(-1).name, 'stop');
+  assert.equal((await service.audioDetails()).released, true);
+  assert.equal((await service.seek(2)).signalPath, null);
+  assert.deepEqual((await service.resume()).signalPath, {...expected, volume: 1});
   await assert.rejects(service.seek(2), {code: 'SEEK_FAILED'});
   assert.equal((await service.getState()).signalPath, null);
   await service.play([OTHER]);

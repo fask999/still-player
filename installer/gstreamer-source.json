@@ -387,8 +387,8 @@
     },
     {
       "path": "native/gstreamer/still-gstreamer.c",
-      "size": 157153,
-      "sha256": "dca73ccd0cfa40227ad5b7285073c8c94364f1e8d6979bf94912872659b1e945"
+      "size": 157321,
+      "sha256": "f64208d6f258aa85cbf7c6533d78584e9da82b62f4faab220376fa63618b7fda"
     },
     {
       "path": "native/gstreamer/still-gstreamer.manifest",

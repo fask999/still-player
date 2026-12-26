@@ -192,6 +192,21 @@ test('Windows cold start uses the external plugin scanner from a Unicode applica
     assert.ok((await stat(registry)).size > 0);
   });
 
+test('stop reports the final playing position and release in one reply without a state poll',
+  {skip: !executable, timeout: 7_000}, async (t) => {
+    const {uri, identity} = await writeFixture(t);
+    const runtime = native(t);
+    const opened = await runtime.command('open', 1, uri, 0, -1, encode('default'), 1, encode(identity.join(':')));
+    assert.equal(opened.state, 'playing', JSON.stringify(opened));
+    await delay(250);
+    const stopped = await runtime.command('stop');
+    assert.equal(stopped.ok, true, JSON.stringify(stopped));
+    assert.equal(stopped.state, 'stopped');
+    assert.equal(stopped.released, true);
+    assert.ok(stopped.positionNs > 0 && stopped.positionNs > opened.positionNs, JSON.stringify(stopped));
+    assert.equal((await runtime.command('quit')).released, true);
+  });
+
 test('retains every nonzero S32LE sample through the shared sink while monitoring F32',
   {skip: !executable, timeout: 7_000}, async (t) => {
     const {capture, witness, uri, pcm, format} = await writeSigned32Fixture(t);
