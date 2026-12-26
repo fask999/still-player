@@ -1,107 +1,140 @@
-name: Public release candidate
+name: Windows release candidate
 
 on:
   push:
     branches: ['release-candidate/**']
+  workflow_call:
+    outputs:
+      tag_object:
+        value: ${{ jobs.preflight.outputs.tag_object }}
+      artifact_id:
+        value: ${{ jobs.build.outputs.artifact_id }}
+      artifact_digest:
+        value: ${{ jobs.build.outputs.artifact_digest }}
+      manifest:
+        value: ${{ jobs.build.outputs.manifest }}
 
 permissions:
   contents: read
-
-concurrency:
-  group: public-candidate-${{ github.ref }}
-  cancel-in-progress: false
+  actions: read
 
 jobs:
-  candidate:
-    if: github.repository == 'fask999/still-player' && github.event_name == 'push' && github.actor == 'fask999' && github.triggering_actor == 'fask999' && github.event.deleted == false
+  preflight:
+    if: github.repository == 'fask999/still-player' && github.actor == 'fask999' && github.triggering_actor == 'fask999' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag_object: ${{ steps.check.outputs.tag_object }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - name: Check actor, ref, version and annotated tag
+        id: check
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+        run: node scripts/release-ci/publish.js preflight
+
+  build:
+    needs: preflight
     runs-on: windows-2022
-    timeout-minutes: 90
+    timeout-minutes: 60
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
-    defaults:
-      run:
-        shell: pwsh
+      manifest: ${{ steps.package.outputs.manifest }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-          fetch-depth: 1
-      - name: Bootstrap exact reviewed portable Node
-        run: ./scripts/prepare-release-tools-node.ps1
-      - name: Prepare pinned fresh runtime tools and clean dependencies
-        run: |
-          & $env:STILL_RELEASE_NODE scripts/prepare-release-tools.js
-          exit $LASTEXITCODE
-      - name: Source lint, offline tests and byte-pinned build checks
-        run: |
-          $npm = Join-Path (Split-Path -Parent $env:STILL_RELEASE_NODE) 'node_modules/npm/bin/npm-cli.js'
-          & $env:STILL_RELEASE_NODE $npm run lint
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & $env:STILL_RELEASE_NODE $npm test
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & $env:STILL_RELEASE_NODE $npm run build
-          exit $LASTEXITCODE
-      - name: Isolated non-UI native argument and guard fixtures
-        run: |
-          & $env:STILL_RELEASE_NODE scripts/prepare-release-tools-nonui.js
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & ./tests/native/nonui-fixture.ps1
-          exit $LASTEXITCODE
-      - name: Rebuild the pinned GStreamer runtime, corresponding source and native contracts
-        if: github.ref == 'refs/heads/release-candidate/1.1.3'
-        run: ./scripts/prepare-release-tools-gstreamer.ps1 -StageRoot tools/release-ci/gstreamer
-      - name: Build and close exact clean candidate bundle
-        id: bundle
-        run: |
-          & $env:STILL_RELEASE_NODE scripts/release-public.js candidate
-          exit $LASTEXITCODE
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - name: Compile and test the native helper, build Setup and corresponding sources
+        id: package
+        shell: powershell
+        run: ./scripts/release-ci/prepare.ps1 -Stage "$env:RUNNER_TEMP/still-build"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
-          name: ${{ steps.bundle.outputs.artifact_name }}
-          path: ${{ steps.bundle.outputs.artifact_path }}
+          name: still-public-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/still-build/bundle/
           if-no-files-found: error
-          include-hidden-files: true
+          compression-level: 0
           overwrite: false
-          compression-level: 6
           retention-days: 30
-      - name: Record immutable acceptance identifiers
-        env:
-          CANDIDATE_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
-          CANDIDATE_ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
-        run: |
-          "Artifact ID: $env:CANDIDATE_ARTIFACT_ID" >> $env:GITHUB_STEP_SUMMARY
-          "Artifact digest: $env:CANDIDATE_ARTIFACT_DIGEST" >> $env:GITHUB_STEP_SUMMARY
-          'Download and independently verify this exact artifact before creating an annotated version tag.' >> $env:GITHUB_STEP_SUMMARY
+
   setup-acceptance:
-    name: Exact Setup install and rollback (Windows x64)
-    if: github.ref == 'refs/heads/release-candidate/1.1.3'
-    needs: candidate
+    needs: build
     runs-on: windows-2022
-    permissions:
-      contents: read
     timeout-minutes: 20
+    env:
+      ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+      ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact_digest }}
+      MANIFEST_SHA: ${{ needs.build.outputs.manifest }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-          fetch-depth: 1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          artifact-ids: ${{ needs.candidate.outputs.artifact_id }}
+          artifact-ids: ${{ env.ARTIFACT_ID }}
           path: ${{ runner.temp }}/still-bundle
-      - name: Record real setup and rollback for these exact bytes
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Verify the manifest and every downloaded file before running Setup
+        run: node scripts/release-ci/publish.js accept
+      - name: Silent install, duplicate-install refusal, uninstall and user data preservation
         shell: pwsh
         env:
-          ARTIFACT_ID: ${{ needs.candidate.outputs.artifact_id }}
-          ARTIFACT_DIGEST: ${{ needs.candidate.outputs.artifact_digest }}
+          STILL_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          ./tests/native/release-public-install.ps1 -Bundle "$env:RUNNER_TEMP/still-bundle" -Commit $env:GITHUB_SHA -ArtifactId $env:ARTIFACT_ID -ArtifactDigest $env:ARTIFACT_DIGEST -ProofDirectory "$env:RUNNER_TEMP/still-setup-proof"
+          ./scripts/release-ci/accept.ps1 -Bundle "$env:RUNNER_TEMP/still-bundle" -Commit $env:GITHUB_SHA `
+            -ArtifactId $env:ARTIFACT_ID -ArtifactDigest $env:ARTIFACT_DIGEST -ProofDirectory "$env:RUNNER_TEMP/still-proof"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: still-setup-proof-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/still-setup-proof/setup-acceptance.json
+          path: ${{ runner.temp }}/still-proof/setup-acceptance.json
           if-no-files-found: error
-          overwrite: false
           retention-days: 30
+
+  verify:
+    needs: [preflight, build, setup-acceptance]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+      ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact_digest }}
+      MANIFEST_SHA: ${{ needs.build.outputs.manifest }}
+      TAG_OBJECT: ${{ needs.preflight.outputs.tag_object }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ env.ARTIFACT_ID }}
+          path: ${{ runner.temp }}/still-bundle
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Verify the accepted artifact against this run, attempt, commit and ref
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+        run: node scripts/release-ci/publish.js verify

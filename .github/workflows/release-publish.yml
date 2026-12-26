@@ -1,81 +1,58 @@
-name: Publish exact accepted public candidate
+name: Publish verified Windows release
 
 on:
   push:
-    branches: ['release-recovery/v1.1.0-contents-write']
     tags: ['v*']
+  # Rehearse all read-only jobs on main. Dispatch can never publish.
+  workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: public-release-${{ github.ref == 'refs/heads/release-recovery/v1.1.0-contents-write' && 'refs/tags/v1.1.0' || github.ref }}
+  group: public-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  verify-promotion:
-    if: github.repository == 'fask999/still-player' && github.event_name == 'push' && github.actor == 'fask999' && github.triggering_actor == 'fask999'
-    runs-on: windows-2022
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      tag_object_sha: ${{ steps.verify.outputs.tag_object_sha }}
-      tag_commit_sha: ${{ steps.verify.outputs.tag_commit_sha }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-          fetch-depth: 1
-      - name: Check out original tagged source for recovery verification
-        if: github.ref == 'refs/heads/release-recovery/v1.1.0-contents-write'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: refs/tags/v1.1.0
-          path: tools/release-recovery-source
-          persist-credentials: false
-          fetch-depth: 1
-      - name: Bootstrap exact reviewed verifier Node
-        shell: pwsh
-        run: ./scripts/prepare-release-tools-node.ps1
-      - name: Verify tag, exact successful attempt, immutable artifact and closed bytes
-        id: verify
-        shell: pwsh
-        env:
-          GH_READ_TOKEN: ${{ github.token }}
-        run: |
-          & $env:STILL_RELEASE_NODE scripts/release-public-api.js verify
-          exit $LASTEXITCODE
+  candidate:
+    if: >-
+      github.repository == 'fask999/still-player' && github.actor == 'fask999' && github.triggering_actor == 'fask999' &&
+      ((github.event_name == 'push' && github.event.created && !github.event.forced && !github.event.deleted) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    uses: ./.github/workflows/release-candidate.yml
+
   publish:
-    needs: verify-promotion
-    runs-on: windows-2022
+    needs: candidate
+    if: >-
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      needs.candidate.outputs.tag_object != '' && github.repository == 'fask999/still-player' && github.actor == 'fask999' && github.triggering_actor == 'fask999'
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
       actions: read
+    env:
+      ARTIFACT_ID: ${{ needs.candidate.outputs.artifact_id }}
+      ARTIFACT_DIGEST: ${{ needs.candidate.outputs.artifact_digest }}
+      MANIFEST_SHA: ${{ needs.candidate.outputs.manifest }}
+      TAG_OBJECT: ${{ needs.candidate.outputs.tag_object }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-          fetch-depth: 1
-      - name: Check out original tagged source for recovery verification
-        if: github.ref == 'refs/heads/release-recovery/v1.1.0-contents-write'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          ref: refs/tags/v1.1.0
-          path: tools/release-recovery-source
-          persist-credentials: false
-          fetch-depth: 1
-      - name: Bootstrap exact reviewed verifier Node
-        shell: pwsh
-        run: ./scripts/prepare-release-tools-node.ps1
-      - name: Reverify exact bytes, create own draft, upload the exact release assets, rehash remotely, publish
-        shell: pwsh
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ env.ARTIFACT_ID }}
+          path: ${{ runner.temp }}/still-bundle
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Reverify, upload to a new draft, read back every byte and publish
         env:
           GH_TOKEN: ${{ github.token }}
-          STILL_VERIFIED_TAG_OBJECT: ${{ needs.verify-promotion.outputs.tag_object_sha }}
-          STILL_VERIFIED_TAG_COMMIT: ${{ needs.verify-promotion.outputs.tag_commit_sha }}
-        run: |
-          & $env:STILL_RELEASE_NODE scripts/release-public-api.js publish
-          exit $LASTEXITCODE
+        run: node scripts/release-ci/publish.js publish
