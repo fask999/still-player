@@ -41,7 +41,7 @@ jobs:
 
   build:
     needs: preflight
-    runs-on: windows-2022
+    runs-on: windows-2025
     timeout-minutes: 60
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
@@ -59,10 +59,19 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
-      - name: Compile and test the native helper, build Setup and corresponding sources
-        id: package
+      - name: Fetch pinned tools and extract the portable SDK
         shell: powershell
-        run: ./scripts/release-ci/prepare.ps1 -Stage "$env:RUNNER_TEMP/still-build"
+        timeout-minutes: 20
+        run: ./scripts/release-ci/prepare.ps1 -Stage "$env:RUNNER_TEMP/still-build" -Phase Inputs
+      - name: Extract WASAPI2 sources, compile and check native code
+        shell: powershell
+        timeout-minutes: 5
+        run: ./scripts/release-ci/prepare.ps1 -Stage "$env:RUNNER_TEMP/still-build" -Phase Native
+      - name: Test the staged helper and build Setup and corresponding sources
+        id: package
+        timeout-minutes: 20
+        shell: powershell
+        run: ./scripts/release-ci/prepare.ps1 -Stage "$env:RUNNER_TEMP/still-build" -Phase Package
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:

@@ -432,13 +432,13 @@
     },
     {
       "path": "scripts/build-gstreamer-windows.ps1",
-      "size": 9367,
-      "sha256": "1a031195847e05f66a60a26752684adf4901f575f951bdcd72a236f191256abf"
+      "size": 9409,
+      "sha256": "24d816cf6564425cf918510bac3559b1249d23185f652a6a1528436dacf59717"
     },
     {
       "path": "scripts/prepare-gstreamer-wasapi2.ps1",
-      "size": 86751,
-      "sha256": "2d75576b09b0d81cc745c623c1ab558f66a40f99bdbbf99da83ea19b60ad6c60"
+      "size": 86913,
+      "sha256": "01706500aee32c3d8922062ac16878c7a01c655b8dcb8b9a9ab9ae5f58df63bf"
     },
     {
       "path": "scripts/still-wasapi-capture.hpp",

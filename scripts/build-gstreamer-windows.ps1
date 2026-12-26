@@ -94,6 +94,7 @@ foreach ($key in $buildEnvironment.Keys) {
 }
 Push-Location -LiteralPath $build
 try {
+  Write-Host "Running MSVC with $VcVars"
   & $env:ComSpec /d /c .\compile.cmd
   if ($LASTEXITCODE -ne 0) {throw "GStreamer Windows compilation failed. Build directory: $build"}
 } finally {

@@ -272,7 +272,7 @@ function completeWasapiBuild(stage, sdkPath, vcPath) {
     if (changed) fs.writeFileSync(filename, bytes);
   }
   const compilation = spawnSync('cmd.exe', ['/d', '/c', '.\\compile.cmd'], {
-    cwd: build, stdio: 'inherit', windowsHide: true, env: {
+    cwd: build, stdio: 'inherit', windowsHide: true, timeout: 300000, env: {
       ...process.env, STILL_GST_MSVC_BUILD: vcVars, STILL_GST_SDK_BUILD: sdk,
       STILL_GST_SOURCE_BUILD: path.join(root, 'native/gstreamer'), STILL_GST_TEST_HEALTH: '1'
     }

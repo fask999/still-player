@@ -18,8 +18,11 @@ if (!(Test-Path -LiteralPath $archive -PathType Leaf) -or (Get-FileHash -Literal
 }
 
 $sourcePath = "gst-plugins-bad-$version/sys/wasapi2"
-& tar.exe -xJf $archive -C $BuildDirectory $sourcePath
+$tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+Write-Host "Extracting the verified WASAPI2 sources with $tar"
+& $tar -xf $archive -C $BuildDirectory $sourcePath
 if ($LASTEXITCODE -ne 0) {throw 'Could not extract the pinned GStreamer WASAPI2 source.'}
+Write-Host 'Applying the reviewed WASAPI2 changes'
 $source = Join-Path $BuildDirectory $sourcePath
 $utf8 = [Text.UTF8Encoding]::new($false)
 
