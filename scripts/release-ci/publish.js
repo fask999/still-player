@@ -40,6 +40,10 @@ async function checkTag(api, commit, after, expectedTag) {
   const annotated = await api.get('/git/tags/' + id);
   assert(annotated.sha === id && annotated.tag === tag && annotated.object?.type === 'commit' &&
     annotated.object.sha === commit, 'Tag must point directly to the checked-out commit');
+  // A tag approving specific existing bytes cannot authorize a fresh build.
+  const message = annotated.message?.trim();
+  assert(message && !message.startsWith('{') && !/\b[0-9a-f]{64}\b/i.test(message),
+    'Use a plain annotated tag for a new build. Pinned candidates require manual review.');
   return id;
 }
 

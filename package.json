@@ -7,7 +7,7 @@
   "main": "src/main/entry.js",
   "type": "commonjs",
   "scripts": {
-    "lint": "eslint src scripts/build.js tests --max-warnings=0",
+    "lint": "eslint src scripts/build.js scripts/release-ci tests --max-warnings=0",
     "build": "node scripts/build.js",
     "test": "node --test \"tests/**/*.test.js\"",
     "start": "electron .",

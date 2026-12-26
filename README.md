@@ -115,6 +115,7 @@ npm run build
 - `npm run build` 校验版本、入口依赖、渲染资源、安装清单及清单关联的原生组件摘要，不生成安装包；
 - 干净检出时，须额外提供音频运行时、离线语料或原生夹具的测试会标记为跳过；
 - 原生编译与 Linux 打包步骤见 [GStreamer 本地播放指南](docs/gstreamer-playback.md)。
+- Windows x64 安装包的构建、只读演练和正式发布见 [GitHub Actions 发布指南](docs/public-release-ci.md)。
 
 > 数据安全：遇到不支持的版本或损坏的文件时，曲库或歌词状态会进入只读模式，不再自动清空重建。请先退出应用并备份原文件再处理。只有明确需要清空活动曲库时才使用 `--reset-library`（会先备份并校验原库，不重置歌词）。
 
