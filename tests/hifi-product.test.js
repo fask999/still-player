@@ -171,10 +171,7 @@ const localHelper = process.env.STILL_HIFI_TEST_EXECUTABLE || ['still-gstreamer.
 const localNative = {timeout: 120000,
   skip: !(localHelper && existsSync(localHelper) && existsSync(runtimeRoot)) && 'Local GStreamer helper and runtime required'};
 
-async function localPair(t) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'still-preview-wire-'));
-  t.after(() => fs.rm(dir, {recursive: true, force: true, maxRetries: 4}));
-  const {runtimeEnvironment} = gstreamerRuntime({appRoot, dataDir: dir, env: {...process.env, STILL_GSTREAMER_ROOT: runtimeRoot}});
+function nonPeriodicWave(attenuationBits = 0) {
   const frames = 48000, wave = Buffer.alloc(44 + frames * 4);
   wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8);
   wave.writeUInt32LE(16, 16); wave.writeUInt16LE(1, 20); wave.writeUInt16LE(2, 22);
@@ -183,8 +180,16 @@ async function localPair(t) {
   let seed = 81;
   for (let i = 44; i < wave.length; i += 2) {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-    wave.writeInt16LE((seed >>> 20) - 2048, i);
+    wave.writeInt16LE(((seed >>> 20) - 2048) >> attenuationBits, i);
   }
+  return wave;
+}
+
+async function localPair(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'still-preview-wire-'));
+  t.after(() => fs.rm(dir, {recursive: true, force: true, maxRetries: 4}));
+  const {runtimeEnvironment} = gstreamerRuntime({appRoot, dataDir: dir, env: {...process.env, STILL_GSTREAMER_ROOT: runtimeRoot}});
+  const wave = nonPeriodicWave();
   const file = path.join(dir, 'pair.wav'); await fs.writeFile(file, wave);
   const source = {path: file, witness: (await reader.inspect(file)).identity};
   return {dir, input: {a: source, b: source, range: {startFrame: 0, endFrame: 9600}, trials: 1},
@@ -347,11 +352,12 @@ test('normal typed preload and handlers authorize local analysis and keep GStrea
     const dir = await evidenceDirectory(t, 'still-product-ipc-');
     const {api, choose, publicEvents, proofs, tracks} = await application(t, dir);
     const invoke = async (...args) => structuredClone(await api.invoke(...args));
-    const select = async id => {
-      choose.push(tracks.find(track => track.id === id).path);
+    const selectFile = async file => {
+      choose.push(file);
       const {kind, id: reference} = await invoke('hifi:choose');
       return {kind, id: reference};
     };
+    const select = id => selectFile(tracks.find(track => track.id === id).path);
     const a = await select('m441-wav'), b = await select('compare-changed');
     assert.equal((await invoke('hifi:analyze', {source: a})).range.frames, 42487);
     assert.equal((await invoke('hifi:compare', {a, b})).differingFrames, 3);
@@ -364,7 +370,20 @@ test('normal typed preload and handlers authorize local analysis and keep GStrea
     await assert.rejects(invoke('hifi:analyze', {source: {...a, path: tracks[0].path}}), /字段无效/u);
     await assert.rejects(invoke('hifi:abxStart', {a, b, startFrame: 0, endFrame: 42000, trials: 2, levelMatch: 'original',
       gain: 1}), /字段无效/u);
-    const start = () => invoke('hifi:abxStart', {a, b, startFrame: 0, endFrame: 42000, trials: 2, levelMatch: 'original'});
+    const startPair = (left, right) => invoke('hifi:abxStart', {a: left, b: right, startFrame: 0, endFrame: 42000, trials: 2, levelMatch: 'original'});
+    // The frozen precision vectors repeat. Their exact frame matches cannot
+    // establish a unique ABX peak over the full offset search window.
+    await assert.rejects(startPair(a, b), {code: 'ABX_ALIGNMENT'});
+    assert.deepEqual(proofs, []);
+    // Keep this distinct pair below the offline route's -60 dBFS limit.
+    const wave = nonPeriodicWave(8);
+    const leftFile = path.join(dir, 'left.wav'), rightFile = path.join(dir, 'right.wav');
+    await fs.writeFile(leftFile, wave);
+    for (const frame of [130, 20000, 41400]) wave[44 + frame * 4] ^= 1;
+    await fs.writeFile(rightFile, wave);
+    const left = await selectFile(leftFile), right = await selectFile(rightFile);
+    assert.equal((await invoke('hifi:compare', {a: left, b: right})).differingFrames, 3);
+    const start = () => startPair(left, right);
     const startedNormal = await invoke('player:play', {trackId: 'm441-wav'});
     assert.equal(startedNormal.state, 'playing');
     let active = await start();

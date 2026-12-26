@@ -21,12 +21,6 @@ const NS = 1e9;
 const defaultOutput = {id: 'default', name: 'System Default', mode: 'default', exclusive: false, device: null};
 const dac = {id: 'wasapi:{0.0.0.00000000}.{g5-dac}', name: 'USB DAC', mode: 'wasapi-exclusive', exclusive: true, device: 'USB DAC'};
 const baseCaps = {signalPath: true, contiguousCue: true, gapless: true, precisionPolicy: 1, pcmProcessing: 1, dspGapless: 1, abLoop: 1};
-const nativeExecutable = path.resolve(__dirname, '..', 'native', 'gstreamer', 'bin', 'win32-x64', 'still-gstreamer.exe');
-
-async function exists(file) {
-  try {await fs.access(file); return true;}
-  catch {return false;}
-}
 
 function ownedAbChild({capabilities = baseCaps, deviceRows = [defaultOutput, dac], pcmFormat = {
   format: 'S16LE', sampleRate: 48000, channels: 2, bitsPerSample: 16, containerBits: 16, layout: 'interleaved'
@@ -650,17 +644,23 @@ test('seek clears active loop before seeking, stop/switch invalidates in-flight 
   assert.equal((await staleCtx.handlers['player:state']({})).abLoop.phase, 'off');
 });
 
-test('real native still-gstreamer.exe offline integration: open -> mark-a -> set -> active -> pause -> resume -> clear -> linear B',
+test('real native still-gstreamer offline integration: open -> mark-a -> set -> active -> pause -> resume -> clear -> linear B',
   {timeout: 30000}, async t => {
-    const hasExe = await exists(nativeExecutable);
-    assert.ok(hasExe, `Expected native helper at ${nativeExecutable}`);
+    const appRoot = path.resolve(__dirname, '..');
+    const configured = process.env.STILL_HIFI_TEST_EXECUTABLE;
+    const nativeExecutable = configured || gstreamerRuntime({appRoot, dataDir: os.tmpdir()}).executable;
+    try {await fs.access(nativeExecutable);}
+    catch (error) {
+      if (configured || error.code !== 'ENOENT') throw error;
+      return t.skip('Build the local GStreamer helper or set STILL_HIFI_TEST_EXECUTABLE for offline A-B playback');
+    }
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'still-pr3-ab-native-'));
     const wavPath = path.join(dataDir, 'tone.wav');
     await writeStereoS16Wav(wavPath, {sampleRate: 48000, seconds: 4});
     const stat = await fs.lstat(wavPath, {bigint: true});
     const witness = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
-    const appRoot = path.resolve(__dirname, '..');
-    const runtime = gstreamerRuntime({appRoot, dataDir});
+    const runtime = gstreamerRuntime({appRoot, dataDir, env: {...process.env,
+      STILL_GSTREAMER_ROOT: process.env.STILL_HIFI_TEST_RUNTIME || process.env.STILL_GSTREAMER_ROOT}});
     const childRefs = [];
     const bookmark = createResumeBookmark({dataDir, persistUIState: true});
 
@@ -669,7 +669,7 @@ test('real native still-gstreamer.exe offline integration: open -> mark-a -> set
       executable: nativeExecutable,
       runtimeEnvironment: runtime.runtimeEnvironment,
       spawnImpl: (exe, _args, opts) => {
-        const proc = spawn(exe, ['--test-audio-sink'], opts);
+        const proc = spawn(exe, ['--test-audio-sink'], {...opts, windowsHide: true});
         childRefs.push(proc);
         return proc;
       },
