@@ -157,6 +157,23 @@ async function writeSigned32Fixture(t) {
   };
 }
 
+test('short Windows Hi-Fi scans deliver the exact range and exit after the last sample',
+  {skip: !executable || process.platform !== 'win32', timeout: 30000}, async (t) => {
+    const {uri, witness, pcm, time} = await writeSigned32Fixture(t);
+    const decode = value => Buffer.from(value, 'base64').toString('utf8');
+    const end = 8820;
+    const input = [decode(uri), decode(witness), 0, time(end), 0].join('\t') + '\n';
+    for (let i = 0; i < 16; i++) {
+      const result = spawnSync(executable, ['--hifi-scan-v1'], {input, windowsHide: true, timeout: 10000});
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr.toString());
+      const newline = result.stdout.indexOf(10);
+      assert.ok(newline > 0);
+      assert.equal(JSON.parse(result.stdout.toString('utf8', 0, newline)).range.frames, end);
+      assert.deepEqual(result.stdout.subarray(newline + 1), pcm(0, end));
+    }
+  });
+
 test('Windows cold start uses the external plugin scanner from a Unicode application path',
   {skip: !executable || process.platform !== 'win32', timeout: 20000}, async (t) => {
     const dir = await mkdtemp(join(tmpdir(), '静室 插件-'));

@@ -532,7 +532,19 @@ still_hifi_scan_main(void)
         parse_integer(fields[4], 0, 768000, &target_rate) && (target_rate == 0 || target_rate >= 8000)) {
       scan.start_ns = (guint64) start_ns;
       scan.target_rate = (guint) target_rate;
-      error = gst_init_check(NULL, NULL, NULL) ? run_scan(fields[0], fields[1], &scan) : "UNAVAILABLE";
+      if (gst_init_check(NULL, NULL, NULL)) {
+#ifdef _WIN32
+        /* This process serves one scan. Retire idle workers before Windows
+         * starts unloading DLLs, even when a bounded range ends before EOS. */
+        g_thread_pool_set_max_unused_threads(0);
+#endif
+        error = run_scan(fields[0], fields[1], &scan);
+#ifdef _WIN32
+        gst_deinit();
+#endif
+      } else {
+        error = "UNAVAILABLE";
+      }
     }
     g_strfreev(fields);
   }

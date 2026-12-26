@@ -397,8 +397,8 @@
     },
     {
       "path": "native/gstreamer/still-hifi-scan.c",
-      "size": 20601,
-      "sha256": "afadfbacf0c62875ba2c0a8d864acef0340fdd691eae629a846ed9cd8e4ace75"
+      "size": 20921,
+      "sha256": "0676fb34930a93a64a7060d7b9ab9dee89fda774b4de5cd6377beb523318dbc4"
     },
     {
       "path": "native/gstreamer/still-hifi-scan.h",
