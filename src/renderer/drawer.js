@@ -50,6 +50,62 @@
     'already-deemphasized': '已确认已去加重'
   });
   const PRE_READONLY_NOTE = '本版仅识别，未改样本（不改变 Bit-Perfect 判定）';
+  const DEEMPH_IGNORED_LABELS = Object.freeze({
+    'detect-only': '当前策略仅识别不滤波',
+    'policy-off': '当前策略仅识别不滤波',
+    'not-44100': '非 44.1 kHz 源率（不重采样套用去加重）',
+    'unsupported-rate': '非 44.1 kHz 源率（不重采样套用去加重）',
+    'not-lossless': '非无损 PCM（仅对无损 44.1 kHz 启用去加重）',
+    'not-stereo': '非双声道',
+    'unsupported-channels': '非双声道',
+    dsd: 'DSD 直通强制旁路 PCM 滤波',
+    'dsd-bypass': 'DSD 直通强制旁路 PCM 滤波',
+    'not-wasapi': '非 WASAPI 独占端点',
+    'not-exclusive': '非独占输出端点',
+    'unverified-rate': '无法核验真实源采样率',
+    'no-override': '未逐轨确认去加重',
+    'not-confirmed': '未逐轨确认去加重',
+    'already-deemphasized': '已确认母带已完成去加重',
+    disabled: '去加重功能已关闭',
+    'bypass-once': '本次单次旁路去加重',
+    abx: 'ABX 对比强制旁路',
+    'abx-bypass': 'ABX 对比强制旁路'
+  });
+
+  function formatDeemphasisIgnoredReason(reason) {
+    if (typeof reason !== 'string' || !reason.trim()) return '';
+    const key = reason.trim();
+    return DEEMPH_IGNORED_LABELS[key] || key;
+  }
+
+  function hasActivePcmFilter(player) {
+    return Boolean(
+      player?.deemphasisApplied === true ||
+      (player?.peqActive && typeof player.peqActive === 'object') ||
+      player?.pcmPolicy?.hasFilter === true ||
+      player?.pcmPolicy?.hasAppliedProcessing === true ||
+      player?.signalPath?.bitPerfect === false
+    );
+  }
+
+  function formatPeakGuardSummary(playerOrGuard) {
+    const pg = playerOrGuard && typeof playerOrGuard === 'object'
+      ? (playerOrGuard.peakGuard || playerOrGuard.pcmPolicy?.peakGuard || (
+        ('ceilingDbtp' in playerOrGuard || 'protectiveGainDb' in playerOrGuard || 'measuredPeakDbtp' in playerOrGuard || 'cacheDomain' in playerOrGuard)
+          ? playerOrGuard
+          : null
+      ))
+      : null;
+    if (!pg || typeof pg !== 'object') return '';
+    const parts = [];
+    if (pg.active === true) parts.push('peakGuard 保护生效');
+    else if (pg.active === false && (pg.cacheDomain || Number.isFinite(pg.ceilingDbtp))) parts.push('peakGuard 待命');
+    if (Number.isFinite(pg.protectiveGainDb)) parts.push(`保护衰减 ${pg.protectiveGainDb.toFixed(2)} dB`);
+    if (Number.isFinite(pg.ceilingDbtp)) parts.push(`天花板 ${pg.ceilingDbtp.toFixed(2)} dBTP`);
+    if (Number.isFinite(pg.measuredPeakDbtp)) parts.push(`实测峰值 ${pg.measuredPeakDbtp.toFixed(2)} dBTP`);
+    if (typeof pg.cacheDomain === 'string' && pg.cacheDomain.trim()) parts.push(`缓存域 ${pg.cacheDomain.trim()}`);
+    return parts.join(' · ');
+  }
 
   function hasPreEmphasisInfo(pre) {
     if (!pre || typeof pre !== 'object' || Array.isArray(pre)) return false;
@@ -220,6 +276,9 @@
       return {quality: 'idle', pill: '', headline: '待命', subtitle: '', bitPerfectVolume: false};
     }
     const abBlocked = isAbLoopNonBitPerfect(player);
+    const filterBlocked = hasActivePcmFilter(player);
+    const deemphActive = player.deemphasisApplied === true;
+    const peqActive = player.peqActive && typeof player.peqActive === 'object' ? player.peqActive : null;
     const abPhase = player.abLoop?.phase;
     const abLabel = abPhase === 'clearing' ? 'A-B 退出循环中' : 'A-B 循环处理';
     const transport = player.dsdTransport || null;
@@ -243,7 +302,7 @@
         subtitle: transport.route === 'dop'
           ? `DoP 载波 ${formatRate(transport.endpointRate)} · ${transport.validBits}/${transport.containerBits}-bit`
           : `原生 ASIO · ${transport.callbackBufferFrames} 采样/回调`,
-        bitPerfectVolume: !abBlocked
+        bitPerfectVolume: !abBlocked && !filterBlocked
       };
     }
 
@@ -268,7 +327,7 @@
     }
 
     const limitCapped = Number.isFinite(player.volumeLimit) && player.volumeLimit < 1;
-    const unmodifiedSamples = Boolean(submitted && unityGain && noDither && !srcApplied && !loudnessApplied && !limitCapped && !abBlocked);
+    const unmodifiedSamples = Boolean(submitted && unityGain && noDither && !srcApplied && !loudnessApplied && !limitCapped && !abBlocked && !filterBlocked);
 
     if (isExclusive && unmodifiedSamples) {
       const shortMode = mode === 'wasapi-exclusive' ? '独占' : modeLabel;
@@ -284,6 +343,9 @@
     if (isExclusive) {
       const dspTags = [];
       if (abBlocked) dspTags.push(abLabel);
+      if (deemphActive) dspTags.push('去加重');
+      if (peqActive) dspTags.push(peqActive.presetName ? `PEQ ${peqActive.presetName}` : 'PEQ');
+      if (!deemphActive && !peqActive && filterBlocked) dspTags.push('PCM 滤波');
       if (srcApplied) dspTags.push(`SRC ${formatRate(processing.outputRate)}`);
       if (loudnessApplied) dspTags.push(`${planned.loudness.gainDb.toFixed(1)} dB`);
       if (submission && !unityGain) {
@@ -307,11 +369,16 @@
       };
     }
 
+    const sharedTags = [];
+    if (abBlocked) sharedTags.push(abLabel);
+    if (deemphActive) sharedTags.push('去加重');
+    if (peqActive) sharedTags.push(peqActive.presetName ? `PEQ ${peqActive.presetName}` : 'PEQ');
+    if (!deemphActive && !peqActive && filterBlocked) sharedTags.push('PCM 滤波');
     return {
       quality: 'shared',
-      pill: `${shortSpec || 'PCM'} · ${modeLabel}${abBlocked ? ' · ' + abLabel : ''}`,
+      pill: `${shortSpec || 'PCM'} · ${modeLabel}${sharedTags.length ? ' · ' + sharedTags[0] : ''}`,
       headline: modeLabel,
-      subtitle: abBlocked ? abLabel : '',
+      subtitle: sharedTags.join(' · '),
       bitPerfectVolume: false
     };
   }
@@ -465,7 +532,15 @@
         : isPlayingLocal ? formatPcmShort(decoded) : '—';
       chain.append(renderSignalNode('解码', decText, '', transport ? 'DSD' : 'PCM', transport ? 'dsd' : isPlayingLocal ? 'bitperfect' : 'muted'));
 
-      // 3. Application DSP (SRC + Loudness + True Peak + Continuous Gapless)
+      const deemphActive = isPlayingLocal && player.deemphasisApplied === true;
+      const deemphCurveId = typeof planned?.filter?.deemphasisCurveId === 'string' && planned.filter.deemphasisCurveId !== 'none'
+        ? planned.filter.deemphasisCurveId
+        : 'deemph-44100-minphase-v1';
+      const peqActive = isPlayingLocal && player.peqActive && typeof player.peqActive === 'object' ? player.peqActive : null;
+      const filterBlocked = isPlayingLocal && hasActivePcmFilter(player);
+      const peakGuardText = isPlayingLocal ? formatPeakGuardSummary(player) : '';
+
+      // 3. Application DSP (De-emphasis + SRC + PEQ + Loudness + peakGuard + Continuous Gapless)
       let dspText = '直通';
       let dspSub = '';
       let dspState = isPlayingLocal ? 'bitperfect' : 'muted';
@@ -477,22 +552,36 @@
       } else if (isPlayingLocal) {
         const parts = [];
         const subs = [];
+        if (deemphActive) {
+          parts.push(`去加重 ${deemphCurveId}`);
+          dspState = 'src';
+          dspTag = 'DEEMPH';
+        }
         if (processing?.srcApplied) {
           parts.push(`SRC ${formatRate(processing.sourceRate)} → ${formatRate(processing.outputRate)}`);
           dspState = 'src';
-          dspTag = 'SRC Q10';
+          dspTag = dspTag === 'BYPASS' ? 'SRC Q10' : `${dspTag}+SRC`;
+        }
+        if (peqActive) {
+          parts.push(`PEQ ${peqActive.presetName || '已启用'}`);
+          dspState = 'src';
+          dspTag = dspTag === 'BYPASS' ? 'PEQ' : `${dspTag}+PEQ`;
         }
         const loud = planned?.loudness;
         const loudnessSource = resolveLoudnessSource(player);
         if (loud?.mode !== 'off' && loud?.status === 'planned' && processing && processing.processedFrames !== '0') {
           parts.push(`${loud.gainDb.toFixed(2)} dB (${loud.integratedLufs.toFixed(1)} LUFS)`);
           dspState = 'src';
-          dspTag = dspTag === 'BYPASS' ? 'LUFS' : 'SRC+LUFS';
+          dspTag = dspTag === 'BYPASS' ? 'LUFS' : `${dspTag}+LUFS`;
         }
         if (loudnessSource) {
           subs.push(`响度来源：${LOUDNESS_SOURCE_LABELS[loudnessSource]}`);
           if (dspState === 'bitperfect') dspState = 'src';
           if (dspTag === 'BYPASS') dspTag = 'LUFS';
+        }
+        if (peakGuardText) {
+          subs.push(peakGuardText);
+          if (dspState === 'bitperfect' && (filterBlocked || player.peakGuard?.active === true || planned?.peakGuard?.active === true)) dspState = 'src';
         }
         if (processing) {
           if (typeof processing.rangeMatched === 'boolean') {
@@ -511,6 +600,10 @@
         }
         if (parts.length) {
           dspText = parts.join(' · ');
+        } else if (filterBlocked) {
+          dspText = 'PCM 滤波已启用';
+          if (dspState === 'bitperfect') dspState = 'src';
+          if (dspTag === 'BYPASS') dspTag = 'FILTER';
         } else if (processing && (processing.srcApplied || processing.gainApplied || processing.processedFrames !== '0')) {
           dspText = 'PCM 处理中';
           if (dspState === 'bitperfect') dspState = 'src';
@@ -519,6 +612,18 @@
         dspSub = subs.join(' · ');
       }
       chain.append(renderSignalNode('DSP', dspText, dspSub, dspTag, dspState));
+
+      // 3a. Device-level PEQ (only when active)
+      if (peqActive) {
+        const peqVal = [peqActive.presetName || '已启用预设', peqActive.profileName ? `监听方案：${peqActive.profileName}` : ''].filter(Boolean).join(' · ');
+        const peqSub = [
+          Number.isSafeInteger(peqActive.bandCount) ? `${peqActive.bandCount} 段` : '',
+          Number.isFinite(peqActive.preampDb) ? `Preamp ${peqActive.preampDb.toFixed(1)} dB` : '',
+          typeof peqActive.deviceId === 'string' && peqActive.deviceId ? peqActive.deviceId : '',
+          'Bit-Perfect 已熄灭'
+        ].filter(Boolean).join(' · ');
+        chain.append(renderSignalNode('PEQ', peqVal, peqSub, 'PEQ', 'src'));
+      }
 
       // 3b. A-B Loop (only when phase !== 'off')
       const abSummary = isPlayingLocal ? formatAbLoopSummary(player.abLoop) : null;
@@ -532,15 +637,30 @@
         ));
       }
 
-      // 3c. CD Pre-Emphasis (read-only metadata notice; never alters Bit-Perfect in v1.5 PR1)
+      // 3c. CD Pre-Emphasis (honest active filtering vs read-only notice)
       const preSummary = isPlayingLocal ? summarizePreEmphasis(track) : null;
-      if (preSummary) {
+      const deemphIgnoredText = isPlayingLocal ? formatDeemphasisIgnoredReason(player.deemphasisIgnoredReason) : '';
+      if (deemphActive) {
+        const srcText = preSummary ? `来源：${preSummary.sourcesText} · ` : '';
         chain.append(renderSignalNode(
           '预加重',
-          preSummary.label,
-          `来源：${preSummary.sourcesText} · ${preSummary.note}`,
-          preSummary.tag,
-          preSummary.tone === 'warn' ? 'warn' : 'muted'
+          `去加重已激活 (${deemphCurveId})`,
+          `${srcText}已改变样本（Bit-Perfect 已熄灭）`,
+          'ACTIVE',
+          'src'
+        ));
+      } else if (preSummary || deemphIgnoredText) {
+        const value = preSummary ? preSummary.label : '已忽略去加重';
+        const subParts = [];
+        if (preSummary) subParts.push(`来源：${preSummary.sourcesText}`);
+        if (deemphIgnoredText) subParts.push(`未执行原因：${deemphIgnoredText}`);
+        subParts.push(preSummary ? preSummary.note : PRE_READONLY_NOTE);
+        chain.append(renderSignalNode(
+          '预加重',
+          value,
+          subParts.join(' · '),
+          preSummary ? preSummary.tag : 'BYPASS',
+          preSummary?.tone === 'warn' ? 'warn' : 'muted'
         ));
       }
 
@@ -560,9 +680,9 @@
           volState = 'muted';
           volTag = 'MUTE';
         } else if (!submission.gainRamp && submission.gainLast === 1 && submission.gainFirst === 1 && noDither) {
-          volText = '100% 直通';
-          volState = 'bitperfect';
-          volTag = '100%';
+          volText = filterBlocked ? '100%（滤波生效）' : '100% 直通';
+          volState = filterBlocked ? 'src' : 'bitperfect';
+          volTag = filterBlocked ? 'FILTER' : '100%';
         } else {
           volText = submission.gainRamp
             ? `${pctFmt.format(submission.gainFirst)} → ${pctFmt.format(submission.gainLast)}`
@@ -907,13 +1027,16 @@
       formatPreEmphasisSources,
       summarizePreEmphasis,
       summarizeAlbumPreEmphasis,
+      hasActivePcmFilter,
+      formatDeemphasisIgnoredReason,
+      formatPeakGuardSummary,
       dispose
     });
   }
 
   if (typeof module === 'object' && module.exports) {
     const {formatTrackBadge} = require('./track-format');
-    module.exports = {classifySignalPath, resolveLoudnessSource, formatAbLoopSummary, formatTrackBadge, formatRate, formatPcmShort, hasPreEmphasisInfo, formatPreEmphasisSources, summarizePreEmphasis, summarizeAlbumPreEmphasis};
+    module.exports = {classifySignalPath, resolveLoudnessSource, formatAbLoopSummary, formatTrackBadge, formatRate, formatPcmShort, hasPreEmphasisInfo, formatPreEmphasisSources, summarizePreEmphasis, summarizeAlbumPreEmphasis, hasActivePcmFilter, formatDeemphasisIgnoredReason, formatPeakGuardSummary};
   }
   if (typeof window !== 'undefined') {
     (window.StillModules ||= []).push({name: 'drawer', create: createDrawer});

@@ -381,8 +381,9 @@ class Decoder {
       throw failure('PROTOCOL');
     const expected = Number(BigInt(range.frames) * BigInt(streamRate) / BigInt(source.rate));
     this.resampled = streamRate !== source.rate;
-    this.minFrames = this.resampled ? Math.max(1, expected - 1) : expected;
-    this.maxFrames = this.resampled ? expected + 1 : expected;
+    const slack = this.resampled ? Math.max(1, Math.ceil(streamRate / source.rate)) : 0;
+    this.minFrames = this.resampled ? Math.max(1, expected - slack) : expected;
+    this.maxFrames = this.resampled ? expected + slack : expected;
     this.bytesPerFrame = source.channels * (streamFormat === 'F64LE' ? 8 : 4);
     this.expectTrailer = Boolean(this.filterField) && this.checkpointStride > 0 && streamRate === source.rate;
     this.meta = meta;
@@ -819,15 +820,15 @@ async function compareScans(a, b, limit, alignmentMode = 'exact') {
     rmsDifference: overlapFrames ? Math.sqrt(squared / (overlapFrames * first.channels)) : 0};
 }
 
-function albumRow(tracks, powers, supported) {
+function albumRow(tracks, powers, supported, forceFiltered = false) {
   const profiles = tracks.map(row => row.measurement.profile);
   const rate = profiles.every(profile => profile === profiles[0]) ? tracks[0].measurement.rate : null;
   const maxima = field => Math.max(...tracks.map(row => row[field]));
   const sum = field => tracks.reduce((total, row) => total + row[field], 0);
   const samplePeak = maxima('samplePeak'), truePeak = maxima('truePeak');
-  const filtered = tracks.length > 0 && tracks.every(row => row.cacheDomain === 'filtered-pcm-v2');
-  const boundaryPeakBound = filtered ? maxima('boundaryPeakBound') : null;
-  const effectiveTruePeak = filtered ? maxima('effectiveTruePeak') : null;
+  const filtered = tracks.length > 0 && (forceFiltered || tracks.every(row => row.cacheDomain === 'filtered-pcm-v2'));
+  const boundaryPeakBound = filtered ? Math.max(...tracks.map(row => row.boundaryPeakBound ?? row.truePeak)) : null;
+  const effectiveTruePeak = filtered ? Math.max(...tracks.map(row => row.effectiveTruePeak ?? row.truePeak)) : null;
   return {key: digest([VERSION, tracks.map(row => row.key)]), tracks,
     measurement: {version: VERSION, scope: 'album', profiles, rate, profile: rate === null ? null : profiles[0],
       ...(filtered ? {cacheDomain: 'filtered-pcm-v2'} : {})},
@@ -858,10 +859,10 @@ async function perform(engine, request, sampleMemory) {
     for (const child of children) terminateChild(child);
   }
   parentPort.on('message', onCancel);
-  async function open(segment, rate) {
+  async function open(segment, rate, filter = request.filters) {
     if (cancelled) throw failure(cancelled);
-    const filterField = request.filters
-      ? Buffer.from([request.filters.deemphasis || 'none', request.filters.peqSpec || '0',
+    const filterField = filter
+      ? Buffer.from([filter.deemphasis || 'none', filter.peqSpec || '0',
         String(request.checkpointStrideFrames || 0)].join('|'), 'utf8').toString('base64')
       : null;
     const decoder = new Decoder(engine, segment, rate, filterField, request.checkpointStrideFrames || 0);
@@ -883,14 +884,15 @@ async function perform(engine, request, sampleMemory) {
     const tracks = [], powers = [];
     let supported = true, remaining = MAX_ALBUM_SECONDS;
     for (let i = 0; i < segments.length; i++) {
-      const decoder = await open(segments[i], targetRates[i]);
+      const trackFilter = Array.isArray(request.filtersList) ? request.filtersList[i] : request.filters;
+      const decoder = await open(segments[i], targetRates[i], trackFilter);
       const result = await measure(decoder, remaining, request.includeStft, sampleMemory);
       tracks.push(result.row);
       remaining -= result.row.range.frames / result.row.source.rate;
       for (const power of result.blocks) powers.push(power);
       supported &&= result.supported;
     }
-    return job === 'track' ? tracks[0] : albumRow(tracks, powers, supported);
+    return job === 'track' ? tracks[0] : albumRow(tracks, powers, supported, request.cacheDomain === 'filtered-pcm-v2');
   } catch (error) {
     throw cancelled ? failure(cancelled) : error;
   } finally {
@@ -1024,11 +1026,16 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
         !Number.isInteger(maxOffsetFrames) || maxOffsetFrames < 0 || maxOffsetFrames > MAX_OFFSET ||
         !['exact', 'abx'].includes(alignmentMode) ||
         dsp && (job === 'compare' || typeof dsp !== 'object' || Array.isArray(dsp) ||
-          Object.keys(dsp).some(key => !['targetRate', 'targetRates', 'filters', 'checkpointStrideFrames'].includes(key))))
+          Object.keys(dsp).some(key => !['targetRate', 'targetRates', 'filters', 'filtersList', 'checkpointStrideFrames'].includes(key))))
       throw failure('REQUEST');
     const perTrack = dsp?.targetRates;
     if (perTrack !== undefined && (job !== 'album' || dsp.targetRate != null ||
         !Array.isArray(perTrack) || perTrack.length !== requested.length))
+      throw failure('REQUEST');
+    const perTrackFilters = dsp?.filtersList;
+    if (perTrackFilters !== undefined && (job !== 'album' || dsp.filters != null ||
+        !Array.isArray(perTrackFilters) || perTrackFilters.length !== requested.length ||
+        perTrackFilters.some(item => item != null && (typeof item !== 'object' || !item.deemphasis))))
       throw failure('REQUEST');
     const targetRates = Array.from(requested, (_, i) => checkedRate(perTrack ? perTrack[i] : dsp?.targetRate));
     if (!executable || !path.isAbsolute(executable)) throw failure('UNAVAILABLE');
@@ -1044,6 +1051,10 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
         request.filters = dsp.filters;
         request.checkpointStrideFrames = Number.isInteger(dsp.checkpointStrideFrames) ? dsp.checkpointStrideFrames : 0;
         request.cacheDomain = 'filtered-pcm-v2';
+      } else if (perTrackFilters) {
+        request.filtersList = perTrackFilters.map(item => item ?? null);
+        request.checkpointStrideFrames = Number.isInteger(dsp.checkpointStrideFrames) ? dsp.checkpointStrideFrames : 0;
+        if (request.filtersList.some(Boolean)) request.cacheDomain = 'filtered-pcm-v2';
       }
       const {helperFields, helperIdentity} = await inspectHelperIdentity(executable);
       const key = computeAnalysisRequestKey(request, helperFields, VERSION);
@@ -1086,8 +1097,12 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
         checkCancelled(controller.signal);
         task.entry = {value, measuredAt: new Date().toISOString()};
         if (!isolated) {
-          cache.set(key, task.entry);
-          if (cache.size > cacheLimit) cache.delete(cache.keys().next().value);
+          const skipEmptyFilteredLoudness = request.cacheDomain === 'filtered-pcm-v2' &&
+            value?.silent !== true && !Number.isFinite(value?.integratedLufs);
+          if (!skipEmptyFilteredLoudness) {
+            cache.set(key, task.entry);
+            if (cache.size > cacheLimit) cache.delete(cache.keys().next().value);
+          }
         }
         return includeStft ? {...value, stft} : value;
       })().finally(() => {if (pending.get(key) === task) pending.delete(key);});

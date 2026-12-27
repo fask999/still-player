@@ -13,9 +13,11 @@ const {sanitizeAbLoopPayload, publicAbLoopResult} = require('./ab-loop');
 const pre = require('./pre-emphasis');
 const {createWaveformService} = require('./waveform-spine');
 const journalStoreApi = require('./journal-store');
+const {createPeqPresets} = require('./peq-presets');
+const {createPeqImport} = require('./peq-import');
 const RECOVERY_READ_CHANNELS = new Set(['journal:list', 'hifi:getWaveform', 'app:bootstrap', 'app:window', 'app:openDataFolder', 'app:restoreInfo', 'app:exportDiagnostics',
   'app:safeOwnedExitStatus', 'source:status', 'library:list', 'library:quality', 'settings:get', 'player:state', 'player:context', 'player:spectrum',
-  'queue:list', 'audio:outputs', 'audio:details', 'desktop:status', 'library:watchStatus', 'edition:listOverrides']);
+  'queue:list', 'audio:outputs', 'audio:details', 'audio:peqList', 'desktop:status', 'library:watchStatus', 'edition:listOverrides']);
 const READ_ONLY_MESSAGE = '安全退出尚未完成；当前仅保留只读状态与诊断，播放和更改操作已关闭。请查看诊断后再次退出。';
 function commandAvailability(channel, {fatal = false, shuttingDown = false, readOnly = false} = {}, {payload, canRequestSafeOwnedExit} = {}) {
   if (fatal || shuttingDown) return {ok: false, error: '应用正在安全退出，命令已关闭。'};
@@ -276,6 +278,7 @@ function playbackLocation(track, withMetadata = false) {
     for (const field of ['sampleRate', 'bitsPerSample', 'channels']) {
       if (Number.isInteger(track[field]) && track[field] > 0) location[field] = track[field];
     }
+    if (track.preEmphasis && typeof track.preEmphasis === 'object') location.preEmphasis = track.preEmphasis;
   }
   return location;
 }
@@ -356,12 +359,15 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
   libraryView, resumeBookmark, libraryWatcher, libraryRelocate, runEditionEdit = action => action(), exportDiagnostics, observeDiagnosticPlayer, observeDiagnosticSources, getLyricsTrack, decorateLibrarySnapshot = value => value, decorateTrack, decorateLibraryTrack = decorateTrack, readSpectrum, spectrumSupported = false, hifiAnalysis, analysisStore, abxPreview,
   waveformService, waveformRuntime, smokeMode = false,
   abxAlignmentEnabled = true, stftEnabled = true, reportExportEnabled = true,
-  trustedLoudnessCacheEnabled = true, dspGaplessEnabled = true, abLoopEnabled = true, showSaveDialog, journalStore}) {
+  trustedLoudnessCacheEnabled = true, dspGaplessEnabled = true, abLoopEnabled = true, showSaveDialog, journalStore,
+  deemphasisEnabled = process.env.STILL_DEEMPHASIS !== '0', peqEnabled = process.env.STILL_PEQ !== '0'}) {
   const localPlayback = localEngine || {};
   const playback = coordinator || createPlaybackCoordinator({engines: {local: localPlayback}});
   const withNormalOutput = action => playback.withNormalOutput ? playback.withNormalOutput(action) : action();
   const chosenMedia = new Map();
   const mediaReader = createMediaFileReader();
+  const peqPresets = localPlayback.peqStore || createPeqPresets({dataDir: dataDir || require('node:os').tmpdir(), persist: Boolean(persistUIState && dataDir)});
+  const peqImport = createPeqImport({dialog, window, peqPresets});
   const hifiReads = new Map();
   const revision = () => library?.getSnapshotState?.()?.revision;
   let hifiSuspended = false;
@@ -844,6 +850,8 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
           dspGaplessEnabled: Boolean(dspGaplessEnabled),
           abLoopEnabled: Boolean(abLoopEnabled),
           journalEnabled: journalStoreApi.journalEnabled(),
+          deemphasisEnabled: Boolean(deemphasisEnabled),
+          peqEnabled: Boolean(peqEnabled),
           spectrum: spectrumSupported === true},
         safeOwnedExit: {label: '安全退出遗留后台', ...await h['app:safeOwnedExitStatus']({})}, version};
     },
@@ -1012,21 +1020,35 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       if (Object.hasOwn(p, 'selectionToken')) {
         const value = key => Object.getOwnPropertyDescriptor(p, key)?.value;
         const selectionToken = value('selectionToken'), index = value('itemIndex'), generation = value('generation');
-        if (Reflect.ownKeys(p).some(key => !['source', 'selectionToken', 'itemIndex', 'generation'].includes(key)) ||
+        const override = Object.hasOwn(p, 'filterPolicyOverride') ? value('filterPolicyOverride') : undefined;
+        if (Reflect.ownKeys(p).some(key => !['source', 'selectionToken', 'itemIndex', 'generation', 'filterPolicyOverride'].includes(key)) ||
             typeof selectionToken !== 'string' || !/^local-select:[a-f0-9]{64}$/.test(selectionToken) ||
-            !Number.isInteger(index) || index < 0 || index >= 500 || !Number.isSafeInteger(generation) || generation < 0) {
+            !Number.isInteger(index) || index < 0 || index >= 500 || !Number.isSafeInteger(generation) || generation < 0 ||
+            (override !== undefined && override !== 'bypass-once' && override !== 'same-rate-once')) {
           throw new Error('当前播放列表选择参数无效。');
         }
-        return playback.commandForCurrentSource('local', generation, 'selectPlaybackContext', {selectionToken, index});
+        try {
+          return await playback.commandForCurrentSource('local', generation, 'selectPlaybackContext',
+            {selectionToken, index, ...(override ? {filterPolicyOverride: override} : {})});
+        } catch (error) {
+          if (error?.code === 'ERR_PCM_COMBINATION_UNVERIFIED') {
+            const latest = typeof playback.currentGeneration === 'function' ? playback.currentGeneration() : null;
+            if (Number.isSafeInteger(latest) && latest >= 0) error.generation = latest;
+          }
+          throw error;
+        }
       }
       if (Object.hasOwn(p, 'album') || Object.hasOwn(p, 'collection')) throw new Error('本地播放不支持集合上下文参数。');
       let skippedCount = 0;
       return playback.play({source, prepare: async context => {
       const selected = string(p.trackId);
+      const override = Object.hasOwn(p, 'filterPolicyOverride') ? p.filterPolicyOverride : undefined;
+      if (override !== undefined && override !== 'bypass-once' && override !== 'same-rate-once')
+        throw new TypeError('单次滤波策略无效。');
       if (Object.hasOwn(p, 'libraryOrder')) {
         const prepared = await prepareIndexedPlayback(p, context, selected);
         skippedCount = prepared.skippedCount;
-        return prepared;
+        return {...prepared, ...(override ? {filterPolicyOverride: override} : {})};
       }
       let order = p.trackIds;
       let playlistName;
@@ -1051,7 +1073,8 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
         try { playable.push(playbackLocation(track, Boolean(localEngine))); }
         catch { skippedCount++; }
       }
-      return {locations: playable, startIndex, ...(localEngine && playlistName ? {playlistName} : {})};
+      return {locations: playable, startIndex, ...(localEngine && playlistName ? {playlistName} : {}),
+        ...(override ? {filterPolicyOverride: override} : {})};
       }}).then(value => ({...value, skippedCount}));
     }),
     'player:context': async p => {
@@ -1119,11 +1142,13 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       emit('player', await player()); return result;
     }),
     'audio:preferences': p => withNormalOutput(async () => {
-      const {rateRule, loudness, dsdMode, confirmFullScaleDsd, volumeLimit} = hifiInput(p, [],
-        ['rateRule', 'loudness', 'dsdMode', 'confirmFullScaleDsd', 'volumeLimit']);
-      if ([rateRule, loudness, dsdMode, volumeLimit].filter(value => value !== undefined).length !== 1 ||
+      const {rateRule, loudness, dsdMode, confirmFullScaleDsd, volumeLimit, deemphasisPolicy} = hifiInput(p, [],
+        ['rateRule', 'loudness', 'dsdMode', 'confirmFullScaleDsd', 'volumeLimit', 'deemphasisPolicy']);
+      if ([rateRule, loudness, dsdMode, volumeLimit, deemphasisPolicy].filter(value => value !== undefined).length !== 1 ||
           (Object.hasOwn(p, 'confirmFullScaleDsd') && (typeof confirmFullScaleDsd !== 'boolean' || dsdMode === undefined)))
         throw new TypeError('每次保存一项音频设置。');
+      if (deemphasisPolicy !== undefined && deemphasisPolicy !== 'detect-only' && deemphasisPolicy !== 'confirmed-apply')
+        throw new TypeError('去加重策略无效。');
       if (volumeLimit !== undefined) {
         const rule = hifiInput(volumeLimit, ['deviceId', 'limit'], ['outputRevision']);
         string(rule.deviceId, 'output ID');
@@ -1144,7 +1169,7 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
             ![value.targetLufs, value.truePeakDbtp].every(Number.isFinite)) throw new TypeError('响度设置无效。');
       }
       if (dsdMode !== undefined && !['off', 'dop', 'asio-native'].includes(dsdMode)) throw new TypeError('DSD 路线无效。');
-      const result = await localPlayback.setAudioPreferences({rateRule, loudness, dsdMode, confirmFullScaleDsd, volumeLimit});
+      const result = await localPlayback.setAudioPreferences({rateRule, loudness, dsdMode, confirmFullScaleDsd, volumeLimit, deemphasisPolicy});
       emit('player', await player()); return result;
     }),
     'audio:precisionPolicy': p => withNormalOutput(async () => {
@@ -1291,6 +1316,37 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     'hifi:abxFinish': p => needAbx().finish(hifiUuid(hifiInput(p, ['sessionId']).sessionId)),
     'hifi:abxCancel': p => needAbx().cancel(hifiUuid(hifiInput(p, ['sessionId']).sessionId)),
     'audio:details': () => localPlayback.audioDetails(),
+    'audio:peqList': async p => {
+      if (Reflect.ownKeys(record(p ?? {})).length) throw new TypeError('PEQ 列表不接受参数。');
+      if (!peqEnabled) {
+        return {enabled: false, selectedDeviceId: null, selectedDeviceWasapi: false, presets: [], bindings: {}, activeBinding: null};
+      }
+      await peqPresets.load();
+      if (typeof localPlayback.peqList === 'function') return localPlayback.peqList();
+      return peqPresets.list();
+    },
+    'audio:peqSave': async p => {
+      if (!peqEnabled || !unrestricted() || !persistUIState) throw Object.assign(new Error('当前模式不允许保存 PEQ。'), {code: 'ERR_PEQ_INVALID'});
+      const action = p?.action;
+      if (!['save-preset', 'delete-preset', 'bind-device'].includes(action))
+        throw Object.assign(new Error('PEQ 保存动作无效。'), {code: 'ERR_PEQ_INVALID'});
+      await peqPresets.load();
+      if (typeof localPlayback.peqSave === 'function') return localPlayback.peqSave(p);
+      if (action === 'save-preset') return peqPresets.savePreset(p.preset || p);
+      if (action === 'delete-preset') return peqPresets.deletePreset(p.presetId);
+      return peqPresets.bindDevice(p);
+    },
+    'audio:peqImportFile': async p => {
+      if (!peqEnabled || !unrestricted() || !persistUIState) throw Object.assign(new Error('当前模式不允许导入 PEQ。'), {code: 'ERR_PEQ_IMPORT'});
+      const action = p?.action;
+      if (action === 'preview') return peqImport.preview();
+      if (action === 'confirm') {
+        const result = await peqImport.confirm(p.previewToken, p.name);
+        if (typeof localPlayback.peqList === 'function') result.list = await localPlayback.peqList();
+        return result;
+      }
+      throw Object.assign(new Error('PEQ 导入动作无效。'), {code: 'ERR_PEQ_IMPORT'});
+    },
     'settings:get': () => settings.get(),
     'settings:update': async p => { const value = await settings.update(record(p.patch)); onSettingsChanged?.(value); emit('settings', value); return value; },
     'lyrics:resolve': p => lyrics.resolve({trackId: string(p.trackId), force: p.force === true}),
@@ -1348,7 +1404,12 @@ async function invokeSafely(handler, payload, caller) {
   try { return {ok: true, value: await handler(record(payload ?? {}), caller)}; }
   catch (error) {
     const code = typeof error?.code === 'string' && /^[A-Z0-9_:-]{1,64}$/i.test(error.code) ? error.code : '';
-    return {ok: false, error: error instanceof Error ? error.message : String(error), ...(code ? {code} : {})};
+    const choices = Array.isArray(error?.choices) ? error.choices.filter(item => item && typeof item.id === 'string' && typeof item.label === 'string')
+      .map(item => ({id: item.id, label: item.label, ...(typeof item.detail === 'string' ? {detail: item.detail} : {})})) : null;
+    return {ok: false, error: error instanceof Error ? error.message : String(error), ...(code ? {code} : {}),
+      ...(choices?.length ? {choices} : {}),
+      ...(code === 'ERR_PCM_COMBINATION_UNVERIFIED' && Number.isSafeInteger(error?.generation) && error.generation >= 0
+        ? {generation: error.generation} : {})};
   }
 }
 

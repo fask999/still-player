@@ -127,8 +127,10 @@ async function fixture(t, {output = dac, dsd, filter, resumeBookmark, cue = fals
   if (filter) {
     const rateRules = filter === 'src' ? [{deviceId: dac.id, sourceRate: 44100, mode: 'fixed', targetRate: 96000}] : [];
     await write('gstreamer-audio-preferences.json', {version: 1, precisionPolicy: 'preserve', pcm: {version: 1, rateRules,
-      loudness: {mode: 'off', targetLufs: -18, truePeakDbtp: -1},
-      filters: {deemphasis: 'none', peq: {preampDb: -6, bands: [{type: 'PK', fc: 1000, gainDb: 6, q: 2}]}}}});
+      loudness: {mode: 'off', targetLufs: -18, truePeakDbtp: -1}}});
+    await write('gstreamer-peq-presets.json', {version: 1, enabled: true,
+      presets: [{id: 'pr45-pk-preset-1', name: 'PR45 PK', preampDb: -6, bands: [{type: 'PK', fc: 1000, gainDb: 6, q: 2}]}],
+      bindings: [{deviceId: dac.id, profileName: 'DX5', presetId: 'pr45-pk-preset-1', enabled: true}]});
     const stateBase64 = Buffer.alloc(32).toString('base64');
     analysis = {
       probe: async () => ({source: {rate: 44100, channels: 2, layout: ['FL', 'FR'], validBits: 16}}),

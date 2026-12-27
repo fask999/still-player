@@ -194,6 +194,12 @@
       "path": "src/main/output-volume-store.js"
     },
     {
+      "path": "src/main/peq-import.js"
+    },
+    {
+      "path": "src/main/peq-presets.js"
+    },
+    {
       "path": "src/main/playback-boundary.js"
     },
     {

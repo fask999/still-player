@@ -677,11 +677,18 @@ test('PR4 review P1 regressions: strict peak evidence, ceiling T, preampDb with 
   const svcDir = path.join(dir, 'svc');
   fs.mkdirSync(svcDir, {recursive: true});
   fs.writeFileSync(path.join(svcDir, 'gstreamer-output.json'), JSON.stringify({version: 1, id: dx5, name: 'DX5', mode: 'wasapi-exclusive'}) + '\n');
+  const writePeqFixture = (targetDir, preampDb = -6) => {
+    fs.writeFileSync(path.join(targetDir, 'gstreamer-peq-presets.json'), JSON.stringify({
+      version: 1, enabled: true,
+      presets: [{id: 'pr4-pk-preset-1', name: 'PR4 PK', preampDb, bands: [{type: 'PK', fc: 1000, gainDb: 6, q: 2}]}],
+      bindings: [{deviceId: dx5, profileName: 'DX5', presetId: 'pr4-pk-preset-1', enabled: true}]
+    }) + '\n');
+  };
   fs.writeFileSync(path.join(svcDir, 'gstreamer-audio-preferences.json'), JSON.stringify({
     version: 1, precisionPolicy: 'preserve',
-    pcm: {version: 1, rateRules: [], loudness: {mode: 'album', targetLufs: -18, truePeakDbtp: -1},
-      filters: {deemphasis: 'none', peq: {preampDb: -6, bands: [{type: 'PK', fc: 1000, gainDb: 6, q: 2}]}}}
+    pcm: {version: 1, rateRules: [], loudness: {mode: 'album', targetLufs: -18, truePeakDbtp: -1}}
   }) + '\n');
+  writePeqFixture(svcDir, -6);
   const svc = createGStreamerService({
     dataDir: svcDir, executable: fakeExec, spawnImpl: makeMockSpawn(),
     resolveLocation: async () => ({path: wavPath, startNs: 0, stopNs: -1, witness}),
@@ -745,9 +752,9 @@ test('PR4 review P1 regressions: strict peak evidence, ceiling T, preampDb with 
   fs.writeFileSync(path.join(svcBmDir, 'gstreamer-output.json'), JSON.stringify({version: 1, id: dx5, name: 'DX5', mode: 'wasapi-exclusive'}) + '\n');
   fs.writeFileSync(path.join(svcBmDir, 'gstreamer-audio-preferences.json'), JSON.stringify({
     version: 1, precisionPolicy: 'preserve',
-    pcm: {version: 1, rateRules: [], loudness: {mode: 'off', targetLufs: -18, truePeakDbtp: -1},
-      filters: {deemphasis: 'none', peq: {preampDb: -6, bands: [{type: 'PK', fc: 1000, gainDb: 6, q: 2}]}}}
+    pcm: {version: 1, rateRules: [], loudness: {mode: 'off', targetLufs: -18, truePeakDbtp: -1}}
   }) + '\n');
+  writePeqFixture(svcBmDir, -6);
   const bmOpens = [];
   const svcBm = createGStreamerService({
     dataDir: svcBmDir, executable: fakeExec,
@@ -786,9 +793,9 @@ test('PR4 review P1 regressions: strict peak evidence, ceiling T, preampDb with 
   fs.writeFileSync(path.join(svcSrcDir, 'gstreamer-audio-preferences.json'), JSON.stringify({
     version: 1, precisionPolicy: 'preserve',
     pcm: {version: 1, rateRules: [{deviceId: dx5, sourceRate: 44100, mode: 'fixed', targetRate: 96000}],
-      loudness: {mode: 'off', targetLufs: -18, truePeakDbtp: -1},
-      filters: {deemphasis: 'none', peq: {preampDb: -6, bands: [{type: 'PK', fc: 1000, gainDb: 6, q: 2}]}}}
+      loudness: {mode: 'off', targetLufs: -18, truePeakDbtp: -1}}
   }) + '\n');
+  writePeqFixture(svcSrcDir, -6);
   const svcSrc = createGStreamerService({
     dataDir: svcSrcDir, executable: fakeExec,
     resumeBookmark: {check() {}, observe() {}, clear() {}, deferProgress() {}, drain: async () => {}},
@@ -814,9 +821,9 @@ test('PR4 review P1 regressions: strict peak evidence, ceiling T, preampDb with 
   fs.writeFileSync(path.join(svcRefreshDir, 'gstreamer-output.json'), JSON.stringify({version: 1, id: dx5, name: 'DX5', mode: 'wasapi-exclusive'}) + '\n');
   fs.writeFileSync(path.join(svcRefreshDir, 'gstreamer-audio-preferences.json'), JSON.stringify({
     version: 1, precisionPolicy: 'preserve',
-    pcm: {version: 1, rateRules: [], loudness: {mode: 'off', targetLufs: -18, truePeakDbtp: -1},
-      filters: {deemphasis: 'none', peq: {preampDb: 0, bands: [{type: 'PK', fc: 1000, gainDb: 6, q: 2}]}}}
+    pcm: {version: 1, rateRules: [], loudness: {mode: 'off', targetLufs: -18, truePeakDbtp: -1}}
   }) + '\n');
+  writePeqFixture(svcRefreshDir, 0);
   let refreshMode = 'high-peak';
   const svcRefresh = createGStreamerService({
     dataDir: svcRefreshDir, executable: fakeExec,

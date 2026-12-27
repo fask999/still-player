@@ -251,6 +251,8 @@ async function run({runtimeBoundary} = {}) {
   const trustedLoudnessCacheEnabled = process.env.STILL_TRUSTED_LOUDNESS_CACHE !== '0';
   const dspGaplessEnabled = process.env.STILL_DSP_GAPLESS !== '0';
   const abLoopEnabled = process.env.STILL_AB_LOOP !== '0';
+  const deemphasisEnabled = process.env.STILL_DEEMPHASIS !== '0';
+  const peqEnabled = process.env.STILL_PEQ !== '0';
   const analysisStore = createAnalysisStore({dataDir, persistUIState: !smokeMode, sealEnabled: trustedLoudnessCacheEnabled,
     record: (event, details) => runtimeLog.record(event, details)});
   fatalServices.push(() => analysisStore.close());
@@ -302,6 +304,7 @@ async function run({runtimeBoundary} = {}) {
   const hifiAnalysis = createHifiAnalysis({...nativeRuntime, analysisStore});
   local = createGStreamerService({dataDir, ...nativeRuntime, analysis: hifiAnalysis, resumeBookmark,
     trustedLoudnessCache, trustedLoudnessCacheEnabled, dspGaplessEnabled, abLoopEnabled,
+    deemphasisEnabled, peqEnabled, abxActive: () => ['preparing', 'ready', 'playing', 'paused', 'active'].includes(abxPreview?.state?.()?.status),
     getLibraryRevision: () => library.getSnapshotState().revision,
     resolveAlbum: track => resolveHifiAlbum(library, track, {libraryView}), enabled: !smokeMode, persistOutputSelection: !smokeMode,
     onEndLatchReleased: () => desktop?.cancelSleepAfterBoundary(),
@@ -467,7 +470,7 @@ async function run({runtimeBoundary} = {}) {
   let handlers = createHandlers({library, localEngine: local, coordinator, resumeBookmark, libraryWatcher, libraryRelocate,
     runEditionEdit: runLibraryEdit, hifiAnalysis, analysisStore, journalStore, abxPreview, lyrics, settings, dialog, shell, dataDir, emit,
     waveformRuntime: nativeRuntime, smokeMode,
-    abxAlignmentEnabled, stftEnabled, reportExportEnabled, trustedLoudnessCacheEnabled, dspGaplessEnabled, abLoopEnabled,
+    abxAlignmentEnabled, stftEnabled, reportExportEnabled, trustedLoudnessCacheEnabled, dspGaplessEnabled, abLoopEnabled, deemphasisEnabled, peqEnabled,
     window: () => mainWindow, version: app.getVersion(), getRestoreInfo, libraryView,
     getLibrarySnapshot: async () => {
       if (!libraryView.matchesSnapshotState(library.getSnapshotState?.())) await refreshLibraryView(library, libraryView);

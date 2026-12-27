@@ -241,18 +241,29 @@
     const waveformRestricted = state.capabilities?.persistUIState === false || state.library?.status?.readOnly === true || state.library?.status?.recovered === true || state.player?.readOnly === true;
     if (waveformRestricted && (channel === 'hifi:cancelWaveform' || (channel === 'hifi:getWaveform' && payload?.requestCompute === true) || (channel === 'settings:update' && Object.hasOwn(payload?.patch?.appearance || {}, 'showWaveformSpine')))) return {ok: false, error: '当前处于受限只读状态', code: 'WAVEFORM_RESTRICTED', canceled: false};
     if ((waveformRestricted || state.capabilities?.journalEnabled === false) && (channel === 'journal:save' || channel === 'journal:delete' || channel === 'journal:export')) return {ok: false, error: '当前处于受限只读状态，无法写入或导出听音手帐。', code: 'JOURNAL_READ_ONLY', canceled: false};
+    if ((waveformRestricted || state.capabilities?.peqEnabled === false) && (channel === 'audio:peqSave' || channel === 'audio:peqImportFile')) return {ok: false, error: '当前处于受限只读状态，无法修改均衡器预设。', code: 'PEQ_READ_ONLY', canceled: false};
     if (channel === 'library:setPreEmphasisOverride' ? !preEmphasisWritable() : (libraryWriteChannels.has(channel) && !libraryWritable())) {
       const error = '音乐库为只读状态';
       if (!options.quiet) notify(error);
       return {ok: false, error, code: 'LIBRARY_READ_ONLY', canceled: false};
     }
-    try { return {ok: true, value: await window.still.invoke(channel, payload)}; }
+    try {
+      const value = await window.still.invoke(channel, payload);
+      if (value && typeof value === 'object' && value.ok === false && value.code === 'ERR_PCM_COMBINATION_UNVERIFIED') {
+        const message = value.error || '操作未完成，请稍后重试。';
+        if (!options.quiet && (!options.isCurrent || options.isCurrent())) notify(message, {tone: 'error'});
+        return {ok: false, error: message, code: value.code, canceled: false,
+          choices: Array.isArray(value.choices) ? value.choices : [],
+          ...(Number.isSafeInteger(value.generation) && value.generation >= 0 ? {generation: value.generation} : {})};
+      }
+      return {ok: true, value};
+    }
     catch (error) {
       const code = typeof error?.code === 'string' && error.code ? error.code : null;
       const canceled = isCanceledError(error);
       const message = error?.message || '操作未完成，请稍后重试。';
       if (!options.quiet && (!options.isCurrent || options.isCurrent()) && !canceled) notify(message, {tone: 'error'});
-      return {ok: false, error: message, code, canceled};
+      return {ok: false, error: message, code, canceled, ...(Array.isArray(error?.choices) ? {choices: error.choices} : {}), ...(code === 'ERR_PCM_COMBINATION_UNVERIFIED' && Number.isSafeInteger(error?.generation) && error.generation >= 0 ? {generation: error.generation} : {})};
     }
   }
   async function invoke(channel, payload = {}, options = {}) {
@@ -1249,7 +1260,8 @@
     pendingRow = row; row.classList.add('preparing'); row.setAttribute('aria-busy', 'true');
     try {
       const request = libraryStore.playbackPayload(payload, state.detail?.type === 'playlist' ? state.detail.id : null);
-      const result = await invoke('player:play', request, {isCurrent: () => generation === playbackGeneration});
+      const res = await tryInvoke('player:play', request, {isCurrent: () => generation === playbackGeneration, quiet: true}), result = res.ok ? res.value : null;
+      if (generation === playbackGeneration && (res.code === 'ERR_PCM_COMBINATION_UNVERIFIED' || result?.code === 'ERR_PCM_COMBINATION_UNVERIFIED')) { extensions.features?.handleUnverifiedPcmCombination?.(request, res.ok ? result : res, row); return; } if (!res.ok && !res.canceled && generation === playbackGeneration) notify(res.error || '操作未完成，请稍后重试。', {tone: 'error'});
       if (generation === playbackGeneration && result) {
         const list = result.playbackList;
         // Only a confirmed new deck with the unmodified requested order proves duplicate positions.
