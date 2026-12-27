@@ -389,7 +389,7 @@ test('native end-to-end isomorphism (<=1e-10), real peakGuard 32x safety, and sp
     t.skip('Windows native helper and STILL_GSTREAMER_ROOT required');
     return;
   }
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'still-pr4-native-'));
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'still-pr4-native-'));
   t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
   const {runtimeEnvironment} = gstreamerRuntime({appRoot: root, dataDir: dir});
   const env = {...process.env, ...runtimeEnvironment};
@@ -566,7 +566,7 @@ test('PR4 review P1 regressions: strict peak evidence, ceiling T, preampDb with 
   assert.ok(Math.abs(withPreamp.totalGain - 1.0) < 1e-9, `expected 1.0 with -6dB preamp, got ${withPreamp.totalGain}`);
 
   // Grok P1-3 + Astra P1-3: real filtered-pcm-v2 writeFiltered + readFiltered hit & STILL_FILTER_CACHE=0 live rescan
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'still-pr4-p1-'));
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'still-pr4-p1-'));
   t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
   const cache = createTrustedLoudnessCache({dataDir: dir, enabled: true});
   const reqKey = createHash('sha256').update('pr4-req').digest('hex');

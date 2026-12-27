@@ -747,7 +747,7 @@ test('native 44.1 same-rate and 44.1 to 96 kHz apply deemphasis before SRC', asy
     t.skip('Windows native helper and STILL_GSTREAMER_ROOT required');
     return;
   }
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'still-pr5-native-'));
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'still-pr5-native-'));
   t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
   const {runtimeEnvironment} = gstreamerRuntime({appRoot: root, dataDir: dir});
   const env = {...process.env, ...runtimeEnvironment};
