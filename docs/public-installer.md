@@ -1,8 +1,8 @@
 # STILL 公开安装版
 
-## 1.4.0 Windows x64 候选版
+## 1.5.0 Windows x64 候选版
 
-本地候选安装包为 `STILL-1.4.0-Setup-x64.exe`，未签名。请先用 `SHA256SUMS-1.4.0.txt` 核对文件。包内自带 Electron 和 GStreamer 播放内核，无需另装 Node.js、foobar2000 或 WebView2。播放设置见[本地播放指南](gstreamer-playback.md)。
+本地候选安装包为 `STILL-1.5.0-Setup-x64.exe`，未签名。请先用 `SHA256SUMS-1.5.0.txt` 核对文件。包内自带 Electron 和 GStreamer 播放内核，无需另装 Node.js、foobar2000 或 WebView2。播放设置见[本地播放指南](gstreamer-playback.md)。
 
 试用前退出播放器，备份 `%LOCALAPPDATA%\STILL` 或自定义的数据目录。首次可写启动会升级数据格式。若已有旧版注册，请先通过正常卸载流程保留数据，再选择空的专用目录安装。回退时请先保存升级后的数据，使用旧版程序和升级前的数据副本。
 

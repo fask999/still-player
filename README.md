@@ -4,7 +4,7 @@
 
 ### 面向 Windows 与 Ubuntu 的独立本地 Hi-Fi 桌面音乐播放器
 
-![Version](https://img.shields.io/badge/version-1.4.0%20candidate-blue.svg)
+![Version](https://img.shields.io/badge/version-1.5.0%20candidate-blue.svg)
 ![Electron](https://img.shields.io/badge/Electron-45.1.0-47848F.svg?logo=electron&logoColor=white)
 ![Node](https://img.shields.io/badge/Node-%3E%3D24-339933.svg?logo=nodedotjs&logoColor=white)
 ![GStreamer](https://img.shields.io/badge/GStreamer-1.28.9-FF6600.svg)
@@ -26,7 +26,7 @@
 </p>
 
 > **当前发布概览**
-> - **当前源码为 1.4.0 候选版**，新增曲库搬家重联、目录值守、作品分组、ABX 对齐、时频图与报告导出、可信响度缓存和听音室 A-B 循环。详见[更新日志](CHANGELOG.md)。Windows 独占输出下的 DSP 连续播放和 A-B 循环仍待实机验收。
+> - **当前源码为 1.5.0 候选版**，新增 CD 预加重只读检测与逐曲确认、听音室高密度波形脊线进度条、独立 `journal.sqlite` 听音日记与脱敏导出、共享 F64 滤波内核（Plan v2 / `filtered-pcm-v2` / 8x 真峰保护 / 稀疏定位检查点）、独占输出暂停即释放设备、已确认去加重播放（含 `44.1→96 kHz` q10 SRC 与混合专辑统一响度增益）以及按设备绑定的条件 PEQ 与 AutoEQ 安全导入。详见[更新日志](CHANGELOG.md)。真机 USB DAC 独占与滤波听音仍待硬件实机验收。
 > - **历史预发布**：`installers-1.1.3-preview.3` — STILL 1.1.3（Acoustic Gallery 2.0 + GStreamer 原生 Hi-Fi 引擎 + 真 20Hz 实时频谱），提供 Windows x64 与 Ubuntu x64 安装包。
 > - **历史稳定版（旧架构）**：`v1.1.2` — 旧版 Windows（foobar2000 + Apple Music）发布包。
 
@@ -77,7 +77,7 @@ flowchart LR
 
 以下 Windows 安装说明对应 1.3.0 正式版，校验文件为 `SHA256SUMS-1.3.0.txt`。请在 [Releases](https://github.com/fask999/still-player/releases) 核对版本和附件。下方 Ubuntu 安装说明对应 [1.1.3 预发布版](https://github.com/fask999/still-player/releases/tag/installers-1.1.3-preview.3)。
 
-试用 1.4.0 前请退出播放器并备份数据目录。首次可写启动会迁移曲库和分析数据库。需要回退时请恢复旧版数据副本，避免用旧程序写入升级后的曲库。
+试用 1.5.0 前请退出播放器并备份数据目录。首次可写启动会迁移曲库、分析数据库并按需创建独立听音日记库 `journal.sqlite`。需要回退时请恢复旧版数据副本，避免用旧程序写入升级后的数据。
 
 ### Windows x64（Windows 10 / 11）
 
@@ -101,7 +101,7 @@ sudo apt install gstreamer1.0-plugins-bad gstreamer1.0-libav
 
 ## 🛠️ 源码与开发
 
-本分支保存 STILL 1.4.0 候选版源码。1.1.3 预发布安装包对应的源码见 [`244f7c06b1b38986c4ba5b5a534137d6837337e4`](https://github.com/fask999/still-player/commit/244f7c06b1b38986c4ba5b5a534137d6837337e4)。
+本分支保存 STILL 1.5.0 候选版源码。1.1.3 预发布安装包对应的源码见 [`244f7c06b1b38986c4ba5b5a534137d6837337e4`](https://github.com/fask999/still-player/commit/244f7c06b1b38986c4ba5b5a534137d6837337e4)。
 
 需要 Node.js 24 或更新版本，在仓库根目录执行：
 
