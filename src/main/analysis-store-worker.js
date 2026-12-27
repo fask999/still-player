@@ -12,6 +12,75 @@ const {
 } = require('./trusted-loudness-cache');
 
 const {snapshot} = require('./hifi-report');
+const {ALGORITHM_VERSION, DEFAULT_WAVEFORM_BUDGET_BYTES, MAX_WAVEFORM_BUDGET_BYTES,
+  validateWaveformPayload, waveformCacheKey} = require('./waveform-spine');
+const WAVEFORM_COLUMNS = [
+  ['cache_key', 'TEXT'], ['asset_id', 'TEXT'], ['identity_hash', 'TEXT'], ['range_hash', 'TEXT'],
+  ['sample_rate', 'INTEGER'], ['channels', 'INTEGER'], ['algorithm_version', 'TEXT'], ['bins', 'INTEGER'],
+  ['data', 'BLOB'], ['sha256', 'TEXT'], ['byte_size', 'INTEGER'], ['last_used_at', 'TEXT']
+];
+let waveformValid = false, lastUse = 0;
+function initializeWaveform() {
+  const columns = WAVEFORM_COLUMNS.map(([name, type], i) => `${name} ${type} ${i ? 'NOT NULL' : 'PRIMARY KEY'}`);
+  db.exec(`CREATE TABLE IF NOT EXISTS waveform_spine(${columns.join(', ')}) STRICT`);
+  const table = db.prepare("PRAGMA main.table_list('waveform_spine')").get();
+  if (table?.type !== 'table' || table.strict !== 1 || table.wr !== 0) return false;
+  const info = db.prepare("PRAGMA main.table_xinfo('waveform_spine')").all();
+  if (info.length !== columns.length || info.some((col, i) => col.name !== WAVEFORM_COLUMNS[i][0] ||
+      col.type !== WAVEFORM_COLUMNS[i][1] || col.pk !== Number(i === 0) || col.notnull !== 1 || col.hidden || col.dflt_value !== null)) return false;
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='waveform_spine'").get()) return false;
+  db.exec('CREATE INDEX IF NOT EXISTS waveform_source ON waveform_spine(identity_hash,range_hash,algorithm_version)');
+  return true;
+}
+function timestamp() {
+  lastUse = Math.max(Date.now(), lastUse + 1);
+  return new Date(lastUse).toISOString();
+}
+function validWaveform(row) {
+  const {identityHash, rangeHash, sampleRate, channels, algorithmVersion, bins, cacheKey} = row;
+  return HEX_64.test(identityHash) && HEX_64.test(rangeHash) && algorithmVersion === ALGORITHM_VERSION &&
+    Number.isInteger(sampleRate) && sampleRate >= 8000 && sampleRate <= 768000 && Number.isInteger(channels) && channels >= 1 && channels <= 8 &&
+    cacheKey === waveformCacheKey(identityHash, rangeHash, sampleRate, channels, algorithmVersion, bins) && validateWaveformPayload(row);
+}
+function waveformGet({cacheKey = null, identityHash = null, rangeHash = null, sampleRate = null, channels = null}) {
+  if (!waveformValid) return null;
+  const filter = cacheKey ? 'cache_key=?' : 'identity_hash=? AND range_hash=? AND algorithm_version=?';
+  const args = cacheKey ? [cacheKey] : [identityHash, rangeHash, ALGORITHM_VERSION];
+  const row = db.prepare(`SELECT cache_key AS cacheKey, identity_hash AS identityHash, range_hash AS rangeHash,
+    sample_rate AS sampleRate, channels, algorithm_version AS algorithmVersion, bins, data, sha256 FROM waveform_spine
+    WHERE ${filter} AND length(data)=byte_size AND byte_size BETWEEN 12 AND 12288
+    AND (? IS NULL OR sample_rate=?) AND (? IS NULL OR channels=?) ORDER BY last_used_at DESC LIMIT 1`)
+    .get(...args, sampleRate, sampleRate, channels, channels);
+  if (!row) return null;
+  row.data = Buffer.from(row.data);
+  if (!validWaveform(row)) return null;
+  db.prepare('UPDATE waveform_spine SET last_used_at=? WHERE cache_key=?').run(timestamp(), row.cacheKey);
+  return row;
+}
+function waveformPut({row, maxBudgetBytes, cancelled}) {
+  if (!waveformValid || !Number.isSafeInteger(maxBudgetBytes ?? DEFAULT_WAVEFORM_BUDGET_BYTES)) return null;
+  const budget = Math.min(maxBudgetBytes ?? DEFAULT_WAVEFORM_BUDGET_BYTES, MAX_WAVEFORM_BUDGET_BYTES);
+  row.data = Buffer.from(row.data);
+  if (!validWaveform(row) || row.data.length > budget || !row.assetId) return null;
+  transaction(() => {
+    if (cancelled && Atomics.load(cancelled, 0)) throw new Error('Cancelled');
+    db.prepare('INSERT OR REPLACE INTO waveform_spine VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(row.cacheKey, row.assetId,
+      row.identityHash, row.rangeHash, row.sampleRate, row.channels, row.algorithmVersion, row.bins, row.data,
+      row.sha256, row.data.length, timestamp());
+    let excess = db.prepare('SELECT sum(length(data)) AS bytes FROM waveform_spine').get().bytes - budget;
+    if (excess > 0) {
+      const remove = db.prepare('DELETE FROM waveform_spine WHERE cache_key=?');
+      const oldest = db.prepare('SELECT cache_key, length(data) AS bytes FROM waveform_spine ORDER BY last_used_at ASC, cache_key ASC LIMIT 128');
+      while (excess > 0) for (const victim of oldest.all()) {
+        remove.run(victim.cache_key);
+        excess -= victim.bytes;
+        if (excess <= 0) break;
+      }
+    }
+    if (cancelled && Atomics.load(cancelled, 0)) throw new Error('Cancelled');
+  });
+  return true;
+}
 const SEAL_TABLE_SQL = `CREATE TABLE analysis_seal(kind TEXT NOT NULL, request_key TEXT NOT NULL,
   seal_version INTEGER NOT NULL, algorithm TEXT NOT NULL, key_id TEXT NOT NULL,
   request_json TEXT NOT NULL, mac_hex TEXT NOT NULL, sealed_at TEXT NOT NULL,
@@ -135,6 +204,9 @@ async function initialize(file, options = {}) {
     } else {
       sealTableValid = state === 'valid';
     }
+  }
+  if (process.env.STILL_WAVEFORM_SPINE !== '0') {
+    try {waveformValid = initializeWaveform();} catch {waveformValid = false;}
   }
   // Descriptive text and URLs only come from this process's library, never
   // from persisted JSON. The current projection lives solely in memory.
@@ -304,12 +376,14 @@ async function handleMessage({id, op, value}) {
       case 'project': result = project(value); break;
       case 'save': result = await save(value); break;
       case 'trustedRead': result = trustedRead(value); break;
+      case 'waveformGet': result = waveformGet(value); break;
+      case 'waveformPut': result = waveformPut(value); break;
       default: return parentPort.postMessage({id, error: 'ERR_ANALYSIS_WORKER_OP', fatal: false});
     }
-    parentPort.postMessage({id, result});
+    parentPort.postMessage({id, result, waveformValid});
   } catch (error) {
-    if (op === 'trustedRead') {
-      parentPort.postMessage({id, result: null});
+    if (op === 'trustedRead' || op === 'waveformGet' || op === 'waveformPut') {
+      parentPort.postMessage({id, result: null, waveformValid});
       return;
     }
     stop(error);

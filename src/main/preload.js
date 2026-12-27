@@ -6,18 +6,38 @@ const channels = new Set([
   'desktop:status', 'desktop:sleepTimer:set', 'desktop:sleepTimer:cancel',
   'source:status', 'backend:retry',
   'library:list', 'library:quality', 'library:requestCovers', 'library:import', 'library:refresh', 'library:remove', 'library:reveal',
-  'library:watchStatus', 'library:relocatePreview', 'library:relocateApply', 'edition:listOverrides', 'edition:updateOverride',
+  'library:watchStatus', 'library:relocatePreview', 'library:relocateApply', 'edition:listOverrides', 'edition:updateOverride', 'library:setPreEmphasisOverride',
+  'journal:list', 'journal:save', 'journal:delete', 'journal:export',
   'playlist:importM3U8', 'playlist:exportM3U8', 'playlist:create', 'playlist:rename', 'playlist:delete', 'playlist:addTracks', 'playlist:removeItem', 'playlist:moveItem',
   'player:resumeBookmark', 'player:endLatch', 'player:abLoop',
   'player:state', 'player:context', 'player:spectrum', 'player:play', 'player:toggle', 'player:pause', 'player:stop', 'player:next', 'player:previous', 'player:seek', 'player:volume', 'player:order',
   'queue:list', 'queue:add', 'queue:remove', 'queue:clear', 'audio:outputs', 'audio:select', 'audio:details', 'audio:precisionPolicy',
-  'audio:preferences', 'hifi:choose', 'hifi:analyze', 'hifi:album', 'hifi:compare', 'hifi:cancelAnalysis', 'hifi:exportReport',
+  'audio:preferences', 'audio:peqList', 'audio:peqSave', 'audio:peqImportFile',
+  'hifi:choose', 'hifi:analyze', 'hifi:album', 'hifi:compare', 'hifi:cancelAnalysis', 'hifi:exportReport',
+  'hifi:getWaveform', 'hifi:cancelWaveform',
   'hifi:abxState', 'hifi:abxStart', 'hifi:abxPreview', 'hifi:abxAnswer', 'hifi:abxPause', 'hifi:abxFinish', 'hifi:abxCancel',
   'settings:get', 'settings:update', 'lyrics:resolve', 'lyrics:search', 'lyrics:preview', 'lyrics:bind', 'lyrics:import', 'lyrics:offset', 'lyrics:unbind'
 ]);
 const events = new Set(['player', 'library', 'settings', 'source', 'error', 'desktop', 'cue-discovery']);
 function unwrapIpcResponse(response) {
   if (!response || response.ok !== true) {
+    if (response?.code === 'ERR_PCM_COMBINATION_UNVERIFIED') {
+      return {
+        ok: false,
+        code: response.code,
+        error: response.error || 'Application command failed',
+        choices: Array.isArray(response.choices)
+          ? response.choices.map(item => ({
+              id: item.id,
+              label: item.label,
+              ...(typeof item.detail === 'string' ? {detail: item.detail} : {})
+            }))
+          : [],
+        ...(Number.isSafeInteger(response.generation) && response.generation >= 0
+          ? {generation: response.generation}
+          : {})
+      };
+    }
     const error = new Error(response?.error || 'Application command failed');
     if (typeof response?.code === 'string' && response.code) error.code = response.code;
     throw error;

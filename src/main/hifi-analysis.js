@@ -216,7 +216,17 @@ function truePeakMeter(channels) {
     for (let i = 0; i < taps; i++) coefficients[i] /= sum;
     return coefficients;
   });
-  let cursor = 0, peak = 0;
+  let cursor = 0, peak = 0, boundaryPeak = 0;
+  function kadaneBound(coefficients, ring, start) {
+    let best = 0, maxEnding = 0, minEnding = 0;
+    for (let i = 0; i < coefficients.length; i++) {
+      const term = coefficients[i] * ring[start + i];
+      maxEnding = Math.max(term, maxEnding + term);
+      minEnding = Math.min(term, minEnding + term);
+      best = Math.max(best, Math.abs(maxEnding), Math.abs(minEnding));
+    }
+    return best;
+  }
   function push(frame) {
     for (let c = 0; c < channels; c++) {
       const ring = history[c], sample = frame[c];
@@ -227,11 +237,13 @@ function truePeakMeter(channels) {
         for (let i = 0; i < taps; i++) value += coefficients[i] * ring[start + i];
         const magn = Math.abs(value);
         if (magn > peak) peak = magn;
+        const bound = kadaneBound(coefficients, ring, start);
+        if (bound > boundaryPeak) boundaryPeak = bound;
       }
     }
     cursor = (cursor + 1) % taps;
   }
-  return {factor, push, finish() {
+  return {factor, push, boundaryPeak: () => boundaryPeak, finish() {
     const silence = new Float64Array(channels);
     for (let i = 0; i < half; i++) push(silence);
     return peak;
@@ -298,9 +310,11 @@ function spectrumMeter(rate, channels) {
 }
 
 class Decoder {
-  constructor(engine, segment, targetRate) {
+  constructor(engine, segment, targetRate, filterField = null, checkpointStride = 0) {
     this.segment = segment;
     this.targetRate = targetRate;
+    this.filterField = filterField;
+    this.checkpointStride = checkpointStride;
     this.hash = createHash('sha256');
     this.bytes = 0;
     this.buffer = Buffer.alloc(0);
@@ -315,7 +329,9 @@ class Decoder {
       this.child.once('error', error => { this.spawnError = error; });
     });
     this.child.stdin.on('error', error => { this.inputError = error; });
-    this.child.stdin.end([segment.uri, segment.witness, segment.startNs, segment.stopNs, targetRate || 0].join('\t') + '\n', 'ascii');
+    const fields = [segment.uri, segment.witness, segment.startNs, segment.stopNs, targetRate || 0];
+    if (filterField) fields.push(filterField);
+    this.child.stdin.end(fields.join('\t') + '\n', 'ascii');
     this.iterator = this.child.stdout.iterator({destroyOnReturn: false});
   }
   async read() {
@@ -361,13 +377,15 @@ class Decoder {
         range.endFrame !== (stopNs < 0 ? source.totalFrames : roundedFrame(stopNs, source.rate)) ||
         range.endFrame > source.totalFrames || range.frames !== range.endFrame - range.startFrame ||
         streamRate !== (this.targetRate || source.rate) || typeof gstreamer !== 'string' ||
-        streamFormat !== (source.sampleType === 'float' || streamRate !== source.rate ? 'F64LE' : 'S32LE'))
+        streamFormat !== (this.filterField || source.sampleType === 'float' || streamRate !== source.rate ? 'F64LE' : 'S32LE'))
       throw failure('PROTOCOL');
     const expected = Number(BigInt(range.frames) * BigInt(streamRate) / BigInt(source.rate));
     this.resampled = streamRate !== source.rate;
-    this.minFrames = this.resampled ? Math.max(1, expected - 1) : expected;
-    this.maxFrames = this.resampled ? expected + 1 : expected;
+    const slack = this.resampled ? Math.max(1, Math.ceil(streamRate / source.rate)) : 0;
+    this.minFrames = this.resampled ? Math.max(1, expected - slack) : expected;
+    this.maxFrames = this.resampled ? expected + slack : expected;
     this.bytesPerFrame = source.channels * (streamFormat === 'F64LE' ? 8 : 4);
+    this.expectTrailer = Boolean(this.filterField) && this.checkpointStride > 0 && streamRate === source.rate;
     this.meta = meta;
     range.requestedStartNs = startNs;
     range.requestedStopNs = stopNs;
@@ -393,13 +411,37 @@ class Decoder {
     return this.consume(size);
   }
   async take(frames) {
+    const remainingFrames = this.expectTrailer
+      ? Math.max(0, this.meta.range.frames - Math.floor(this.bytes / this.bytesPerFrame))
+      : frames;
+    if (this.expectTrailer && remainingFrames === 0) return null;
     while (this.buffer.length < this.bytesPerFrame && await this.more()) { /* complete a frame */ }
-    const size = Math.min(frames, Math.floor(this.buffer.length / this.bytesPerFrame)) * this.bytesPerFrame;
+    const size = Math.min(frames, remainingFrames, Math.floor(this.buffer.length / this.bytesPerFrame)) * this.bytesPerFrame;
     if (size) return this.consume(size);
-    if (this.buffer.length) throw failure('PROTOCOL');
+    if (!this.expectTrailer && this.buffer.length) throw failure('PROTOCOL');
     return null;
   }
   async finish() {
+    if (this.expectTrailer) {
+      const expectedBytes = this.meta.range.frames * this.bytesPerFrame;
+      while (this.bytes < expectedBytes) {
+        if (!await this.take(8192)) throw failure('PROTOCOL');
+      }
+      if (this.bytes !== expectedBytes) throw failure('PROTOCOL');
+      let rest = this.buffer;
+      this.buffer = Buffer.alloc(0);
+      for (;;) {
+        const more = await this.read();
+        if (!more) break;
+        rest = rest.length ? Buffer.concat([rest, more]) : more;
+      }
+      if (!rest.length || rest[0] !== 10) throw failure('PROTOCOL');
+      let trailer;
+      try { trailer = JSON.parse(rest.subarray(1).toString('utf8')); }
+      catch (error) { throw failure('PROTOCOL', error); }
+      if (!trailer || !Array.isArray(trailer.checkpoints)) throw failure('PROTOCOL');
+      return {frames: this.meta.range.frames, measuredPcmSha256: this.hash.digest('hex'), checkpoints: trailer.checkpoints};
+    }
     while (await this.take(8192)) { /* retain the digest even outside the overlap */ }
     const frames = this.bytes / this.bytesPerFrame;
     if (frames < this.minFrames || frames > this.maxFrames || !Number.isInteger(frames))
@@ -496,13 +538,20 @@ async function measure(decoder, budgetSeconds, includeStft, sampleMemory) {
   const measured = await decoder.finish();
   const row = baseRow(decoder, measured, peaks.factor);
   const truePeak = Math.max(samplePeak, peaks.finish());
+  const boundaryPeakBound = peaks.boundaryPeak();
+  const effectiveTruePeak = Math.max(samplePeak, truePeak, boundaryPeakBound);
+  const filtered = Boolean(decoder.filterField);
   const rmsDbfs = amplitudeDb(Math.sqrt(sum / (measured.frames * source.channels)));
   const samplePeakDbfs = amplitudeDb(samplePeak);
   return {row: {...row, ...objective(blocks.power, blocks.supported, truePeak, dr.finish()), ...(chart ? {stft: chart.finish()} : {}),
     samplePeak, samplePeakDbfs, truePeak, fullScaleSamples, clippedSamples,
     longestFullScaleRun, intersampleOver: truePeak > 1, rmsDbfs,
     crestFactorDb: rmsDbfs === null ? null : samplePeakDbfs - rmsDbfs,
-    spectrum: spectrum.finish()}, blocks: blocks.power, supported: blocks.supported};
+    spectrum: spectrum.finish(),
+    ...(filtered ? {measurement: {...row.measurement, profile: `filtered-pcm-v2:${streamRate}`, cacheDomain: 'filtered-pcm-v2'},
+      cacheDomain: 'filtered-pcm-v2', boundaryPeakBound, effectiveTruePeak, silent: effectiveTruePeak === 0,
+      checkpoints: measured.checkpoints ?? null} : {})},
+    blocks: blocks.power, supported: blocks.supported};
 }
 
 function alignedOffset(a, b, frameBytes, maxOffset) {
@@ -771,17 +820,22 @@ async function compareScans(a, b, limit, alignmentMode = 'exact') {
     rmsDifference: overlapFrames ? Math.sqrt(squared / (overlapFrames * first.channels)) : 0};
 }
 
-function albumRow(tracks, powers, supported) {
+function albumRow(tracks, powers, supported, forceFiltered = false) {
   const profiles = tracks.map(row => row.measurement.profile);
   const rate = profiles.every(profile => profile === profiles[0]) ? tracks[0].measurement.rate : null;
   const maxima = field => Math.max(...tracks.map(row => row[field]));
   const sum = field => tracks.reduce((total, row) => total + row[field], 0);
   const samplePeak = maxima('samplePeak'), truePeak = maxima('truePeak');
+  const filtered = tracks.length > 0 && (forceFiltered || tracks.every(row => row.cacheDomain === 'filtered-pcm-v2'));
+  const boundaryPeakBound = filtered ? Math.max(...tracks.map(row => row.boundaryPeakBound ?? row.truePeak)) : null;
+  const effectiveTruePeak = filtered ? Math.max(...tracks.map(row => row.effectiveTruePeak ?? row.truePeak)) : null;
   return {key: digest([VERSION, tracks.map(row => row.key)]), tracks,
-    measurement: {version: VERSION, scope: 'album', profiles, rate, profile: rate === null ? null : profiles[0]},
+    measurement: {version: VERSION, scope: 'album', profiles, rate, profile: rate === null ? null : profiles[0],
+      ...(filtered ? {cacheDomain: 'filtered-pcm-v2'} : {})},
     ...objective(powers, supported, truePeak), samplePeak, samplePeakDbfs: amplitudeDb(samplePeak), truePeak,
     fullScaleSamples: sum('fullScaleSamples'),
-    clippedSamples: sum('clippedSamples'), longestFullScaleRun: maxima('longestFullScaleRun'), intersampleOver: truePeak > 1};
+    clippedSamples: sum('clippedSamples'), longestFullScaleRun: maxima('longestFullScaleRun'), intersampleOver: truePeak > 1,
+    ...(filtered ? {cacheDomain: 'filtered-pcm-v2', boundaryPeakBound, effectiveTruePeak, silent: effectiveTruePeak === 0} : {})};
 }
 
 async function perform(engine, request, sampleMemory) {
@@ -805,9 +859,13 @@ async function perform(engine, request, sampleMemory) {
     for (const child of children) terminateChild(child);
   }
   parentPort.on('message', onCancel);
-  async function open(segment, rate) {
+  async function open(segment, rate, filter = request.filters) {
     if (cancelled) throw failure(cancelled);
-    const decoder = new Decoder(engine, segment, rate);
+    const filterField = filter
+      ? Buffer.from([filter.deemphasis || 'none', filter.peqSpec || '0',
+        String(request.checkpointStrideFrames || 0)].join('|'), 'utf8').toString('base64')
+      : null;
+    const decoder = new Decoder(engine, segment, rate, filterField, request.checkpointStrideFrames || 0);
     children.add(decoder);
     decoder.closed.then(() => children.delete(decoder));
     await decoder.header();
@@ -826,14 +884,15 @@ async function perform(engine, request, sampleMemory) {
     const tracks = [], powers = [];
     let supported = true, remaining = MAX_ALBUM_SECONDS;
     for (let i = 0; i < segments.length; i++) {
-      const decoder = await open(segments[i], targetRates[i]);
+      const trackFilter = Array.isArray(request.filtersList) ? request.filtersList[i] : request.filters;
+      const decoder = await open(segments[i], targetRates[i], trackFilter);
       const result = await measure(decoder, remaining, request.includeStft, sampleMemory);
       tracks.push(result.row);
       remaining -= result.row.range.frames / result.row.source.rate;
       for (const power of result.blocks) powers.push(power);
       supported &&= result.supported;
     }
-    return job === 'track' ? tracks[0] : albumRow(tracks, powers, supported);
+    return job === 'track' ? tracks[0] : albumRow(tracks, powers, supported, request.cacheDomain === 'filtered-pcm-v2');
   } catch (error) {
     throw cancelled ? failure(cancelled) : error;
   } finally {
@@ -912,15 +971,9 @@ function checkedRate(rate) {
   return rate;
 }
 
-function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWorker, analysisStore, onMemory} = {}) {
+function createSegmentVerifier() {
   const reader = createMediaFileReader();
-  const caches = Object.fromEntries(Object.keys(CACHE_LIMITS).map(job => [job, new Map()]));
-  const pending = new Map();
-  const env = childEnvironment(runtimeEnvironment);
-  const engine = {executable, env};
-  let active = 0;
-
-  async function verify(segment) {
+  return async function verify(segment) {
     const {path: file, witness, startNs = 0, stopNs = -1, rangeWitness = null} = segment || {};
     if (typeof file !== 'string' || !path.isAbsolute(file) || path.resolve(file) !== file || /[\0\r\n]/u.test(file) ||
         typeof witness !== 'string' || !/^\d+:\d+:\d+:-?\d+:-?\d+$/u.test(witness) ||
@@ -935,7 +988,17 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
     const uri = pathToFileURL(file).href;
     if (!uri.startsWith('file:///') || uri.length > 15000) throw failure('REQUEST');
     return {uri, witness, startNs, stopNs, rangeWitness};
-  }
+  };
+}
+
+function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWorker, analysisStore, onMemory} = {}) {
+  const verify = createSegmentVerifier();
+  const caches = Object.fromEntries(Object.keys(CACHE_LIMITS).map(job => [job, new Map()]));
+  const filteredCache = new Map();
+  const pending = new Map();
+  const env = childEnvironment(runtimeEnvironment);
+  const engine = {executable, env};
+  let active = 0;
 
   async function share(task, signal) {
     task.clients++;
@@ -963,11 +1026,16 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
         !Number.isInteger(maxOffsetFrames) || maxOffsetFrames < 0 || maxOffsetFrames > MAX_OFFSET ||
         !['exact', 'abx'].includes(alignmentMode) ||
         dsp && (job === 'compare' || typeof dsp !== 'object' || Array.isArray(dsp) ||
-          Object.keys(dsp).some(key => key !== 'targetRate' && key !== 'targetRates')))
+          Object.keys(dsp).some(key => !['targetRate', 'targetRates', 'filters', 'filtersList', 'checkpointStrideFrames'].includes(key))))
       throw failure('REQUEST');
     const perTrack = dsp?.targetRates;
     if (perTrack !== undefined && (job !== 'album' || dsp.targetRate != null ||
         !Array.isArray(perTrack) || perTrack.length !== requested.length))
+      throw failure('REQUEST');
+    const perTrackFilters = dsp?.filtersList;
+    if (perTrackFilters !== undefined && (job !== 'album' || dsp.filters != null ||
+        !Array.isArray(perTrackFilters) || perTrackFilters.length !== requested.length ||
+        perTrackFilters.some(item => item != null && (typeof item !== 'object' || !item.deemphasis))))
       throw failure('REQUEST');
     const targetRates = Array.from(requested, (_, i) => checkedRate(perTrack ? perTrack[i] : dsp?.targetRate));
     if (!executable || !path.isAbsolute(executable)) throw failure('UNAVAILABLE');
@@ -978,12 +1046,23 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
       const segments = [];
       for (const segment of rawSegments) { checkCancelled(signal); segments.push(await verify(segment)); }
       const request = buildCanonicalAnalysisRequest({job, segments, targetRates, maxOffsetFrames, alignmentMode});
+      if (dsp?.filters) {
+        if (job === 'probe' || job === 'compare' || !dsp.filters.deemphasis) throw failure('REQUEST');
+        request.filters = dsp.filters;
+        request.checkpointStrideFrames = Number.isInteger(dsp.checkpointStrideFrames) ? dsp.checkpointStrideFrames : 0;
+        request.cacheDomain = 'filtered-pcm-v2';
+      } else if (perTrackFilters) {
+        request.filtersList = perTrackFilters.map(item => item ?? null);
+        request.checkpointStrideFrames = Number.isInteger(dsp.checkpointStrideFrames) ? dsp.checkpointStrideFrames : 0;
+        if (request.filtersList.some(Boolean)) request.cacheDomain = 'filtered-pcm-v2';
+      }
       const {helperFields, helperIdentity} = await inspectHelperIdentity(executable);
       const key = computeAnalysisRequestKey(request, helperFields, VERSION);
       // Only an explicit offline IPC request supplies this write-only sink.
       // Neither the scanner inputs nor the four LRUs ever read persisted data.
       const trackIds = options.persistTrackIds;
       function persist(entry) {
+        if (request.cacheDomain === 'filtered-pcm-v2') return;
         if (!analysisStore || job === 'probe' || alignmentMode === 'abx' || !Array.isArray(trackIds)) return;
         const membership = JSON.stringify(trackIds);
         if (entry.savedMembers === membership) return;
@@ -992,8 +1071,11 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
         Promise.resolve(write).then(ok => {if (ok === true) entry.savedMembers = membership;}, () => {});
       }
       checkCancelled(signal);
-      const isolated = includeStft || fresh;
-      const cache = caches[job], cached = !isolated && cache.get(key);
+      const bypassFilterCache = request.cacheDomain === 'filtered-pcm-v2' && process.env.STILL_FILTER_CACHE === '0';
+      const isolated = includeStft || fresh || bypassFilterCache;
+      const cache = request.cacheDomain === 'filtered-pcm-v2' ? filteredCache : caches[job];
+      const cacheLimit = request.cacheDomain === 'filtered-pcm-v2' ? 16 : CACHE_LIMITS[job];
+      const cached = !isolated && cache.get(key);
       if (cached) {
         cache.delete(key); cache.set(key, cached);
         persist(cached);
@@ -1014,9 +1096,13 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
         for (const segment of rawSegments) { checkCancelled(controller.signal); await verify(segment); }
         checkCancelled(controller.signal);
         task.entry = {value, measuredAt: new Date().toISOString()};
-        if (!fresh) {
-          cache.set(key, task.entry);
-          if (cache.size > CACHE_LIMITS[job]) cache.delete(cache.keys().next().value);
+        if (!isolated) {
+          const skipEmptyFilteredLoudness = request.cacheDomain === 'filtered-pcm-v2' &&
+            value?.silent !== true && !Number.isFinite(value?.integratedLufs);
+          if (!skipEmptyFilteredLoudness) {
+            cache.set(key, task.entry);
+            if (cache.size > cacheLimit) cache.delete(cache.keys().next().value);
+          }
         }
         return includeStft ? {...value, stft} : value;
       })().finally(() => {if (pending.get(key) === task) pending.delete(key);});
@@ -1038,6 +1124,7 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
 }
 
 module.exports = {
+  Decoder, sampleAt, createSegmentVerifier,
   VERSION, PROFILE, DEFAULT_OFFSET,
   digest, profileForRate, canonicalProfileHash, canonicalRangeHash, canonicalResultJson,
   normalizeAnalysisSegment, buildCanonicalAnalysisRequest, inspectHelperIdentity, computeAnalysisRequestKey,

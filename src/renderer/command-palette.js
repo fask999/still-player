@@ -60,7 +60,84 @@
           }
           return out;
         })(),
+        ...(() => {
+          const wave = extensions.glass?.getWaveformSpineState?.();
+          if (!wave || wave.restricted === true) return [];
+          const out = [{
+            id: 'cmd:waveform-toggle',
+            group: '音频',
+            icon: 'signal',
+            title: wave.enabled ? '波形书脊：关闭' : '波形书脊：开启',
+            sub: wave.enabled ? '切回实时频谱或默认进度条' : '在进度条展示源 PCM Peak+RMS 轮廓',
+            hint: wave.enabled ? '已开启' : '已关闭',
+            run: () => extensions.glass?.toggleWaveformSpine?.(!wave.enabled)
+          }];
+          const envDisabled = wave.status === 'unavailable' && wave.reason === 'disabled';
+          const isDsd = wave.status === 'unsupported' && wave.reason === 'dsd';
+          if (wave.trackId && !isDsd && !envDisabled) {
+            out.push({
+              id: 'cmd:waveform-generate',
+              group: '音频',
+              icon: 'refresh',
+              title: '生成当前曲目波形书脊',
+              sub: '按需计算源 PCM 波形（不改变播放音频）',
+              hint: wave.status === 'pending' ? '生成中' : wave.status === 'ready' ? '已就绪' : '',
+              run: () => extensions.glass?.requestCurrentWaveformSpine?.()
+            });
+          }
+          return out;
+        })(),
         {id: 'cmd:settings', group: '音频', icon: 'settings', title: '音频与设置', sub: '', hint: '', run: () => extensions.features?.showAudioSettings?.('audio')},
+        ...(() => {
+          if (app.state.capabilities?.journalEnabled === false) return [];
+          const restricted = app.state.capabilities?.persistUIState === false ||
+            app.state.library?.status?.readOnly === true ||
+            app.state.library?.status?.recovered === true ||
+            app.state.player?.readOnly === true;
+          const hint = restricted ? '只读' : '';
+          const stored = app.getTrack?.(app.state.player?.currentTrackId);
+          const track = stored && app.state.player?.currentTrack ? {...app.state.player.currentTrack, ...stored} : (stored || app.state.player?.currentTrack || null);
+          const hasAsset = typeof track?.assetId === 'string' && Boolean(track.assetId);
+          const edKey = hasAsset ? (track.editionKey || (typeof app.albumKey === 'function' ? app.albumKey(track) : '')) : '';
+          const out = [];
+          if (hasAsset) {
+            out.push({
+              id: 'cmd:journal-track',
+              group: '手帐',
+              icon: 'edit',
+              title: '打开当前曲目手帐',
+              sub: clean(track.title, ''),
+              hint,
+              run: () => extensions.features?.openJournalDialog?.({mode: 'track', track, title: clean(track.title, '')})
+            });
+          }
+          if (edKey) {
+            const albumTracks = app.tracks().filter(t => {
+              const k = t?.editionKey || (typeof app.albumKey === 'function' ? app.albumKey(t) : '');
+              return k && k === edKey;
+            });
+            const albumTitle = clean(track.album || track.editionShortLabel, '');
+            out.push({
+              id: 'cmd:journal-edition',
+              group: '手帐',
+              icon: 'edit',
+              title: '打开当前唱片手帐',
+              sub: albumTitle,
+              hint,
+              run: () => extensions.features?.openJournalDialog?.({mode: 'edition', editionKey: edKey, tracks: albumTracks.length ? albumTracks : [track], title: albumTitle})
+            });
+          }
+          out.push({
+            id: 'cmd:journal-orphaned',
+            group: '手帐',
+            icon: 'edit',
+            title: '查看未关联手帐档案',
+            sub: '已移除或被替换曲目的只读归档',
+            hint,
+            run: () => extensions.features?.openJournalDialog?.({mode: 'orphaned', title: '未关联手帐档案'})
+          });
+          return out;
+        })(),
         ...(writable ? [
           {id: 'cmd:import-folder', group: '曲库', icon: 'folder', title: '导入文件夹', sub: '', hint: '', run: () => app.importMusic('folder')},
           {id: 'cmd:import-files', group: '曲库', icon: 'plus', title: '导入文件', sub: '', hint: '', run: () => app.importMusic('files')},

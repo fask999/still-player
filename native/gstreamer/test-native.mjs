@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {copyFile, mkdtemp, open as openFile, readFile, rm, stat, unlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
@@ -189,6 +190,21 @@ test('Windows cold start uses the external plugin scanner from a Unicode applica
     assert.equal(JSON.parse(result.stdout.split('\n')[0]).protocol, 1);
     assert.doesNotMatch(result.stderr, /External plugin loader failed|Couldn't build cmd string/i);
     assert.ok((await stat(registry)).size > 0);
+  });
+
+test('stop reports the final playing position and release in one reply without a state poll',
+  {skip: !executable, timeout: 7_000}, async (t) => {
+    const {uri, identity} = await writeFixture(t);
+    const runtime = native(t);
+    const opened = await runtime.command('open', 1, uri, 0, -1, encode('default'), 1, encode(identity.join(':')));
+    assert.equal(opened.state, 'playing', JSON.stringify(opened));
+    await delay(250);
+    const stopped = await runtime.command('stop');
+    assert.equal(stopped.ok, true, JSON.stringify(stopped));
+    assert.equal(stopped.state, 'stopped');
+    assert.equal(stopped.released, true);
+    assert.ok(stopped.positionNs > 0 && stopped.positionNs > opened.positionNs, JSON.stringify(stopped));
+    assert.equal((await runtime.command('quit')).released, true);
   });
 
 test('retains every nonzero S32LE sample through the shared sink while monitoring F32',
@@ -908,4 +924,62 @@ test('enforces A-B loop F32LE crossfade, late rejection, budgets, and stop clean
       assert.equal((await runtime.command('stop')).released, true);
       assert.equal((await runtime.command('quit')).released, true);
     }
+  });
+
+function makeFilterPlan(deviceId, sourceRate, targetRate, deemphasis, peqSpec, preampDb, totalGain, ceiling, measured) {
+  const parts = ['2', encode(deviceId), String(sourceRate), String(targetRate), deemphasis, peqSpec,
+    String(preampDb), 'off', String(totalGain), String(ceiling), String(measured)];
+  const digest = createHash('sha256').update(`still-pcm-plan-v2|${parts.join('|')}`, 'utf8').digest('hex');
+  const wire = parts.concat(digest).join('|');
+  return {field: 'pcm=' + encode(wire), digest, wire};
+}
+
+test('Plan v2 advertises filter capabilities, rejects a tampered digest, and drops checkpoint warmup',
+  {skip: !executable, timeout: 15_000}, async (t) => {
+    const runtime = native(t, ['--test-exclusive-audio-sink']);
+    const hello = await runtime.command('hello');
+    assert.equal(hello.capabilities.pcmFilterPlan, hello.capabilities.pcmProcessing);
+    assert.equal(hello.capabilities.filteredScan, hello.capabilities.pcmProcessing);
+    assert.equal(hello.capabilities.peakGuard, hello.capabilities.pcmProcessing);
+    assert.equal(hello.capabilities.pcmFilterPlan, 1);
+    const deviceId = 'wasapi:pcm-filter-pr4';
+    const good = makeFilterPlan(deviceId, 44100, 44100, 'deemph-44100-minphase-v1', '0', 0, 0.5, -1, -6);
+    const tampered = 'pcm=' + encode(good.wire.slice(0, -8) + '00000000');
+    const rejected = await runtime.command('open', 1, encode('file:///C:/missing.wav'), 0, -1, encode(deviceId), 1,
+      encode('1:1:1:1:1'), tampered);
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.code, 'PCM_INVALID_PLAN');
+    const hp = makeFilterPlan(deviceId, 44100, 44100, 'none', 'HP,80,0,0.707', 0, 0.5, -1, -6);
+    const hpRejected = await runtime.command('open', 2, encode('file:///C:/missing.wav'), 0, -1, encode(deviceId), 1,
+      encode('1:1:1:1:1'), hp.field);
+    assert.equal(hpRejected.ok, false);
+    assert.equal(hpRejected.code, 'PCM_INVALID_PLAN');
+
+    const sampleRate = 44100;
+    const frames = 256;
+    const {capture, witness, uri} = await createPcmFixture(
+      t, 'still-pcm-filter-pr4-', sampleRate, 2, 'S16LE', frames,
+      (frame) => (frame < 32 ? 8000 : 1000)
+    );
+    const playing = native(t, ['--test-exclusive-audio-capture', capture]);
+    assert.equal((await playing.command('hello')).capabilities.peakGuard, 1);
+    const plan = makeFilterPlan(deviceId, sampleRate, sampleRate, 'deemph-44100-minphase-v1', 'PK,1000,0,1', 0, 0.5, -1, -6);
+    const opened = await playing.command('open', 3, uri, 0, -1, encode(deviceId), 1, witness, plan.field);
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    assert.equal(opened.pcmProcessing.deemphasisApplied, true);
+    assert.equal(opened.pcmProcessing.peqApplied, true);
+    assert.equal(opened.pcmProcessing.peakGuardActive, true);
+    assert.equal((await playing.command('stop')).released, true);
+
+    const state = Buffer.alloc((1 + 1) * 2 * 2 * 8).toString('base64');
+    const checkpoint = ['1', '0', '32', plan.digest, state].join('|');
+    const warmed = await playing.command('open', 4, uri, 0, -1, encode(deviceId), 1, witness, plan.field,
+      'checkpoint=' + encode(checkpoint));
+    assert.equal(warmed.ok, true, JSON.stringify(warmed));
+    const ended = await playing.until(() => playing.events.find(entry => entry.event === 'end' && entry.token === 4), 8_000);
+    assert.equal(ended.released, true);
+    assert.equal((await playing.command('quit')).released, true);
+    const rendered = await readFile(capture);
+    const frameBytes = 2 * 8;
+    assert.equal(rendered.length, (frames - 32) * frameBytes, `warmup leaked into the sink: ${rendered.length}`);
   });

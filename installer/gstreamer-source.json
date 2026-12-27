@@ -7,8 +7,8 @@
     "buildScript": "scripts/build-gstreamer-windows.ps1",
     "batch": {
       "path": "compile.cmd",
-      "size": 2390,
-      "sha256": "c30dc9f81e6dfeb8f067fd022b01c32c7a039cf975d3281a67e3605a894bede1"
+      "size": 2457,
+      "sha256": "d800664fa2b74478a4ab919c892decaf8f5fa45be32871d53db63eac3020383a"
     },
     "receipt": "wasapi2-source-build.json",
     "stages": [
@@ -387,8 +387,8 @@
     },
     {
       "path": "native/gstreamer/still-gstreamer.c",
-      "size": 155265,
-      "sha256": "55816f669f96020dd93ffae05ff12279a063ed96fee10df626e5746b343f9adf"
+      "size": 157321,
+      "sha256": "f64208d6f258aa85cbf7c6533d78584e9da82b62f4faab220376fa63618b7fda"
     },
     {
       "path": "native/gstreamer/still-gstreamer.manifest",
@@ -397,8 +397,8 @@
     },
     {
       "path": "native/gstreamer/still-hifi-scan.c",
-      "size": 20921,
-      "sha256": "0676fb34930a93a64a7060d7b9ab9dee89fda774b4de5cd6377beb523318dbc4"
+      "size": 30047,
+      "sha256": "688ee402c0e5877ae8c7ccc4544da8e02410d84808923326f08db3a06b294428"
     },
     {
       "path": "native/gstreamer/still-hifi-scan.h",
@@ -406,14 +406,24 @@
       "sha256": "28e3eeaef5d6d6310170464262392e3afb09d204cffc33410fec3ee7ccd41781"
     },
     {
+      "path": "native/gstreamer/still-pcm-filter.c",
+      "size": 7759,
+      "sha256": "d9cda405397e08f90bef96ee843adf247ee519abe23d546e9ad2debe68e47584"
+    },
+    {
+      "path": "native/gstreamer/still-pcm-filter.h",
+      "size": 1901,
+      "sha256": "eb5bc720d699875eb8f65ae2d3431adac1944b2d157c378c401d3fd2ec4a6094"
+    },
+    {
       "path": "native/gstreamer/still-pcm-processing.c",
-      "size": 31302,
-      "sha256": "70d9d935b83448d456bce2a0d7545680047aaeec00cc2cd3d4b4972d34bc497f"
+      "size": 50694,
+      "sha256": "8e5efd356eab94a1da63c48f5428292a9560f73346c8abd590bd2e501c1ad070"
     },
     {
       "path": "native/gstreamer/still-pcm-processing.h",
-      "size": 3235,
-      "sha256": "b5f47bac0d527dc66a8e057c74a2e1ca6698c2eee7a0c4d319fded62302cb892"
+      "size": 3877,
+      "sha256": "343a1bb40a71b6e218ca43e6b8484388a96942fbddb98e8b27c24714fd8e8d8c"
     },
     {
       "path": "native/gstreamer/still-spectrum.c",
@@ -432,8 +442,8 @@
     },
     {
       "path": "scripts/build-gstreamer-windows.ps1",
-      "size": 9409,
-      "sha256": "24d816cf6564425cf918510bac3559b1249d23185f652a6a1528436dacf59717"
+      "size": 9476,
+      "sha256": "aedda9af32d63f56c66b0e54f538784dc8b0fa4e6ed1ad611f36d1bf674fc2da"
     },
     {
       "path": "scripts/prepare-gstreamer-wasapi2.ps1",

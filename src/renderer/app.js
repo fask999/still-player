@@ -46,7 +46,7 @@
   let currentLocalRow = null;
   let localRovingItems = [], localRovingGrid = null, localRovingAdapter = null;
   const rovingControllers = new WeakMap(), rovingRoots = new Set(), focusMemory = new Map();
-  const libraryWrites = new Set(), libraryWriteChannels = new Set(['library:import', 'library:remove', 'library:refresh', 'edition:updateOverride', 'library:relocatePreview', 'library:relocateApply', 'playlist:create', 'playlist:rename', 'playlist:delete', 'playlist:addTracks', 'playlist:removeItem', 'playlist:moveItem', 'playlist:importM3U8']);
+  const libraryWrites = new Set(), libraryWriteChannels = new Set(['library:import', 'library:remove', 'library:refresh', 'edition:updateOverride', 'library:setPreEmphasisOverride', 'library:relocatePreview', 'library:relocateApply', 'playlist:create', 'playlist:rename', 'playlist:delete', 'playlist:addTracks', 'playlist:removeItem', 'playlist:moveItem', 'playlist:importM3U8']);
   const libraryStore = libraryState.createLibraryState({fetchSnapshot: () => invoke('library:list', {}, {quiet: true}), onChange: acceptLibrary, onError: notify});
   const covers = coverPool.createCoverPool({
     icon,
@@ -114,7 +114,7 @@
       finally {
         if (intercepted) delete element.disabled;
         delete element.dataset.busy;
-        const libraryBlocked = element.dataset.libraryWrite === 'true' && (!libraryWritable() || element.dataset.libraryBaseDisabled === 'true');
+        const libraryBlocked = element.dataset.libraryWrite === 'true' && ((element.dataset.preEmphasisWrite === 'true' ? !preEmphasisWritable() : !libraryWritable()) || element.dataset.libraryBaseDisabled === 'true');
         element.disabled = element.dataset.unavailable === 'true' || libraryBlocked || (element.dataset.libraryWrite !== 'true' && explicitDisabled === true);
       }
     });
@@ -238,18 +238,32 @@
     return /cancelled|canceled|superseded|已取消|已被替代|请求.*(?:替代|取消)/i.test(error?.message || '');
   }
   async function tryInvoke(channel, payload = {}, options = {}) {
-    if (libraryWriteChannels.has(channel) && !libraryWritable()) {
+    const waveformRestricted = state.capabilities?.persistUIState === false || state.library?.status?.readOnly === true || state.library?.status?.recovered === true || state.player?.readOnly === true;
+    if (waveformRestricted && (channel === 'hifi:cancelWaveform' || (channel === 'hifi:getWaveform' && payload?.requestCompute === true) || (channel === 'settings:update' && Object.hasOwn(payload?.patch?.appearance || {}, 'showWaveformSpine')))) return {ok: false, error: '当前处于受限只读状态', code: 'WAVEFORM_RESTRICTED', canceled: false};
+    if ((waveformRestricted || state.capabilities?.journalEnabled === false) && (channel === 'journal:save' || channel === 'journal:delete' || channel === 'journal:export')) return {ok: false, error: '当前处于受限只读状态，无法写入或导出听音手帐。', code: 'JOURNAL_READ_ONLY', canceled: false};
+    if ((waveformRestricted || state.capabilities?.peqEnabled === false) && (channel === 'audio:peqSave' || channel === 'audio:peqImportFile')) return {ok: false, error: '当前处于受限只读状态，无法修改均衡器预设。', code: 'PEQ_READ_ONLY', canceled: false};
+    if (channel === 'library:setPreEmphasisOverride' ? !preEmphasisWritable() : (libraryWriteChannels.has(channel) && !libraryWritable())) {
       const error = '音乐库为只读状态';
       if (!options.quiet) notify(error);
       return {ok: false, error, code: 'LIBRARY_READ_ONLY', canceled: false};
     }
-    try { return {ok: true, value: await window.still.invoke(channel, payload)}; }
+    try {
+      const value = await window.still.invoke(channel, payload);
+      if (value && typeof value === 'object' && value.ok === false && value.code === 'ERR_PCM_COMBINATION_UNVERIFIED') {
+        const message = value.error || '操作未完成，请稍后重试。';
+        if (!options.quiet && (!options.isCurrent || options.isCurrent())) notify(message, {tone: 'error'});
+        return {ok: false, error: message, code: value.code, canceled: false,
+          choices: Array.isArray(value.choices) ? value.choices : [],
+          ...(Number.isSafeInteger(value.generation) && value.generation >= 0 ? {generation: value.generation} : {})};
+      }
+      return {ok: true, value};
+    }
     catch (error) {
       const code = typeof error?.code === 'string' && error.code ? error.code : null;
       const canceled = isCanceledError(error);
       const message = error?.message || '操作未完成，请稍后重试。';
       if (!options.quiet && (!options.isCurrent || options.isCurrent()) && !canceled) notify(message, {tone: 'error'});
-      return {ok: false, error: message, code, canceled};
+      return {ok: false, error: message, code, canceled, ...(Array.isArray(error?.choices) ? {choices: error.choices} : {}), ...(code === 'ERR_PCM_COMBINATION_UNVERIFIED' && Number.isSafeInteger(error?.generation) && error.generation >= 0 ? {generation: error.generation} : {})};
     }
   }
   async function invoke(channel, payload = {}, options = {}) {
@@ -259,13 +273,14 @@
   function tracks() { return Array.isArray(state.library?.tracks) ? state.library.tracks : []; }
   function playlists() { return Array.isArray(state.library?.playlists) ? state.library.playlists : []; }
   function libraryWritable() { return state.library?.status?.readOnly !== true; }
+  function preEmphasisWritable() { return libraryWritable() && state.capabilities?.persistUIState !== false && state.library?.status?.recovered !== true; }
   function markLibraryWrite(element, disabled = false) { element.dataset.libraryWrite = 'true'; element.dataset.libraryBaseDisabled = String(disabled); element.disabled = disabled || !libraryWritable(); libraryWrites.add(element); return element; }
   function paintLibraryStatus() {
     const status = state.library?.status;
     const message = status?.error?.code === 'ERR_LIBRARY_PARTIAL' ? '音乐库只读，已跳过异常记录' :
       status?.readOnly ? '音乐库只读，已保留原文件' : status?.recovered ? (status.backupPath ? '原库已备份，索引已重建' : '库索引已重建') : '';
     const target = $('libraryState'); if (target.textContent !== message) target.textContent = message; target.hidden = !message; target.title = status?.message || '';
-    for (const element of libraryWrites) element.disabled = !libraryWritable() || element.dataset.libraryBaseDisabled === 'true' || element.dataset.busy === 'true';
+    for (const element of libraryWrites) element.disabled = (element.dataset.preEmphasisWrite === 'true' ? !preEmphasisWritable() : !libraryWritable()) || element.dataset.libraryBaseDisabled === 'true' || element.dataset.busy === 'true';
     syncBatchActionBar();
   }
   function announce(target, message) { if (target.textContent !== message) target.textContent = message; }
@@ -1245,7 +1260,8 @@
     pendingRow = row; row.classList.add('preparing'); row.setAttribute('aria-busy', 'true');
     try {
       const request = libraryStore.playbackPayload(payload, state.detail?.type === 'playlist' ? state.detail.id : null);
-      const result = await invoke('player:play', request, {isCurrent: () => generation === playbackGeneration});
+      const res = await tryInvoke('player:play', request, {isCurrent: () => generation === playbackGeneration, quiet: true}), result = res.ok ? res.value : null;
+      if (generation === playbackGeneration && (res.code === 'ERR_PCM_COMBINATION_UNVERIFIED' || result?.code === 'ERR_PCM_COMBINATION_UNVERIFIED')) { extensions.features?.handleUnverifiedPcmCombination?.(request, res.ok ? result : res, row); return; } if (!res.ok && !res.canceled && generation === playbackGeneration) notify(res.error || '操作未完成，请稍后重试。', {tone: 'error'});
       if (generation === playbackGeneration && result) {
         const list = result.playbackList;
         // Only a confirmed new deck with the unmodified requested order proves duplicate positions.
@@ -1497,6 +1513,12 @@
     const playable = localCanPlayTarget() && track.valid !== false && track.supported !== false;
     play.disabled = !playable;
     copy.append(play, node('span', 'track-mobile-artist', clean(track.artist, '')));
+    const preInfo = extensions.drawer?.summarizePreEmphasis?.(track);
+    if (preInfo) {
+      const preNote = titled(node('span', `track-pre-note is-${preInfo.tone}`, preInfo.compactLabel), `${preInfo.label} · ${preInfo.sourcesText} · ${preInfo.note}`);
+      preNote.dataset.preEmphasisStatus = preInfo.tone;
+      copy.append(preNote);
+    }
     if (track.valid === false || track.supported === false) copy.append(node('span', 'track-state', track.valid === false ? '文件不可用' : '不支持播放'));
     titleCell.append(artWrap, copy);
     row.append(titleCell);
@@ -2113,6 +2135,7 @@
     state.library = library;
     if (!state.ready) return;
     if (change.full || change.statusChanged) paintLibraryStatus();
+    extensions.glass?.libraryChanged?.(library, change);
     if (change.full || change.structural || change.playlistsChanged || change.foldersChanged) { if (state.immersive || state.browseSource !== 'local') state.viewDirty = true; else render(); }
     syncLocateButtons();
     refreshTrackCovers(change.coverTrackIds);
@@ -3312,7 +3335,7 @@
     registerStillListener('error', error => { if (error?.channel === 'library:sync') notify(error.message); });
     const data = await invoke('app:bootstrap');
     if (data) {
-      applyLibrary(data.library || state.library); state.sources = data.sources || {}; state.capabilities = data.capabilities || {}; state.resumeBookmark = data.resumeBookmark && typeof data.resumeBookmark === 'object' ? data.resumeBookmark : null; state.ready = true;
+      state.sources = data.sources || {}; state.capabilities = data.capabilities || {}; applyLibrary(data.library || state.library); state.resumeBookmark = data.resumeBookmark && typeof data.resumeBookmark === 'object' ? data.resumeBookmark : null; state.ready = true;
       const bootView = data.settings?.appearance?.localView; if (labels[bootView]) state.view = bootView === 'lab' ? 'albums' : bootView;
       document.querySelectorAll('.nav-item[data-view]').forEach(item => {
         const active = item.dataset.view === state.view; item.classList.toggle('active', active);
@@ -3362,7 +3385,7 @@
     setResumeBookmark(bm) { state.resumeBookmark = bm && typeof bm === 'object' ? {...bm} : null; if (state.ready) updateControlAvailability(); }
   });
   for (const id of ['importFiles', 'importFolder', 'createPlaylist', 'topImportButton']) { if ($(id)) markLibraryWrite($(id)); }
-  return Object.freeze({state: readonly(state), actions, start, dispose, $, node, icon, button, titled, setTooltip, clean, time, isMotionReduced, createEqualizerIcon, paintRange, paintDuration, syncVolumeReadout, cover, coverUrl, isSafeCoverUrl, coverReference, releaseCovers, clearContent, scrollTrackIntoView, browseTrackKey, getBrowseScroll, restoreBrowseScroll, configureRoving, retryVisibleArtwork, empty, notify, tryInvoke, invoke, importMusic, importM3U8, refreshLibrary, openQualityView, albumKey, leaveLab, playlistOrderSignature, openContextMenu, closeContextMenu, attachSlidingPill, syncSlidingPills, createGlassSelect, syncFooterAudioTooltip, closeOrderMenu: () => popovers.closeAll(false), libraryWritable, markLibraryWrite, tracks: () => readonly(tracks()), playlists: () => readonly(playlists()), roots: () => readonly(libraryStore.snapshot().roots || []), getTrack: id => readonly(libraryStore.getTrack(id)), localAvailable, playRequest, commandTransport, consumeTrackDirection, seekPlayer, cancelSeekPreview, isPlaybackPending: () => !!pendingRow || transportPending > 0, render, updatePlayer, applyLibrary, applySettings, openDetail, setView, selectSource, openDialog, closeDialog});
+  return Object.freeze({state: readonly(state), actions, start, dispose, $, node, icon, button, titled, setTooltip, clean, time, isMotionReduced, createEqualizerIcon, paintRange, paintDuration, syncVolumeReadout, cover, coverUrl, isSafeCoverUrl, coverReference, releaseCovers, clearContent, scrollTrackIntoView, browseTrackKey, getBrowseScroll, restoreBrowseScroll, configureRoving, retryVisibleArtwork, empty, notify, tryInvoke, invoke, importMusic, importM3U8, refreshLibrary, openQualityView, albumKey, leaveLab, playlistOrderSignature, openContextMenu, closeContextMenu, attachSlidingPill, syncSlidingPills, createGlassSelect, syncFooterAudioTooltip, closeOrderMenu: () => popovers.closeAll(false), libraryWritable, preEmphasisWritable, markLibraryWrite, tracks: () => readonly(tracks()), playlists: () => readonly(playlists()), roots: () => readonly(libraryStore.snapshot().roots || []), getTrack: id => readonly(libraryStore.getTrack(id)), localAvailable, playRequest, commandTransport, consumeTrackDirection, seekPlayer, cancelSeekPreview, isPlaybackPending: () => !!pendingRow || transportPending > 0, render, updatePlayer, applyLibrary, applySettings, openDetail, setView, selectSource, openDialog, closeDialog});
   }
   (window.StillModules ||= []).push({name: 'app', create: createApp});
 })();

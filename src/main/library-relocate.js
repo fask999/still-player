@@ -234,4 +234,4 @@ function createLibraryRelocate({getRoot, scan, apply, chooseRoot, currentRevisio
   return {preview, submit, cancelAll};
 }
 
-module.exports = {createContentReader, createLibraryRelocate, conflictError, label, proofError, sameProvenSelection, scopeError};
+module.exports = {createContentReader, createLibraryRelocate, conflictError, label, proofError, rangeKey, sameProvenSelection, scopeError};

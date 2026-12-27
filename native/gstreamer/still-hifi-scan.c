@@ -1,6 +1,7 @@
 #include "still-hifi-scan.h"
 #include "gst-media-source.h"
 #include "still-dop-guard.h"
+#include "still-pcm-filter.h"
 
 #include <gst/app/gstappsink.h>
 #include <gst/app/gstappsrc.h>
@@ -42,6 +43,17 @@ typedef struct {
   guint target_rate;
   ScanResampler src;
   gboolean formatted;
+  gboolean filter_active;
+  gboolean has_deemphasis;
+  gint peq_count;
+  guint64 checkpoint_stride;
+  guint checkpoint_count;
+  StillPcmBiquad deemphasis;
+  StillPcmBiquad peq[STILL_PCM_FILTER_MAX_BANDS];
+  StillPcmBiquadState deemph_state[SCAN_CHANNELS];
+  StillPcmBiquadState peq_state[SCAN_CHANNELS * STILL_PCM_FILTER_MAX_BANDS];
+  GString *checkpoints;
+  gchar *peq_spec;
 } Scan;
 
 static gboolean
@@ -158,7 +170,8 @@ write_format(const Scan *scan, const GstAudioInfo *info)
   return fprintf(stdout,
       "]},\"range\":{\"startFrame\":%" G_GUINT64_FORMAT ",\"endFrame\":%" G_GUINT64_FORMAT
       ",\"frames\":%" G_GUINT64_FORMAT "},\"streamFormat\":\"%s\",\"streamRate\":%u,\"gstreamer\":\"%u.%u.%u\"}\n",
-      scan->start, scan->end, scan->end - scan->start, float_pcm || resampled ? "F64LE" : "S32LE",
+      scan->start, scan->end, scan->end - scan->start,
+      float_pcm || resampled || scan->filter_active ? "F64LE" : "S32LE",
       scan->target_rate,
       major, minor, micro) >= 0 && fflush(stdout) == 0;
 }
@@ -191,8 +204,32 @@ drain_resampler(gpointer data)
           !gst_buffer_map(buffer, &map, GST_MAP_READ)) {
         src->error = "SRC";
       } else {
-        if (map.size % (scan->pcm.channels * 8) || fwrite(map.data, 1, map.size, stdout) != map.size)
+        if (map.size % (scan->pcm.channels * 8)) {
+          src->error = "SRC";
+        } else if (scan->filter_active && scan->peq_count > 0) {
+          guint8 *filtered = g_malloc(map.size);
+          const guint channels = scan->pcm.channels;
+          memcpy(filtered, map.data, map.size);
+          for (gsize offset = 0; offset < map.size; offset += (gsize) channels * 8u) {
+            gdouble frame[SCAN_CHANNELS];
+            guint channel;
+            for (channel = 0; channel < channels; channel++) {
+              const guint64 bits = GST_READ_UINT64_LE(filtered + offset + (gsize) channel * 8u);
+              memcpy(&frame[channel], &bits, sizeof(frame[channel]));
+            }
+            still_pcm_filter_process_frame(scan->peq, scan->peq_count, scan->peq_state, (int) channels, frame);
+            for (channel = 0; channel < channels; channel++) {
+              guint64 bits;
+              memcpy(&bits, &frame[channel], sizeof(bits));
+              GST_WRITE_UINT64_LE(filtered + offset + (gsize) channel * 8u, bits);
+            }
+          }
+          if (fwrite(filtered, 1, map.size, stdout) != map.size)
+            src->error = "PIPE";
+          g_free(filtered);
+        } else if (fwrite(map.data, 1, map.size, stdout) != map.size) {
           src->error = "PIPE";
+        }
         gst_buffer_unmap(buffer, &map);
       }
     }
@@ -297,6 +334,118 @@ unpack_word(const guint8 *bytes, guint width, gboolean little_endian)
   return word;
 }
 
+static gboolean
+configure_scan_peq(Scan *scan)
+{
+  gdouble fc_max = 20000.0;
+  const gdouble output_rate = scan->target_rate;
+  const gdouble nyquist_cap = 0.45 * output_rate;
+  gchar **bands;
+  guint count, index;
+  gboolean ok;
+  if (nyquist_cap < fc_max)
+    fc_max = nyquist_cap;
+  if (!scan->peq_spec || g_str_equal(scan->peq_spec, "0")) {
+    scan->peq_count = 0;
+    return TRUE;
+  }
+  bands = g_strsplit(scan->peq_spec, ";", 12);
+  count = g_strv_length(bands);
+  ok = count >= 1 && count <= STILL_PCM_FILTER_MAX_BANDS && !strchr(scan->peq_spec, '|');
+  for (index = 0; ok && index < count; ++index) {
+    gchar **parts = g_strsplit(bands[index], ",", 5);
+    gdouble fc = 0.0, gain_db = 0.0, q = 0.0;
+    int type = 0;
+    if (g_strv_length(parts) != 4)
+      ok = FALSE;
+    else if (g_str_equal(parts[0], "PK"))
+      type = STILL_PCM_FILTER_PK;
+    else if (g_str_equal(parts[0], "LS"))
+      type = STILL_PCM_FILTER_LS;
+    else if (g_str_equal(parts[0], "HS"))
+      type = STILL_PCM_FILTER_HS;
+    else
+      ok = FALSE;
+    ok = ok && parts[1] && parts[2] && parts[3];
+    if (ok) {
+      gchar *end = NULL;
+      fc = g_ascii_strtod(parts[1], &end);
+      ok = end && *end == '\0';
+      end = NULL;
+      gain_db = g_ascii_strtod(parts[2], &end);
+      ok = ok && end && *end == '\0' && isfinite(fc) && isfinite(gain_db);
+      end = NULL;
+      q = g_ascii_strtod(parts[3], &end);
+      ok = ok && end && *end == '\0' && isfinite(q);
+    }
+    ok = ok && fc >= 20.0 && fc <= fc_max && gain_db >= -12.0 && gain_db <= 12.0 && q >= 0.25 && q <= 10.0 &&
+        still_pcm_filter_design(&scan->peq[index], type, output_rate, fc, gain_db, q) == 0;
+    g_strfreev(parts);
+  }
+  g_strfreev(bands);
+  if (ok)
+    scan->peq_count = (gint) count;
+  return ok;
+}
+
+static gboolean
+parse_filter_field(Scan *scan, const gchar *encoded)
+{
+  gsize bytes = 0;
+  guchar *raw = encoded ? g_base64_decode(encoded, &bytes) : NULL;
+  gchar *text = NULL;
+  gchar **parts = NULL;
+  gint64 stride = 0;
+  gboolean ok = FALSE;
+  if (!raw || !bytes || memchr(raw, '\0', bytes) || !g_utf8_validate((const gchar *) raw, (gssize) bytes, NULL))
+    goto done;
+  text = g_strndup((const gchar *) raw, bytes);
+  parts = g_strsplit(text, "|", 4);
+  if (g_strv_length(parts) != 3 ||
+      (!g_str_equal(parts[0], "none") && !g_str_equal(parts[0], STILL_PCM_DEEMPH_CURVE_ID)) ||
+      !parse_integer(parts[2], 0, 400000000, &stride))
+    goto done;
+  scan->has_deemphasis = g_str_equal(parts[0], STILL_PCM_DEEMPH_CURVE_ID);
+  if (scan->has_deemphasis && still_pcm_filter_design_deemphasis(&scan->deemphasis) != 0)
+    goto done;
+  scan->peq_spec = g_strdup(parts[1]);
+  scan->checkpoint_stride = (guint64) stride;
+  scan->filter_active = scan->has_deemphasis || !g_str_equal(parts[1], "0") || stride > 0;
+  ok = TRUE;
+done:
+  g_strfreev(parts);
+  g_free(text);
+  g_free(raw);
+  return ok;
+}
+
+static const gchar *
+remember_checkpoint(Scan *scan, guint64 frame)
+{
+  gdouble packed[SCAN_CHANNELS * (1 + STILL_PCM_FILTER_MAX_BANDS) * 2];
+  const gint deemph_states = scan->has_deemphasis ? (gint) scan->pcm.channels : 0;
+  const gint peq_states = scan->peq_count * (gint) scan->pcm.channels;
+  gchar *encoded;
+  if (scan->checkpoint_count >= 7200)
+    return "LIMIT";
+  if (deemph_states &&
+      still_pcm_filter_export_state(scan->deemph_state, deemph_states, packed) != 0)
+    return "INVALID_SAMPLE";
+  if (peq_states &&
+      still_pcm_filter_export_state(scan->peq_state, peq_states, packed + deemph_states * 2) != 0)
+    return "INVALID_SAMPLE";
+  encoded = g_base64_encode((const guchar *) packed, (gsize) (deemph_states + peq_states) * 2u * sizeof(gdouble));
+  if (!scan->checkpoints)
+    scan->checkpoints = g_string_new("[");
+  else
+    g_string_append_c(scan->checkpoints, ',');
+  g_string_append_printf(scan->checkpoints, "{\"frame\":%" G_GUINT64_FORMAT ",\"stateBase64\":\"%s\"}",
+      frame, encoded);
+  g_free(encoded);
+  scan->checkpoint_count++;
+  return NULL;
+}
+
 static const gchar *
 write_frames(Scan *scan, const GstMapInfo *map, guint64 available)
 {
@@ -309,7 +458,8 @@ write_frames(Scan *scan, const GstMapInfo *map, guint64 available)
   const gboolean floating = GST_AUDIO_INFO_IS_FLOAT(info);
   const gboolean msb_first = width > 1 && !GST_AUDIO_INFO_IS_LITTLE_ENDIAN(info);
   const gboolean resampled = scan->target_rate != scan->pcm.rate;
-  const guint bytes_per_sample = floating || resampled ? 8 : 4;
+  const gboolean filtering = scan->filter_active;
+  const guint bytes_per_sample = floating || resampled || filtering ? 8 : 4;
   const guint bytes_per_frame = bytes_per_sample * scan->pcm.channels;
   const guint32 padding_mask = floating || depth == scan->pcm.valid_bits ? 0 :
       ((guint32) 1 << (depth - scan->pcm.valid_bits)) - 1;
@@ -318,6 +468,56 @@ write_frames(Scan *scan, const GstMapInfo *map, guint64 available)
   for (guint64 cursor = MAX(scan->start, scan->decoded); cursor < stop; cursor++) {
     const guint8 *input = map->data + (gsize) (cursor - scan->decoded) * bpf;
     guint8 *frame = output + used;
+    if (filtering) {
+      gdouble samples[SCAN_CHANNELS];
+      const gchar *checkpoint_error = NULL;
+      for (guint channel = 0; channel < scan->pcm.channels; channel++) {
+        const guint8 *sample_in = input + (gsize) channel * width;
+        if (floating) {
+          if (width == 4) {
+            const guint32 bits = unpack_word(sample_in, width, !msb_first);
+            gfloat sample;
+            memcpy(&sample, &bits, sizeof(sample));
+            samples[channel] = sample;
+          } else {
+            const guint64 bits = msb_first ? GST_READ_UINT64_BE(sample_in) : GST_READ_UINT64_LE(sample_in);
+            memcpy(&samples[channel], &bits, sizeof(samples[channel]));
+          }
+        } else {
+          guint32 word = unpack_word(sample_in, width, !msb_first);
+          gint32 signed_word;
+          if (padding_mask && (word & padding_mask) != 0)
+            return "INVALID_PADDING";
+          if (!GST_AUDIO_INFO_IS_SIGNED(info))
+            word ^= (guint32) 1 << (depth - 1);
+          word <<= 32 - depth;
+          memcpy(&signed_word, &word, sizeof(word));
+          samples[channel] = (gdouble) signed_word / 2147483648.0;
+        }
+        if (!isfinite(samples[channel]) || fabs(samples[channel]) > 1e6)
+          return "INVALID_SAMPLE";
+      }
+      if (!resampled && scan->checkpoint_stride &&
+          (cursor - scan->start) % scan->checkpoint_stride == 0 &&
+          (checkpoint_error = remember_checkpoint(scan, cursor)))
+        return checkpoint_error;
+      if (scan->has_deemphasis)
+        still_pcm_filter_process_frame(&scan->deemphasis, 1, scan->deemph_state, (int) scan->pcm.channels, samples);
+      if (!resampled && scan->peq_count > 0)
+        still_pcm_filter_process_frame(scan->peq, scan->peq_count, scan->peq_state, (int) scan->pcm.channels, samples);
+      for (guint channel = 0; channel < scan->pcm.channels; channel++) {
+        guint64 bits;
+        memcpy(&bits, &samples[channel], sizeof(bits));
+        GST_WRITE_UINT64_LE(frame + channel * 8, bits);
+      }
+      used += bytes_per_frame;
+      if (used > sizeof(output) - bytes_per_frame) {
+        if (!emit_frames(scan, output, used))
+          return resampled ? "SRC" : "PIPE";
+        used = 0;
+      }
+      continue;
+    }
 
     for (guint channel = 0; channel < scan->pcm.channels; channel++, input += width) {
       if (floating) {
@@ -498,12 +698,32 @@ run_scan(const gchar *uri, const gchar *witness, Scan *scan)
   } else {
     if (!scan->target_rate)
       scan->target_rate = scan->pcm.rate;
+    still_pcm_filter_enable_denormal_flush();
     error = set_range(scan);
+    if (!error && scan->filter_active && !configure_scan_peq(scan))
+      error = "REQUEST";
     if (!error &&
         gst_util_uint64_scale_ceil(scan->end - scan->start, scan->target_rate, scan->pcm.rate) > SCAN_MAX_FRAMES)
       error = "LIMIT";
+    if (!error && scan->filter_active) {
+      const guint64 frames = scan->end - scan->start;
+      if (scan->pcm.channels == 0 || scan->pcm.channels > SCAN_CHANNELS)
+        error = "UNSUPPORTED_FORMAT";
+      else if (scan->has_deemphasis && (scan->pcm.rate != 44100 || scan->pcm.channels != 2))
+        error = "REQUEST";
+      else if (scan->checkpoint_stride && scan->target_rate == scan->pcm.rate &&
+          frames / scan->checkpoint_stride + 1u > 7200u)
+        error = "LIMIT";
+    }
     if (!error)
       error = consume_pipeline(pipeline, GST_APP_SINK(sink), bus, scan);
+    if (!error && scan->filter_active && scan->checkpoint_stride && scan->target_rate == scan->pcm.rate) {
+      if (!scan->checkpoints)
+        scan->checkpoints = g_string_new("[");
+      g_string_append_c(scan->checkpoints, ']');
+      if (fprintf(stdout, "\n{\"checkpoints\":%s}\n", scan->checkpoints->str) < 0)
+        error = "PIPE";
+    }
   }
   gst_element_set_state(pipeline, GST_STATE_NULL);
   gst_object_unref(bus);
@@ -523,16 +743,19 @@ still_hifi_scan_main(void)
 #endif
   if (fgets(line, sizeof(line), stdin) && g_str_has_suffix(line, "\n")) {
     g_strchomp(line);
-    gchar **fields = g_strsplit(line, "\t", 6);
+    gchar **fields = g_strsplit(line, "\t", 7);
+    const guint field_count = g_strv_length(fields);
     gint64 start_ns, target_rate;
-    if (g_strv_length(fields) == 5 && g_str_has_prefix(fields[0], "file:///") &&
+    if ((field_count == 5 || field_count == 6) && g_str_has_prefix(fields[0], "file:///") &&
         valid_witness(fields[1]) && parse_integer(fields[2], 0, G_GINT64_CONSTANT(9007199254740991), &start_ns) &&
         parse_integer(fields[3], -1, G_GINT64_CONSTANT(9007199254740991), &scan.stop_ns) &&
         (scan.stop_ns == -1 || scan.stop_ns > start_ns) &&
         parse_integer(fields[4], 0, 768000, &target_rate) && (target_rate == 0 || target_rate >= 8000)) {
       scan.start_ns = (guint64) start_ns;
       scan.target_rate = (guint) target_rate;
-      if (gst_init_check(NULL, NULL, NULL)) {
+      if (field_count == 6 && !parse_filter_field(&scan, fields[5])) {
+        error = "REQUEST";
+      } else if (gst_init_check(NULL, NULL, NULL)) {
 #ifdef _WIN32
         /* This process serves one scan. Retire idle workers before Windows
          * starts unloading DLLs, even when a bounded range ends before EOS. */
@@ -548,6 +771,9 @@ still_hifi_scan_main(void)
     }
     g_strfreev(fields);
   }
+  if (scan.checkpoints)
+    g_string_free(scan.checkpoints, TRUE);
+  g_free(scan.peq_spec);
   if (!error && fflush(stdout) != 0)
     error = "PIPE";
   if (error) {

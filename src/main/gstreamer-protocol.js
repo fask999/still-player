@@ -10,7 +10,8 @@ const activeState = state => ['playing', 'paused'].includes(state);
 const validOutputId = id => typeof id === 'string' && !!id && !/[\0\r\n\t]/.test(id) && Buffer.byteLength(id) <= 4096;
 const validVolume = value => Number.isFinite(value) && value >= 0 && value <= 1;
 const nativeCapabilities = Object.freeze({signalPath: false, contiguousCue: false, gapless: false, gaplessRefill: false,
-  precisionPolicy: 0, submittedSignalPath: 0, outputHealth: 0, hifiAnalysis: 0, pcmProcessing: 0, dsdTransport: 0, dspGapless: 0, abLoop: 0});
+  precisionPolicy: 0, submittedSignalPath: 0, outputHealth: 0, hifiAnalysis: 0, pcmProcessing: 0, dsdTransport: 0, dspGapless: 0, abLoop: 0,
+  pcmFilterPlan: 0, filteredScan: 0, peakGuard: 0});
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 function decodeSelection(raw) {
@@ -33,13 +34,18 @@ function decodeCapabilities(row) {
       (typeof fallback === 'boolean' ? typeof row[key] !== 'boolean' : !integer(row[key])))) throw protocolError();
   if (Object.hasOwn(row, 'dspGapless') && row.dspGapless !== 0 && row.dspGapless !== 1) throw protocolError();
   if (Object.hasOwn(row, 'abLoop') && row.abLoop !== 0 && row.abLoop !== 1) throw protocolError();
+  for (const key of ['pcmFilterPlan', 'filteredScan', 'peakGuard']) {
+    if (Object.hasOwn(row, key) && row[key] !== 0 && row[key] !== 1) throw protocolError();
+  }
   return Object.freeze({signalPath: row.signalPath === true, contiguousCue: row.contiguousCue === true,
     gapless: row.gapless === true, gaplessRefill: row.gapless === true && row.gaplessRefill === true,
     precisionPolicy: row.precisionPolicy === 1 ? 1 : 0, submittedSignalPath: row.submittedSignalPath === 1 ? 1 : 0,
     outputHealth: row.outputHealth === 1 ? 1 : 0,
     hifiAnalysis: row.hifiAnalysis === 1 ? 1 : 0, pcmProcessing: row.pcmProcessing === 1 ? 1 : 0,
     dsdTransport: row.dsdTransport === 1 ? 1 : 0, dspGapless: row.dspGapless === 1 ? 1 : 0,
-    abLoop: row.abLoop === 1 ? 1 : 0});
+    abLoop: row.abLoop === 1 ? 1 : 0,
+    pcmFilterPlan: row.pcmFilterPlan === 1 ? 1 : 0, filteredScan: row.filteredScan === 1 ? 1 : 0,
+    peakGuard: row.peakGuard === 1 ? 1 : 0});
 }
 
 function decodePcm(row) {
@@ -125,6 +131,15 @@ function decodeProcessing(value, token, epoch) {
   for (const field of ['rangeMatched', 'srcApplied', 'gainApplied', 'endpointVerified']) {
     if (typeof value[field] !== 'boolean') throw protocolError();
     result[field] = value[field];
+  }
+  for (const field of ['deemphasisApplied', 'peqApplied', 'peakGuardActive']) {
+    if (value[field] === undefined) continue;
+    if (typeof value[field] !== 'boolean') throw protocolError();
+    result[field] = value[field];
+  }
+  if (value.warmupDroppedFrames !== undefined) {
+    if (!u64(value.warmupDroppedFrames)) throw protocolError();
+    result.warmupDroppedFrames = value.warmupDroppedFrames;
   }
   return Object.freeze(result);
 }

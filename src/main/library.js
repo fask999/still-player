@@ -11,7 +11,8 @@ const {changeOverride, createPager, fields, isAssetId, newAssetId, overrideSumma
 const {createContentReader, conflictError, label, proofError, sameProvenSelection, scopeError} = require('./library-relocate');
 const {bookmarkStart} = require('./resume-bookmark');
 const {readM3U8, writeM3U8, missingEntry} = require('./playlist-m3u8');
-const METADATA_VERSION = 3;
+const pre = require('./pre-emphasis');
+const METADATA_VERSION = 4;
 const LIBRARY_VERSION = 3;
 const BOOKMARK_MIGRATION_LIMIT = 16;
 const { imageExtension, stripCoverPictures } = require('./library-metadata');
@@ -166,10 +167,11 @@ function cleanMetadata(value = {}) {
   return result;
 }
 
-function publicTrack(record) {
+function projectTrack(record, overrides) {
   const result = { ...record, editionDisplay: record.editionDisplay ? {...record.editionDisplay} : null };
   for (const key of Object.keys(result)) if (key.startsWith('_')) delete result[key];
   if ((typeof record._cuePath === 'string' && record._cuePath) || record._embeddedCueWitness) result.cueTrack = true;
+  if (pre.enabled()) result.preEmphasis = pre.projectPreEmphasis(record, overrides.get(record.assetId));
   return result;
 }
 
@@ -232,6 +234,8 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
   let importedPlaylistIds = new Set(), importSources = new Map();
   let editionOverrides = [], bookmarkMigrations = [], publishedOverrideSummary = [];
   let publishedMigrations = [];
+  let preEmphasisOverrides = new Map(), publishedPreOverrides = preEmphasisOverrides;
+  const publicTrack = row => projectTrack(row, publishedPreOverrides);
   let initialization;
   let initializationAvailable = false;
   let futureVersionDetected = false;
@@ -250,7 +254,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
   const proofQueue = new Map(), cueProofQueue = new Map();
   const lifetime = new AbortController();
   let proofTask, proofController, bookmarkTask;
-  let publishedSnapshot;
+  let publishedSnapshot, snapshotPreEnabled;
   let cuePlaybackRecordTokens = new Map();
   let cuePlaybackPublication = {};
   let transaction;
@@ -260,6 +264,10 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
   let coverReferences = new Map();
 
   function list() {
+    if (snapshotPreEnabled !== pre.enabled()) {
+      snapshotPreEnabled = pre.enabled();
+      publishedSnapshot = undefined;
+    }
     publishedSnapshot ||= { tracks: [...publishedRecords.values()].map(publicTrack), playlists: publishedPlaylists.map(publicPlaylist), folders: [...publishedFolders], roots: publishedRoots.map(({rootRef, label}) => ({rootRef, label})) };
     return { ...structuredClone(publishedSnapshot), ...getSnapshotState() };
   }
@@ -325,6 +333,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     });
     for (const folder of rootRefs.keys()) if (!folders.includes(folder)) rootRefs.delete(folder);
     publishedOverrideSummary = overrideSummary(editionOverrides, publishedRecords.values());
+    publishedPreOverrides = preEmphasisOverrides;
     publishedMigrations = bookmarkMigrations;
     publishedSnapshot = undefined;
     if (persistUIState && !status.readOnly && (!changes || changes.recordUndo.size || editionOverrides !== changes.editionOverrides)) analysisStore?.project(publishedRecords, changes, revision);
@@ -347,7 +356,13 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       if (same && previous._contentProof) record._contentProof = previous._contentProof;
       if (same && previous._legacyAsset) record._legacyAsset = true;
     }
+    // Skipped and interrupted cross-checks use the existing backfill queue.
+    if (record._preEvidence?.unverified && record._metadataVersion !== 3) {
+      record = {...record, _metadataVersion: 3};
+    }
+    if (previous?._preStale && record._preStale === undefined) record = {...record, _preStale: true};
     if (previous && previous.assetId !== record.assetId) {
+      if (preEmphasisOverrides.has(previous.assetId)) record = {...record, _preStale: true};
       transaction.replacedAssets ||= new Map();
       transaction.replacedAssets.set(record.id, previous);
     }
@@ -463,7 +478,10 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
           Number.isSafeInteger(proof.size) && proof.size >= 0 && proof.witness === item._sourceIdentity) {
         restored._contentProof = {sha256: proof.sha256, sample: proof.sample, size: proof.size, witness: proof.witness};
       }
-      if (item._metadataVersion === METADATA_VERSION) restored._metadataVersion = METADATA_VERSION;
+      if ([3, METADATA_VERSION].includes(item._metadataVersion)) restored._metadataVersion = item._metadataVersion;
+      if (item._preEvidence) restored._preEvidence = pre.evidence(item._preEvidence);
+      if (restored._preEvidence?.unverified) restored._metadataVersion = 3;
+      if (item._preStale === true) restored._preStale = true;
       if (restoredRecords.has(base.id) || (typeof item.id === 'string' && aliases.has(item.id))) {skipped++; continue;}
       if (typeof item.id === 'string') aliases.set(item.id, base.id);
       for (const key of ['error', 'metadataError', 'metadataSource', 'source', 'sourceScope', '_sourceSize', '_sourceMtime',
@@ -488,6 +506,16 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       }
       applySupport(restored);
       restoredRecords.set(base.id, restored);
+    }
+    const restoredPre = pre.restoreOverrides(legacy || future ? [] : stored.preEmphasisOverrides);
+    // A background proof obtained later cannot retroactively authenticate an
+    // unproved confirmation. Retain only a prompt to reconfirm in that case.
+    if (pre.enabled() && restoredPre.size) for (const row of restoredRecords.values()) {
+      const saved = restoredPre.get(row.assetId);
+      if (saved && pre.projectPreEmphasis(row, saved).overrideStale) {
+        restoredPre.delete(row.assetId);
+        row._preStale = true;
+      }
     }
     for (const [id, fields] of editionAssignments(restoredRecords.values(), restoredOverrides)) Object.assign(restoredRecords.get(id), fields);
     const restoredPlaylists = [], playlistIds = new Set();
@@ -533,6 +561,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       excludedTrackIds: new Set(stored.excludedTrackIds || []),
       importedPlaylistIds: new Set(stored.importedPlaylistIds || restoredPlaylists.filter(item => item.source === 'foobar2000').map(item => item.id)),
       editionOverrides: restoredOverrides, bookmarkMigrations: restoredMigrations,
+      preEmphasisOverrides: restoredPre,
     };
   }
 
@@ -573,7 +602,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       }
       if (!stored) { publish(); initializationAvailable = true; return; }
       revision = Number.isSafeInteger(stored.revision) && stored.revision >= 0 ? stored.revision : 0;
-      ({ records, playlists, folders, excludedTrackIds, importedPlaylistIds, importSources, editionOverrides, bookmarkMigrations } = restored);
+      ({ records, playlists, folders, excludedTrackIds, importedPlaylistIds, importSources, editionOverrides, preEmphasisOverrides, bookmarkMigrations } = restored);
       if (futureVersionDetected) {
         await readOnly(futureVersionError());
       } else if (restored.skipped) {
@@ -784,12 +813,13 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
   }
 
   function emptyDatabase(revision) {
-    return {version: LIBRARY_VERSION, tracks: [], playlists: [], folders: [], excludedTrackIds: [], importedPlaylistIds: [],
+    return {version: LIBRARY_VERSION, metadataVersion: METADATA_VERSION, preEmphasisOverrides: [], tracks: [], playlists: [], folders: [], excludedTrackIds: [], importedPlaylistIds: [],
       importSources: {}, editionOverrides: [], bookmarkMigrations: [], revision};
   }
 
   function database(revision) {
-    return {version: LIBRARY_VERSION, tracks: [...records.values()], playlists, folders, excludedTrackIds: [...excludedTrackIds],
+    return {version: LIBRARY_VERSION, metadataVersion: METADATA_VERSION, preEmphasisOverrides: [...preEmphasisOverrides.values()],
+      tracks: [...records.values()], playlists, folders, excludedTrackIds: [...excludedTrackIds],
       importedPlaylistIds: [...importedPlaylistIds], importSources: Object.fromEntries(importSources), editionOverrides, bookmarkMigrations, revision};
   }
 
@@ -819,7 +849,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
         }
         await storage.writeDatabase(emptyDatabase(nextRevision(revision)));
         records = new Map(); playlists = []; folders = []; excludedTrackIds = new Set(); importedPlaylistIds = new Set();
-        editionOverrides = []; bookmarkMigrations = []; importSources = new Map();
+        editionOverrides = []; preEmphasisOverrides = new Map(); bookmarkMigrations = []; importSources = new Map();
         revision++;
         status = { status: 'recovered', readOnly: false, recovered: true, backupPath, message: 'The library was backed up and reset.' };
         await notifyAvailability();
@@ -839,6 +869,34 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     return task;
   }
 
+  function retirePreOverride(row) {
+    if (!preEmphasisOverrides.has(row.assetId)) return row;
+    if (preEmphasisOverrides === transaction.preEmphasisOverrides) preEmphasisOverrides = new Map(preEmphasisOverrides);
+    preEmphasisOverrides.delete(row.assetId);
+    return {...row, _preStale: true};
+  }
+
+  // Retire invalid bindings in the same commit as the scan. A later scan must
+  // not silently resurrect a confirmation after a transient conflict.
+  function reconcilePreOverrides(changes) {
+    if (!pre.enabled() || !preEmphasisOverrides.size) return;
+    const removed = new Set();
+    for (const [id, before] of changes.recordUndo) {
+      const row = records.get(id);
+      if (before && before.assetId !== row?.assetId) removed.add(before.assetId);
+      if (!row) continue;
+      const saved = preEmphasisOverrides.get(row.assetId);
+      if (saved && pre.projectPreEmphasis(row, saved).overrideStale) setRecord(retirePreOverride(row));
+    }
+    if (removed.size) {
+      for (const row of records.values()) removed.delete(row.assetId);
+      for (const assetId of removed) {
+        if (preEmphasisOverrides === changes.preEmphasisOverrides) preEmphasisOverrides = new Map(preEmphasisOverrides);
+        preEmphasisOverrides.delete(assetId);
+      }
+    }
+  }
+
   function mutate(operation, {skipUnchanged = false, alwaysDelta = false, privateUpdate = false, beforeReplace, check} = {}) {
     if (!persistUIState) return Promise.reject(new Error('只读模式不能修改曲库。'));
     if (closed) return Promise.reject(new Error('The music library has been closed.'));
@@ -847,12 +905,13 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       if (closed || status.readOnly) throw new Error(status.message || 'The library is closed.');
       // Records and playlists are copied only when affected; published references
       // remain immutable until the atomic file replacement succeeds.
-      const changes = { recordUndo: new Map(), playlists, folders, importSources, editionOverrides, bookmarkMigrations,
+      const changes = { recordUndo: new Map(), playlists, folders, importSources, editionOverrides, preEmphasisOverrides, bookmarkMigrations,
         setUndo: [], writablePlaylistIds: new Set(), orderChanged: false };
       transaction = changes;
       let saving = false, importSelection;
       try {
         importSelection = await operation();
+        reconcilePreOverrides(changes);
         const overridesChanged = editionOverrides !== changes.editionOverrides;
         if (skipUnchanged && !changes.recordUndo.size && playlists === changes.playlists && folders === changes.folders &&
             !changes.setUndo.length && !overridesChanged && importSources === changes.importSources && bookmarkMigrations === changes.bookmarkMigrations) {
@@ -880,9 +939,10 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
         importSources = changes.importSources;
         folders = changes.folders;
         editionOverrides = changes.editionOverrides;
+        preEmphasisOverrides = changes.preEmphasisOverrides;
         bookmarkMigrations = changes.bookmarkMigrations;
         for (const item of changes.setUndo.reverse()) { if (item.present) item.set.add(item.id); else item.set.delete(item.id); }
-        if (saving && !['ERR_STILL_REVISION', 'ERR_RELOCATE_BUSY', 'ERR_RELOCATE_PROOF'].includes(error.code)) {
+        if (saving && !['ERR_STILL_REVISION', 'ERR_RELOCATE_BUSY', 'ERR_RELOCATE_PROOF', 'ERR_PRE_CONFLICT'].includes(error.code)) {
           await readOnly(error, status.backupPath); notifyStatus();
         }
         throw error;
@@ -902,6 +962,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
           publishedRecords.set(id, after);
         }
         publishedMigrations = bookmarkMigrations;
+        publishedPreOverrides = preEmphasisOverrides;
         scheduleProofs();
         return;
       }
@@ -1035,6 +1096,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
         for (const key of CUE_TAG_FIELDS) delete extracted[key];
       }
       record = { ...record, ...extracted, ...releaseTags(metadata), ...(!container ? workTags(metadata.native) : {}),
+        _preEvidence: {tag: pre.extractPreEmphasisTag(metadata.native)},
         metadataSource: sourceMetadata && (base.subsong > 0 || cueMetadata) ? foobarSource ? 'foobar2000' : 'cue' : 'file',
         _fileValid: true, valid: true, error: '', metadataError: '' };
       if (identity) record._sourceIdentity = identity;
@@ -1089,6 +1151,45 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     group.needsWork ||= needsWork;
   }
 
+  async function externalEvidence(sheet, track, previous) {
+    if (!track) return {};
+    const cueFlags = track.flagsWarning ? null : track.preEmphasis;
+    let binary;
+    if (nativeCue && path.extname(track.path).toLowerCase() === '.flac') {
+      const witness = sheet.referenceIdentity(track.path);
+      let embedded, unverified = !pre.enabled();
+      if (!unverified) {
+        try {
+          embedded = await nativeCue.inspectEmbeddedFlac(track.path);
+          unverified = Boolean(embedded && embedded.witness !== witness);
+        } catch (error) {
+          // Only an explicit parser rejection proves there is no usable
+          // binary structure. I/O failures and witness races are retryable.
+          unverified = error.code !== 'ERR_FLAC_CUESHEET' && error.cause?.code !== 'ERR_FLAC_CUESHEET' &&
+            error.reason !== 'embedded-cue-invalid';
+        }
+      }
+      if (unverified) {
+        const same = witness && previous?._sourceIdentity === witness && previous._physicalPath === track.path &&
+          previous._analysisRange?.startNs === track.startNs && previous._analysisRange.stopNs === track.stopNs;
+        const old = pre.evidence(same ? previous._preEvidence : undefined);
+        return {cueFlags, unverified: true, flacCuesheet: old.flacCuesheet, nonStandardCd: old.nonStandardCd,
+          boundaryAmbiguous: Boolean(track.preEmphasisBoundaryAmbiguous || old.boundaryAmbiguous)};
+      }
+      // FLAC timestamps round up, while text CUE frames round down.
+      if (embedded) {
+        binary = embedded.tracks.find(item => Math.abs(item.startNs - track.startNs) <= 1 &&
+          (track.stopNs === -1 ? item.reachesEnd === true : Math.abs(item.stopNs - track.stopNs) <= 1));
+      }
+    }
+    return {cueFlags, flacCuesheet: binary?.preEmphasis ?? null,
+      boundaryAmbiguous: Boolean(track.preEmphasisBoundaryAmbiguous || binary?.preEmphasisBoundaryAmbiguous), nonStandardCd: Boolean(binary?.nonStandardCd)};
+  }
+
+  function embeddedEvidence(track, tag) {
+    return {flacCuesheet: track.preEmphasis, nonStandardCd: track.nonStandardCd, boundaryAmbiguous: track.preEmphasisBoundaryAmbiguous, tag};
+  }
+
   // Resolve old selections before grouping the physical reads. A sheet path
   // is never evidence for an audio file, even for a legacy opaque subsong.
   async function prepareCueProofs(rows, signal) {
@@ -1134,6 +1235,11 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
           patch.sampleRate = rate;
         }
       }
+      if (pre.enabled() && row._metadataVersion !== METADATA_VERSION) {
+        const metadata = embedded && await parseTrackFile(file, witness, true, cache).catch(() => null);
+        patch._preEvidence = embedded ? embeddedEvidence(track, pre.extractPreEmphasisTag(metadata?.native)) : await externalEvidence(sheet, track, row);
+        patch._metadataVersion = patch._preEvidence.unverified ? 3 : METADATA_VERSION;
+      }
       enqueueProof(row, file, witness, false, patch, sheet.recheck);
     }
   }
@@ -1146,14 +1252,14 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       if (!row?.valid || !row.supported || attemptedProofs.has(row)) continue;
       const cue = cueAssociated(row);
       if (cue && nativeCue && (row._embeddedCueWitness || row._cueVerified && row._cuePath) &&
-          (!row._contentProof || !row._physicalPath || !row._analysisRange || (row._embeddedCueWitness ? !row._sampleRange : !row._cueContentHash || !row.sampleRate))) {
+          ((pre.enabled() && row._metadataVersion !== METADATA_VERSION) || !row._contentProof || !row._physicalPath || !row._analysisRange || (row._embeddedCueWitness ? !row._sampleRange : !row._cueContentHash || !row.sampleRate))) {
         const key = JSON.stringify([row._embeddedCueWitness ? row.path : row._cuePath, row._cueAuthorizationRoot, Boolean(row._embeddedCueWitness)]);
         if (!cueProofQueue.has(key)) cueProofQueue.set(key, new Map());
         cueProofQueue.get(key).set(id, row);
         continue;
       }
       if (cue) continue;
-      const needsWork = row._metadataVersion !== METADATA_VERSION && row.subsong === 0;
+      const needsWork = row._metadataVersion !== METADATA_VERSION && row.subsong === 0 && (pre.enabled() || row._metadataVersion !== 3);
       if (!row._contentProof || needsWork) enqueueProof(row, row.path, row._sourceIdentity, needsWork);
     }
     scheduleProofs();
@@ -1188,7 +1294,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
           if (needsWork) {
             try {
               const metadata = await parseTrackFile(file, witness, false, new Map());
-              work = {...workTags(metadata.native), _metadataVersion: METADATA_VERSION};
+              work = {...workTags(metadata.native), _preEvidence: {tag: pre.extractPreEmphasisTag(metadata.native)}, _metadataVersion: METADATA_VERSION};
             } catch { /* Explicit refresh can retry inaccessible metadata. */ }
           }
           completed.push({rows, proof, work});
@@ -1203,10 +1309,12 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
           for (const {rows, proof, work} of completed) for (const {row, patch, recheck} of rows) {
             if (patch?._cueAuthorizationRoot && !folders.includes(patch._cueAuthorizationRoot)) continue;
             const tags = !cueAssociated(row) && work;
-            if (Boolean(tags || patch?.sampleRate) !== visible || records.get(row.id) !== row) continue;
+            if (Boolean(tags || patch?.sampleRate || patch?._preEvidence) !== visible || records.get(row.id) !== row) continue;
             const next = {...row, ...tags, ...patch, _contentProof: proof};
             if (!isDeepStrictEqual(row, next)) {
               if (recheck) checks.add(recheck);
+              // Do not immediately requeue an interrupted background attempt.
+              if (patch?._preEvidence?.unverified) attemptedProofs.add(next);
               setRecord(next);
             }
           }
@@ -1218,7 +1326,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
         }});
       };
       await install(false);
-      if (completed.some(result => result.work || result.rows.some(item => item.patch?.sampleRate))) await install(true);
+      if (completed.some(result => result.work || result.rows.some(item => item.patch?.sampleRate || item.patch?._preEvidence))) await install(true);
     }).catch(() => {}).finally(() => {
       proofTask = null;
       proofController = null;
@@ -1312,7 +1420,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
           const row = await readTrack(item.path, item.subsong, undefined, true, item, item.backingFile, cache);
           await add(applySupport({...row, _cueVerified: true, _cuePath: file, _cueAuthorizationRoot: root,
             _cueContentHash: prepared.request.contentHash, _cueSafetyHash: prepared.safetyHash, _cueTrackCount: prepared.request.trackCount,
-            _cueTrackNumber: item.cueTrackNumber, _cueOrder: item.cueOrder, _cueValidationError: '',
+            _cueTrackNumber: item.cueTrackNumber, _cueOrder: item.cueOrder, _cueValidationError: '', _preEvidence: item._preEvidence,
             _analysisRange: {startNs: item.startNs, stopNs: item.stopNs}}));
         }
         return;
@@ -1330,7 +1438,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
           for (const {subsong} of aliases.length ? aliases : [{subsong: track.number}]) {
             const row = await readTrack(file, subsong, undefined, true, descriptions[order], file, cache);
             await add(applySupport({...row, trackNumber: track.number, duration: track.duration, _embeddedCueWitness: sheet.witness,
-              _cueTrackNumber: track.number, _cueValidationError: '', _analysisRange: {startNs: track.startNs, stopNs: track.stopNs},
+              _cueTrackNumber: track.number, _cueValidationError: '', _preEvidence: embeddedEvidence(track, row._preEvidence?.tag), _analysisRange: {startNs: track.startNs, stopNs: track.stopNs},
               _sampleRange: {startSample: track.startSample, stopSample: track.stopSample, sampleRate: track.sampleRate}}));
           }
         }
@@ -1494,7 +1602,8 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
           const target = {trackId: after.id, assetId: before.assetId, segment: proofSegment(after)};
           bookmarkMigrations = bookmarkMigrations.map(row => row === chain ? {...row, id: crypto.randomUUID(), target} : row);
         }
-        let moved = {...after, assetId: before.assetId};
+        let moved = {...after, assetId: before.assetId, _preStale: before._preStale};
+        if (!verified) moved = retirePreOverride(moved);
         if (verified) {
           const {coverUrl, coverThumbnailUrl, coverLargeUrl, coverWidth, coverHeight, coverSource, _coverVariants, _embeddedCoverUrl} = before;
           moved = {...moved, coverUrl, coverThumbnailUrl, coverLargeUrl, coverWidth, coverHeight, coverSource, _coverVariants, _embeddedCoverUrl};
@@ -1571,7 +1680,8 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
             excludedTrackIds.has(embeddedFlacExclusion(row.path, row._cueTrackNumber)))) continue;
         if (previous?._contentProof && previous._sourceIdentity === row._sourceIdentity && previous._cueSafetyHash === row._cueSafetyHash &&
             sameCueSelection(previous, row) &&
-            previous._metadataVersion === METADATA_VERSION && previous.valid && previous.supported && !previous._cueValidationError) continue;
+            ((previous._metadataVersion === METADATA_VERSION && !row._preEvidence?.unverified) || (!pre.enabled() && previous._metadataVersion === 3)) &&
+            previous.valid && previous.supported && !previous._cueValidationError) continue;
         if (previous && !sameCueSelection(previous, row)) {
           setRecord({...row, assetId: newAssetId()});
           continue;
@@ -1643,8 +1753,9 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
         } catch { /* Playback will determine the final source duration. */ }
       }
       const metadata = nativeCueMetadata(prepared, track, sourceDuration);
+      const _preEvidence = await externalEvidence(prepared, track, primary);
       for (const {record, saved} of entries) {
-        items.push({...metadata, ...saved, path: record.path, subsong: record.subsong, supported: true,
+        items.push({...metadata, ...saved, _preEvidence, path: record.path, subsong: record.subsong, supported: true,
           backingFile: track.path, startNs: track.startNs, stopNs: track.stopNs, cueOrder: order, cueTrackNumber: track.number, cueAlias: Boolean(primary && record !== primary)});
       }
     }
@@ -1682,6 +1793,10 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     if (previous._legacyAsset) record._legacyAsset = true;
   }
 
+  function temporarilyOffline(error) {
+    return ['ENOENT', 'ENOTDIR', 'ENODEV', 'ENXIO', 'EBUSY', 'EACCES', 'EPERM', 'EIO'].includes(error?.code);
+  }
+
   async function indexCue(cuePath, {explicit = true, authorizationRoot} = {}) {
     const resolved = path.resolve(cuePath), key = canonicalPath(resolved);
     if (cueOperations.has(key)) return cueOperations.get(key);
@@ -1715,6 +1830,11 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
         const ids = [];
         if (existing.length) {
           for (const record of existing) {
+            if (record._cueVerified && temporarilyOffline(failure)) {
+              setRecord(applySupport({...record, _fileValid: false, error: reason}));
+              ids.push(record.id);
+              continue;
+            }
             let valid = false, error = '';
             try {const stat = await fileSystem.lstat(record.path); valid = stat.isFile() && !stat.isSymbolicLink(); if (!valid) error = 'File unavailable: this path is not a regular file.';}
             catch (failure) {error = `File unavailable: ${failure.message}`;}
@@ -1745,6 +1865,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
           _cueContentHash: prepared.request.contentHash, _cueSafetyHash: prepared.safetyHash, _cueTrackCount: prepared.request.trackCount,
           ...(nativeCue ? {_physicalPath: item.backingFile, _cueTrackNumber: item.cueTrackNumber,
             _analysisRange: {startNs: item.startNs, stopNs: item.stopNs}} : {}),
+          _preEvidence: nativeCue ? item._preEvidence : await externalEvidence(prepared, prepared.tracks[item._cueOrder ?? order], records.get(id)),
           _cueOrder: nativeCue ? item.cueOrder : order, _cueValidationError: ''});
         if (nativeCue) {
           if (!final._fileValid || !final._sourceIdentity || prepared.referenceIdentity(final._physicalPath) !== final._sourceIdentity) throw proofError();
@@ -1756,7 +1877,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       for (const record of existing) {
         if (matched.has(record.id) || (!nativeCue && record.source === 'foobar2000')) continue;
         if (!record._cueVerified && record.path === resolved && record.subsong === 0 && !record._cueContentHash) deleteRecord(record.id);
-        else setRecord(applySupport({...record, _cueVerified: nativeCue ? record._cueVerified : false,
+        else setRecord(applySupport({...retirePreOverride(record), _cueVerified: nativeCue ? record._cueVerified : false,
           _cueValidationError: nativeCue ? 'The current CUE sheet no longer verifies this exact track.' : 'The backend no longer verifies this exact CUE track.'}));
       }
       return {ids: accepted, verified: true};
@@ -1779,15 +1900,19 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     return transaction.flacCueRecords.get(file) || [];
   }
 
-  async function invalidateEmbeddedFlac(existing, reason) {
+  async function invalidateEmbeddedFlac(existing, reason, offline = false) {
     let known = false;
     for (const record of existing) {
       if (!record._embeddedCueWitness) continue;
       known = true;
+      if (offline) {
+        setRecord(applySupport({...record, _fileValid: false, error: reason}));
+        continue;
+      }
       const updated = await readTrack(record.path, record.subsong, undefined, false, undefined, record.path);
       // A failed verification cannot establish a replacement. Keep the last
       // verified selection and its witness, but exclude it from playback.
-      setRecord(applySupport({...record, _fileValid: updated._fileValid, error: updated.error, _cueValidationError: reason}));
+      setRecord(applySupport({...retirePreOverride(record), _fileValid: updated._fileValid, error: updated.error, _cueValidationError: reason}));
     }
     return known ? new Set() : undefined;
   }
@@ -1797,7 +1922,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     let sheet;
     try {sheet = await nativeCue.inspectEmbeddedFlac(file);}
     catch (error) {
-      return invalidateEmbeddedFlac(existing, `Embedded FLAC cuesheet could not be verified: ${error.reason || error.message}`);
+      return invalidateEmbeddedFlac(existing, `Embedded FLAC cuesheet could not be verified: ${error.reason || error.message}`, temporarilyOffline(error));
     }
     if (!sheet?.tracks.length) {
       const previous = await invalidateEmbeddedFlac(existing, 'The file no longer contains a playable FLAC cuesheet.');
@@ -1838,6 +1963,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
         const record = await readTrack(file, entry.subsong, undefined, false, metadata, file);
         const updated = applySupport({...record, trackNumber: track.number, duration: track.duration,
           _embeddedCueWitness: sheet.witness, _cueTrackNumber: track.number, _cueValidationError: '',
+          _preEvidence: embeddedEvidence(track, record._preEvidence?.tag),
           _sampleRange: {startSample: track.startSample, stopSample: track.stopSample, sampleRate: track.sampleRate},
           _analysisRange: {startNs: track.startNs, stopNs: track.stopNs}});
         if (!updated._fileValid || updated._sourceIdentity !== sheet.witness) throw proofError();
@@ -2249,6 +2375,57 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     isBookmarkMigrationSource: id => publishedMigrations.some(row => row.old.trackId === id),
     listOverrides(input = {}, owner) {
       return {revision, ...editionPage(publishedOverrideSummary.map(item => ({...item})), fields(input, [], ['cursor', 'limit']), revision, owner)};
+    },
+    async setPreEmphasisOverride(input, guard = () => true) {
+      const check = () => {
+        if (!pre.enabled() || !guard() || closed || status.readOnly || status.recovered || !persistUIState) throw pre.conflict();
+      };
+      check();
+      const {items, expectedRevision} = pre.validateInput(input);
+      const proofs = new Map(), sheets = new Map();
+      let updated = 0;
+      const library = await mutate(async () => {
+        check();
+        if (expectedRevision !== revision) throw revisionError();
+        const selected = new Set(items.map(item => item.assetId)), assets = new Map();
+        for (const row of records.values()) if (selected.has(row.assetId)) assets.set(row.assetId, row);
+        preEmphasisOverrides = new Map(preEmphasisOverrides);
+        for (const {assetId, mode} of items) {
+          check();
+          const row = assets.get(assetId);
+          if (!row) throw pre.conflict();
+          if (mode === 'unset') {
+            if (!preEmphasisOverrides.delete(assetId) && !row._preStale) continue;
+            setRecord({...row, _preStale: false});
+          } else {
+            if (!row.valid || !row.supported || !row._sourceIdentity || (cueAssociated(row) && !row._analysisRange)) throw pre.conflict();
+            const file = row._physicalPath || row.path;
+            if (row._cuePath && !sheets.has(row._cuePath)) {
+              const sheet = await inspectCue(row._cuePath, {authorizationRoot: row._cueAuthorizationRoot || undefined}).catch(() => null);
+              if (!sheet) throw pre.conflict();
+              sheets.set(row._cuePath, sheet);
+            }
+            if (row._cuePath && sheets.get(row._cuePath).request.contentHash !== row._cueContentHash) throw pre.conflict();
+            if (!proofs.has(file)) {
+              const proof = await contentReader.read(file, row._sourceIdentity, {signal: lifetime.signal}).catch(() => null);
+              if (!proof) throw pre.conflict();
+              proofs.set(file, proof);
+            }
+            const next = {...row, _contentProof: proofs.get(file), _preStale: false};
+            if (row._contentProof?.sha256 && row._contentProof.sha256 !== next._contentProof.sha256) throw pre.conflict();
+            preEmphasisOverrides.set(assetId, pre.confirm(next, mode));
+            setRecord(next);
+          }
+          updated++;
+        }
+      }, {alwaysDelta: true, skipUnchanged: true, check, async beforeReplace() {
+        try {
+          for (const sheet of sheets.values()) await sheet.recheck();
+          for (const [file, proof] of proofs) await mediaReader.verify(file, proof.witness);
+        } catch {throw pre.conflict();}
+        check();
+      }});
+      return {revision: library.revision, updated, skipped: items.length - updated, library};
     },
     async updateOverride(input, guard = () => true) {
       const check = () => {

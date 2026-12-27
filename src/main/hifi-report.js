@@ -60,7 +60,7 @@ async function inspect(io, file, format, dataDir) {
   const reject = () => {throw problem('DESTINATION');};
   if (typeof file !== 'string' || !path.isAbsolute(file) || path.resolve(file) !== file ||
       path.extname(file).toLowerCase() !== '.' + format || /[\p{Cc}:]/u.test(file.slice(path.parse(file).root.length)) ||
-      /^\\\\/u.test(file)) reject();
+      /^\\\\/u.test(file) || /\.(?:flac|mp3|m4a|m4b|mp4|aac|wav|wave|aif|aiff|aifc|ogg|oga|opus|wv|dsf|dff|ape|wma|cue|iso|m3u8?|sqlite(?:-wal|-shm|-journal)?|db)(?:\.(?:md|json))?$/iu.test(path.basename(file))) reject();
   const missing = name => statIfPresent(io, name);
   const chain = [];
   for (let dir = path.dirname(file);;) {
@@ -76,7 +76,7 @@ async function inspect(io, file, format, dataDir) {
   const target = await missing(file);
   if (target && (!target.isFile() || target.isSymbolicLink() || target.nlink !== 1n ||
       normalized(await io.realpath(file)) !== normalized(file))) reject();
-  if (dataDir) for (const name of ['library.json', 'analysis.sqlite', 'analysis.sqlite-wal', 'analysis.sqlite-shm', 'analysis.sqlite-journal']) {
+  if (dataDir) for (const name of ['library.json', 'analysis.sqlite', 'analysis.sqlite-wal', 'analysis.sqlite-shm', 'analysis.sqlite-journal', 'journal.sqlite', 'journal.sqlite-wal', 'journal.sqlite-shm', 'journal.sqlite-journal']) {
     const internal = path.join(dataDir, name);
     if (normalized(file) === normalized(internal) || (target && same(target, await missing(internal)))) reject();
   }
@@ -274,4 +274,12 @@ function createReportService({showSaveDialog, dataDir, allowed, revision, io = f
   }
   return {issue, revoke, suspend, drain, save};
 }
-module.exports = {createReportService, snapshot};
+async function writeProtectedExport({io = fs, file, format, dataDir, bytes, check = () => {}} = {}) {
+  if (!['md', 'json'].includes(format)) throw problem('DESTINATION');
+  const body = Buffer.isBuffer(bytes) ? bytes : Buffer.from(String(bytes ?? ''));
+  const original = await inspect(io, file, format, dataDir);
+  check();
+  await writeReport(io, file, format, dataDir, original, body, check);
+  return {saved: true};
+}
+module.exports = {createReportService, snapshot, writeProtectedExport};

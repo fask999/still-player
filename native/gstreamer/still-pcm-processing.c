@@ -46,6 +46,22 @@ struct StillPcmProcessing {
     gboolean primed_range;
     gint64 expected_start_ns;
     gint64 expected_stop_ns;
+    gboolean filter_plan;
+    gboolean has_deemphasis;
+    gboolean filter_ready;
+    gboolean checkpoint_set;
+    StillPcmBiquad deemphasis;
+    StillPcmBiquad peq[STILL_PCM_FILTER_MAX_BANDS];
+    gint peq_count;
+    gint filter_channels;
+    StillPcmBiquadState deemph_state[STILL_PCM_FILTER_MAX_CHANNELS];
+    StillPcmBiquadState peq_state[STILL_PCM_FILTER_MAX_CHANNELS * STILL_PCM_FILTER_MAX_BANDS];
+    gchar *plan_digest;
+    guint64 checkpoint_frame;
+    guint64 target_frame;
+    guint64 warmup_left;
+    gdouble *checkpoint_state;
+    gint checkpoint_doubles;
 };
 
 static GQuark pcm_error_domain(void)
@@ -144,8 +160,48 @@ static gdouble amplitude(gdouble decibels)
     return pow(10.0, decibels / 20.0);
 }
 
+static gboolean hex64(const gchar *text)
+{
+    return text && strlen(text) == 64 && strspn(text, "0123456789abcdef") == 64;
+}
+
+static gboolean valid_filter_plan(const StillPcmPlan *plan)
+{
+    const guint output_rate = plan->target_rate ? plan->target_rate : plan->source_rate;
+    const gdouble limit = amplitude(plan->ceiling_dbtp - PEAK_MEASUREMENT_MARGIN_DB) - QUANTIZATION_MARGIN;
+    StillPcmBiquad again;
+    gint band;
+    if (!plan->source_rate || plan->source_rate > MAX_PCM_RATE || !output_rate || output_rate > MAX_PCM_RATE ||
+        plan->target_rate > MAX_PCM_RATE || !isfinite(plan->gain) || plan->gain <= 0.0 || plan->gain > 100000.0 ||
+        !isfinite(plan->preamp_db) || plan->preamp_db < -24.0 || plan->preamp_db > 0.0 ||
+        !isfinite(plan->ceiling_dbtp) || plan->ceiling_dbtp < -20.0 || plan->ceiling_dbtp > -1.0 ||
+        (plan->loudness != STILL_PCM_LOUDNESS_OFF && plan->loudness != STILL_PCM_LOUDNESS_TRACK &&
+         plan->loudness != STILL_PCM_LOUDNESS_ALBUM) ||
+        plan->peq_count < 0 || plan->peq_count > STILL_PCM_FILTER_MAX_BANDS || !plan->plan_digest || !hex64(plan->plan_digest))
+        return FALSE;
+    if (plan->has_deemphasis) {
+        if (plan->source_rate != 44100 || !still_pcm_filter_poles_stable(&plan->deemphasis) ||
+            still_pcm_filter_design_deemphasis(&again) != 0 ||
+            memcmp(&again, &plan->deemphasis, sizeof(again)) != 0)
+            return FALSE;
+    }
+    for (band = 0; band < plan->peq_count; ++band) {
+        if (!still_pcm_filter_poles_stable(&plan->peq[band]))
+            return FALSE;
+    }
+    if (!(limit > 0.0))
+        return FALSE;
+    if (plan->silent_peak)
+        return plan->gain <= 1.0;
+    if (!isfinite(plan->measured_dbtp) || plan->measured_dbtp < -180.0 || plan->measured_dbtp > 120.0)
+        return FALSE;
+    return amplitude(plan->measured_dbtp) * plan->gain <= limit * (1.0 + 1.e-12);
+}
+
 static gboolean valid_parameters(const StillPcmPlan *plan)
 {
+    if (plan->filter_plan)
+        return valid_filter_plan(plan);
     if (!plan->source_rate || plan->source_rate > MAX_PCM_RATE || plan->target_rate > MAX_PCM_RATE ||
         plan->target_rate == plan->source_rate || !isfinite(plan->gain) || plan->gain <= 0 || plan->gain > 100000.0)
         return FALSE;
@@ -159,8 +215,115 @@ static gboolean valid_parameters(const StillPcmPlan *plan)
     return amplitude(plan->measured_dbtp) * plan->gain <= limit * (1.0 + 1.e-12);
 }
 
+static gboolean parse_peq_spec(const gchar *spec, gdouble output_rate, StillPcmBiquad *out, gint *count)
+{
+    gdouble fc_max = 20000.0;
+    const gdouble nyquist_cap = 0.45 * output_rate;
+    gchar **bands;
+    guint band_count, index;
+    gboolean ok;
+    if (nyquist_cap < fc_max)
+        fc_max = nyquist_cap;
+    if (g_str_equal(spec, "0")) {
+        *count = 0;
+        return TRUE;
+    }
+    if (!*spec || strchr(spec, '|'))
+        return FALSE;
+    bands = g_strsplit(spec, ";", 12);
+    band_count = g_strv_length(bands);
+    ok = band_count >= 1 && band_count <= STILL_PCM_FILTER_MAX_BANDS;
+    for (index = 0; ok && index < band_count; ++index) {
+        gchar **parts = g_strsplit(bands[index], ",", 5);
+        gdouble fc = 0.0, gain_db = 0.0, q = 0.0;
+        int type = 0;
+        if (g_strv_length(parts) != 4)
+            ok = FALSE;
+        else if (g_str_equal(parts[0], "PK"))
+            type = STILL_PCM_FILTER_PK;
+        else if (g_str_equal(parts[0], "LS"))
+            type = STILL_PCM_FILTER_LS;
+        else if (g_str_equal(parts[0], "HS"))
+            type = STILL_PCM_FILTER_HS;
+        else
+            ok = FALSE;
+        ok = ok && parse_number(parts[1], &fc) && parse_number(parts[2], &gain_db) && parse_number(parts[3], &q) &&
+            fc >= 20.0 && fc <= fc_max && gain_db >= -12.0 && gain_db <= 12.0 && q >= 0.25 && q <= 10.0 &&
+            still_pcm_filter_design(&out[index], type, output_rate, fc, gain_db, q) == 0;
+        g_strfreev(parts);
+    }
+    g_strfreev(bands);
+    if (ok)
+        *count = (gint) band_count;
+    return ok;
+}
+
+static gboolean digest_matches(gchar **parts)
+{
+    gchar *saved = parts[11];
+    gchar *joined;
+    gchar *material;
+    gchar *digest;
+    gboolean ok;
+    parts[11] = NULL;
+    joined = g_strjoinv("|", parts);
+    parts[11] = saved;
+    material = g_strconcat("still-pcm-plan-v2|", joined, NULL);
+    digest = g_compute_checksum_for_string(G_CHECKSUM_SHA256, material, -1);
+    ok = digest && hex64(saved) && g_str_equal(digest, saved);
+    g_free(digest);
+    g_free(material);
+    g_free(joined);
+    return ok;
+}
+
+static gboolean parse_plan_v2(const gchar *wire, StillPcmPlan *plan, GError **error)
+{
+    StillPcmPlan parsed = {0};
+    gchar **parts = g_strsplit(wire, "|", 13);
+    gdouble output_rate = 0.0;
+    gboolean ok = FALSE;
+    if (parts && g_strv_length(parts) == 12 && g_str_equal(parts[0], "2") && digest_matches(parts)) {
+        parsed.filter_plan = TRUE;
+        parsed.device_id = decode_device(parts[1]);
+        parsed.deemphasis_id = g_strdup(parts[4]);
+        parsed.peq_spec = g_strdup(parts[5]);
+        parsed.plan_digest = g_strdup(parts[11]);
+        if (g_str_equal(parts[7], "track"))
+            parsed.loudness = STILL_PCM_LOUDNESS_TRACK;
+        else if (g_str_equal(parts[7], "album"))
+            parsed.loudness = STILL_PCM_LOUDNESS_ALBUM;
+        parsed.silent_peak = g_str_equal(parts[10], "silent");
+        parsed.has_deemphasis = g_str_equal(parts[4], STILL_PCM_DEEMPH_CURVE_ID);
+        ok = parsed.device_id && parsed.plan_digest &&
+            (parsed.loudness != STILL_PCM_LOUDNESS_OFF || g_str_equal(parts[7], "off")) &&
+            (g_str_equal(parts[4], "none") || parsed.has_deemphasis) &&
+            parse_rate(parts[2], &parsed.source_rate) && parse_rate(parts[3], &parsed.target_rate) &&
+            parse_number(parts[6], &parsed.preamp_db) && parse_number(parts[8], &parsed.gain) &&
+            parse_number(parts[9], &parsed.ceiling_dbtp) &&
+            (parsed.silent_peak || parse_number(parts[10], &parsed.measured_dbtp));
+        output_rate = parsed.target_rate ? (gdouble) parsed.target_rate : (gdouble) parsed.source_rate;
+        if (ok && parsed.has_deemphasis)
+            ok = parsed.source_rate == 44100 && still_pcm_filter_design_deemphasis(&parsed.deemphasis) == 0;
+        if (ok)
+            ok = parse_peq_spec(parts[5], output_rate, parsed.peq, &parsed.peq_count) && valid_filter_plan(&parsed);
+    }
+    g_strfreev(parts);
+    if (ok) {
+        still_pcm_plan_clear(plan);
+        *plan = parsed;
+    } else {
+        still_pcm_plan_clear(&parsed);
+        set_pcm_error(error, PCM_INVALID_PLAN, "The PCM processing plan is invalid or exceeds the measured peak ceiling.");
+    }
+    return ok;
+}
+
 gboolean still_pcm_plan_parse(const gchar *wire, StillPcmPlan *plan, GError **error)
 {
+    if (wire && wire[0] == '2' && strlen(wire) <= 2048)
+        return parse_plan_v2(wire, plan, error);
+
     StillPcmPlan parsed = {0};
     gchar **parts = wire && strlen(wire) <= 2048 ? g_strsplit(wire, "|", 9) : NULL;
     gboolean ok = FALSE;
@@ -190,7 +353,162 @@ gboolean still_pcm_plan_parse(const gchar *wire, StillPcmPlan *plan, GError **er
 void still_pcm_plan_clear(StillPcmPlan *plan)
 {
     g_free(plan->device_id);
+    g_free(plan->deemphasis_id);
+    g_free(plan->peq_spec);
+    g_free(plan->plan_digest);
     *plan = (StillPcmPlan) {0};
+}
+
+static gboolean prepare_filter_state(StillPcmProcessing *processing, guint channels)
+{
+    const gint sections = (processing->has_deemphasis ? 1 : 0) + processing->peq_count;
+    const gint expected = still_pcm_filter_state_doubles((int) channels, sections);
+    if (channels == 0 || channels > STILL_PCM_FILTER_MAX_CHANNELS || expected < 0)
+        return FALSE;
+    if (processing->has_deemphasis && channels != 2)
+        return FALSE;
+    still_pcm_filter_reset(processing->deemph_state, STILL_PCM_FILTER_MAX_CHANNELS);
+    still_pcm_filter_reset(processing->peq_state, STILL_PCM_FILTER_MAX_CHANNELS * STILL_PCM_FILTER_MAX_BANDS);
+    if (processing->checkpoint_set) {
+        const gdouble *peq_in;
+        if (processing->checkpoint_doubles != expected)
+            return FALSE;
+        if (processing->has_deemphasis &&
+            still_pcm_filter_import_state(processing->deemph_state, (int) channels, processing->checkpoint_state) != 0)
+            return FALSE;
+        peq_in = processing->checkpoint_state + (processing->has_deemphasis ? (gsize) channels * 2u : 0u);
+        if (processing->peq_count > 0 &&
+            still_pcm_filter_import_state(processing->peq_state, processing->peq_count * (int) channels, peq_in) != 0)
+            return FALSE;
+        processing->warmup_left = processing->target_frame - processing->checkpoint_frame;
+    }
+    processing->filter_channels = (gint) channels;
+    processing->filter_ready = TRUE;
+    return TRUE;
+}
+
+static gdouble read_sample(const guint8 *sample)
+{
+    const guint64 bits = GST_READ_UINT64_LE(sample);
+    gdouble value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static void write_sample(guint8 *sample, gdouble value)
+{
+    guint64 bits;
+    memcpy(&bits, &value, sizeof(bits));
+    GST_WRITE_UINT64_LE(sample, bits);
+}
+
+static GstPadProbeReturn apply_deemphasis(StillPcmProcessing *processing, GstPadProbeInfo *probe, guint channels)
+{
+    const GstPadProbeType type = GST_PAD_PROBE_INFO_TYPE(probe);
+    GstBufferList *list = NULL;
+    GstBuffer *single = NULL;
+    guint count = 1, index;
+    if (!processing->has_deemphasis || !processing->filter_ready || channels != 2)
+        return GST_PAD_PROBE_OK;
+    if (type & GST_PAD_PROBE_TYPE_BUFFER_LIST) {
+        list = gst_buffer_list_make_writable(GST_PAD_PROBE_INFO_BUFFER_LIST(probe));
+        GST_PAD_PROBE_INFO_DATA(probe) = list;
+        count = gst_buffer_list_length(list);
+    } else {
+        single = gst_buffer_make_writable(GST_PAD_PROBE_INFO_BUFFER(probe));
+        GST_PAD_PROBE_INFO_DATA(probe) = single;
+    }
+    for (index = 0; index < count; ++index) {
+        GstBuffer *buffer = list ? gst_buffer_list_get_writable(list, index) : single;
+        GstMapInfo map = GST_MAP_INFO_INIT;
+        guint channel = 0;
+        if (!gst_buffer_map(buffer, &map, GST_MAP_READWRITE) || map.size % (channels * sizeof(gdouble))) {
+            if (map.data)
+                gst_buffer_unmap(buffer, &map);
+            return reject_pcm(processing, PCM_INVALID_SAMPLE, "The processing pipeline received invalid or non-finite PCM.");
+        }
+        for (gsize i = 0; i < map.size; i += sizeof(gdouble), channel ^= 1u) {
+            gdouble sample = read_sample(map.data + i);
+            if (!isfinite(sample)) {
+                gst_buffer_unmap(buffer, &map);
+                return reject_pcm(processing, PCM_INVALID_SAMPLE, "The processing pipeline received invalid or non-finite PCM.");
+            }
+            still_pcm_filter_process_sample(&processing->deemphasis, &processing->deemph_state[channel], &sample);
+            write_sample(map.data + i, sample);
+        }
+        gst_buffer_unmap(buffer, &map);
+    }
+    return GST_PAD_PROBE_OK;
+}
+
+static GstPadProbeReturn trim_warmup(StillPcmProcessing *processing, GstPadProbeInfo *probe, guint channels)
+{
+    const gsize frame_bytes = (gsize) channels * sizeof(gdouble);
+    guint64 left;
+    g_mutex_lock(&processing->lock);
+    left = processing->warmup_left;
+    g_mutex_unlock(&processing->lock);
+    if (!left || !frame_bytes)
+        return GST_PAD_PROBE_OK;
+    if (GST_PAD_PROBE_INFO_TYPE(probe) & GST_PAD_PROBE_TYPE_BUFFER_LIST) {
+        GstBufferList *list = gst_buffer_list_make_writable(GST_PAD_PROBE_INFO_BUFFER_LIST(probe));
+        guint index = 0;
+        GST_PAD_PROBE_INFO_DATA(probe) = list;
+        while (index < gst_buffer_list_length(list) && left) {
+            GstBuffer *buffer = gst_buffer_list_get_writable(list, index);
+            const gsize size = gst_buffer_get_size(buffer);
+            const guint64 frames = size / frame_bytes;
+            if (!frames || size % frame_bytes) {
+                ++index;
+                continue;
+            }
+            if (frames <= left) {
+                gst_buffer_list_remove(list, index, 1);
+                left -= frames;
+                continue;
+            }
+            gst_buffer_resize(buffer, (gssize) (left * frame_bytes), (gssize) (size - left * frame_bytes));
+            if (GST_BUFFER_PTS_IS_VALID(buffer)) {
+                const GstClockTime delta = gst_util_uint64_scale_round(left, GST_SECOND, processing->output_rate);
+                GST_BUFFER_PTS(buffer) += delta;
+                if (GST_BUFFER_DURATION_IS_VALID(buffer))
+                    GST_BUFFER_DURATION(buffer) = GST_BUFFER_DURATION(buffer) > delta ? GST_BUFFER_DURATION(buffer) - delta : 0;
+            }
+            left = 0;
+        }
+        g_mutex_lock(&processing->lock);
+        processing->stats.warmup_dropped_frames += processing->warmup_left - left;
+        processing->warmup_left = left;
+        g_mutex_unlock(&processing->lock);
+        return gst_buffer_list_length(list) ? GST_PAD_PROBE_OK : GST_PAD_PROBE_DROP;
+    }
+    {
+        GstBuffer *buffer = gst_buffer_make_writable(GST_PAD_PROBE_INFO_BUFFER(probe));
+        const gsize size = gst_buffer_get_size(buffer);
+        const guint64 frames = size / frame_bytes;
+        GST_PAD_PROBE_INFO_DATA(probe) = buffer;
+        if (!frames || size % frame_bytes)
+            return GST_PAD_PROBE_OK;
+        if (frames <= left) {
+            g_mutex_lock(&processing->lock);
+            processing->stats.warmup_dropped_frames += frames;
+            processing->warmup_left -= frames;
+            g_mutex_unlock(&processing->lock);
+            return GST_PAD_PROBE_DROP;
+        }
+        gst_buffer_resize(buffer, (gssize) (left * frame_bytes), (gssize) (size - left * frame_bytes));
+        if (GST_BUFFER_PTS_IS_VALID(buffer)) {
+            const GstClockTime delta = gst_util_uint64_scale_round(left, GST_SECOND, processing->output_rate);
+            GST_BUFFER_PTS(buffer) += delta;
+            if (GST_BUFFER_DURATION_IS_VALID(buffer))
+                GST_BUFFER_DURATION(buffer) = GST_BUFFER_DURATION(buffer) > delta ? GST_BUFFER_DURATION(buffer) - delta : 0;
+        }
+        g_mutex_lock(&processing->lock);
+        processing->stats.warmup_dropped_frames += left;
+        processing->warmup_left = 0;
+        g_mutex_unlock(&processing->lock);
+    }
+    return GST_PAD_PROBE_OK;
 }
 
 static GstPadProbeReturn read_source_caps(GstPad *pad, GstPadProbeInfo *probe, gpointer data)
@@ -213,6 +531,9 @@ static GstPadProbeReturn read_source_caps(GstPad *pad, GstPadProbeInfo *probe, g
     if ((!floating && !GST_AUDIO_INFO_IS_INTEGER(&info)) || !depth ||
         (hint && (floating ? hint != depth : hint > depth)))
         return reject_pcm(processing, PCM_SOURCE_CHANGED, "The decoded PCM does not match the verified source precision.");
+    if (processing->filter_plan && !processing->filter_ready &&
+        !prepare_filter_state(processing, (guint) GST_AUDIO_INFO_CHANNELS(&info)))
+        return reject_pcm(processing, PCM_INVALID_PLAN, "The PCM filter checkpoint does not match this plan.");
     g_mutex_lock(&processing->lock);
     if (processing->stats.source_rate && !gst_audio_info_is_equal(&processing->source_info, &info)) {
         g_mutex_unlock(&processing->lock);
@@ -243,21 +564,6 @@ static gboolean current_sample_state(StillPcmProcessing *processing, StillPcmSta
     const gboolean ok = !processing->failed && *channels > 0;
     g_mutex_unlock(&processing->lock);
     return ok;
-}
-
-static gdouble read_sample(const guint8 *sample)
-{
-    const guint64 bits = GST_READ_UINT64_LE(sample);
-    gdouble value;
-    memcpy(&value, &bits, sizeof(value));
-    return value;
-}
-
-static void write_sample(guint8 *sample, gdouble value)
-{
-    guint64 bits;
-    memcpy(&bits, &value, sizeof(bits));
-    GST_WRITE_UINT64_LE(sample, bits);
 }
 
 static PcmError meter_source(StillPcmProcessing *processing, GstBuffer *buffer, const StillPcmStats *state,
@@ -301,14 +607,24 @@ static PcmError process_samples(StillPcmProcessing *processing, GstBuffer *buffe
     const guint64 frames = map.size / (channels * sizeof(gdouble));
     guint64 pre_over = 0, output_over = 0;
     gdouble pre_peak = 0.0, output_peak = 0.0;
+    guint channel = 0;
     PcmError result = aligned ? 0 : PCM_INVALID_SAMPLE;
     if (aligned && !state->range_matched) {
-        if (map.size)
+        if (map.size && writable)
             memset(map.data, 0, map.size);
     } else {
-        for (gsize i = 0; !result && i < map.size; i += sizeof(gdouble)) {
-            const gdouble sample = read_sample(map.data + i);
-            const gdouble output = sample * processing->gain;
+        for (gsize i = 0; !result && i < map.size; i += sizeof(gdouble), channel = (channel + 1u) % channels) {
+            gdouble sample = read_sample(map.data + i);
+            gdouble output;
+            gdouble input_abs, output_abs;
+            if (state->range_matched && processing->peq_count > 0 && channel < (guint) processing->filter_channels) {
+                gint section;
+                for (section = 0; section < processing->peq_count; ++section) {
+                    still_pcm_filter_process_sample(&processing->peq[section],
+                        &processing->peq_state[(section * processing->filter_channels) + (gint) channel], &sample);
+                }
+            }
+            output = sample * processing->gain;
             if (!isfinite(output)) {
                 result = PCM_INVALID_SAMPLE;
                 break;
@@ -317,7 +633,8 @@ static PcmError process_samples(StillPcmProcessing *processing, GstBuffer *buffe
                 result = PCM_PEAK_EVIDENCE_MISMATCH;
                 break;
             }
-            const gdouble input_abs = fabs(sample), output_abs = fabs(output);
+            input_abs = fabs(sample);
+            output_abs = fabs(output);
             pre_over += input_abs > 1.0 ? 1u : 0u;
             output_over += output_abs > 1.0 ? 1u : 0u;
             pre_peak = MAX(pre_peak, input_abs);
@@ -347,7 +664,7 @@ static GstPadProbeReturn handle_samples(StillPcmProcessing *processing, GstPadPr
     guint channels = 0;
     if (!current_sample_state(processing, &state, &channels))
         return GST_PAD_PROBE_DROP;
-    const gboolean writable = output && (!state.range_matched || processing->gain != 1.0);
+    const gboolean writable = output;
     const GstPadProbeType type = GST_PAD_PROBE_INFO_TYPE(probe);
     GstBufferList *list = NULL;
     GstBuffer *single = NULL;
@@ -387,12 +704,20 @@ static GstPadProbeReturn read_source_pcm(GstPad *pad, GstPadProbeInfo *probe, gp
         if (GST_EVENT_TYPE(event) == GST_EVENT_SEGMENT) {
             const GstSegment *segment = NULL;
             gst_event_parse_segment(event, &segment);
+            gboolean matched;
             g_mutex_lock(&processing->lock);
             processing->stats.range_matched = segment_matches(processing, segment);
-            const gboolean changed = !processing->stats.range_matched && processing->stats.processed_frames > 0;
+            matched = processing->stats.range_matched;
+            const gboolean changed = !matched && processing->stats.processed_frames > 0;
             g_mutex_unlock(&processing->lock);
             if (changed)
                 return reject_pcm(processing, PCM_RANGE_UNVERIFIED, "The PCM segment changed after processing began.");
+            if (processing->checkpoint_set && matched) {
+                const guint64 start_frame = gst_util_uint64_scale_round((guint64) processing->expected_start_ns,
+                    processing->source_rate, GST_SECOND);
+                if (start_frame != processing->checkpoint_frame)
+                    return reject_pcm(processing, PCM_INVALID_PLAN, "The checkpoint does not start at the opened PCM frame.");
+            }
         }
         return GST_PAD_PROBE_OK;
     }
@@ -422,15 +747,32 @@ static GstPadProbeReturn read_source_pcm(GstPad *pad, GstPadProbeInfo *probe, gp
             return GST_PAD_PROBE_DROP;
         }
     }
-    return handle_samples(processing, probe, FALSE);
+    {
+        const GstPadProbeReturn metered = handle_samples(processing, probe, FALSE);
+        StillPcmStats state;
+        guint channels = 0;
+        if (metered != GST_PAD_PROBE_OK)
+            return metered;
+        if (!current_sample_state(processing, &state, &channels) || !state.range_matched)
+            return GST_PAD_PROBE_OK;
+        return apply_deemphasis(processing, probe, channels);
+    }
 }
 
 static GstPadProbeReturn process_output_pcm(GstPad *pad, GstPadProbeInfo *probe, gpointer data)
 {
     (void) pad;
     StillPcmProcessing *processing = data;
-    if (!(GST_PAD_PROBE_INFO_TYPE(probe) & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM))
-        return handle_samples(processing, probe, TRUE);
+    if (!(GST_PAD_PROBE_INFO_TYPE(probe) & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM)) {
+        StillPcmStats state;
+        guint channels = 0;
+        const GstPadProbeReturn processed = handle_samples(processing, probe, TRUE);
+        if (processed != GST_PAD_PROBE_OK)
+            return processed;
+        if (!current_sample_state(processing, &state, &channels) || !state.range_matched)
+            return GST_PAD_PROBE_OK;
+        return trim_warmup(processing, probe, channels);
+    }
     GstEvent *event = GST_PAD_PROBE_INFO_EVENT(probe);
     if (GST_EVENT_TYPE(event) == GST_EVENT_CAPS) {
         GstCaps *caps = NULL;
@@ -598,10 +940,22 @@ StillPcmProcessing *still_pcm_processing_new(const StillPcmPlan *plan, const gch
     processing->preserve = preserve;
     processing->verified_source_bits = verified_source_valid_bits;
     processing->gain = plan->gain;
-    processing->sample_ceiling = plan->loudness == STILL_PCM_LOUDNESS_OFF ? 0.0 : amplitude(plan->ceiling_dbtp);
+    processing->sample_ceiling = plan->filter_plan || plan->loudness != STILL_PCM_LOUDNESS_OFF
+        ? amplitude(plan->ceiling_dbtp) : 0.0;
     processing->source_rate = plan->source_rate;
     processing->output_rate = plan->target_rate ? plan->target_rate : plan->source_rate;
-    if (!make_pcm_bin(processing, plan->target_rate != 0)) {
+    processing->filter_plan = plan->filter_plan;
+    processing->has_deemphasis = plan->has_deemphasis;
+    processing->deemphasis = plan->deemphasis;
+    processing->peq_count = plan->peq_count;
+    if (plan->peq_count > 0)
+        memcpy(processing->peq, plan->peq, (gsize) plan->peq_count * sizeof(plan->peq[0]));
+    processing->plan_digest = g_strdup(plan->plan_digest);
+    processing->stats.deemphasis_applied = plan->has_deemphasis;
+    processing->stats.peq_applied = plan->peq_count > 0;
+    processing->stats.peak_guard_active = plan->filter_plan;
+    still_pcm_filter_enable_denormal_flush();
+    if (!make_pcm_bin(processing, plan->target_rate != 0 && plan->target_rate != plan->source_rate)) {
         set_pcm_error(error, PCM_OUTPUT_NEGOTIATION_FAILED, "Could not build the high-precision PCM conversion pipeline.");
         still_pcm_processing_free(processing);
         return NULL;
@@ -692,5 +1046,73 @@ void still_pcm_processing_free(StillPcmProcessing *processing)
     g_clear_pointer(&processing->native_sink, gst_object_unref);
     g_clear_pointer(&processing->bin, gst_object_unref);
     g_mutex_clear(&processing->lock);
+    g_free(processing->plan_digest);
+    g_free(processing->checkpoint_state);
     g_free(processing);
+}
+
+gboolean still_pcm_processing_set_checkpoint(StillPcmProcessing *processing, const gchar *wire, GError **error)
+{
+    gchar **parts = NULL;
+    guint64 checkpoint = 0, target = 0, opened = 0;
+    gsize bytes = 0;
+    guchar *raw = NULL;
+    gdouble *copy = NULL;
+    gint doubles, index;
+    gboolean ok = FALSE;
+    if (!processing || !processing->filter_plan || processing->output_rate != processing->source_rate ||
+        !processing->plan_digest || !wire || !processing->require_range) {
+        set_pcm_error(error, PCM_INVALID_PLAN, "A checkpoint requires a same-rate filtered PCM plan.");
+        return FALSE;
+    }
+    parts = g_strsplit(wire, "|", 6);
+    if (!parts || g_strv_length(parts) != 5 || !g_str_equal(parts[0], "1") || !g_str_equal(parts[3], processing->plan_digest) ||
+        !g_ascii_string_to_unsigned(parts[1], 10, 0, G_MAXUINT64, &checkpoint, NULL) ||
+        !g_ascii_string_to_unsigned(parts[2], 10, 0, G_MAXUINT64, &target, NULL) || target < checkpoint) {
+        g_strfreev(parts);
+        set_pcm_error(error, PCM_INVALID_PLAN, "The PCM checkpoint is invalid or does not match the plan digest.");
+        return FALSE;
+    }
+    opened = gst_util_uint64_scale_round((guint64) processing->expected_start_ns, processing->source_rate, GST_SECOND);
+    if (parts[4][0]) {
+        gchar *canonical;
+        raw = g_base64_decode(parts[4], &bytes);
+        canonical = raw ? g_base64_encode(raw, bytes) : NULL;
+        if (!raw || !canonical || !g_str_equal(canonical, parts[4])) {
+            g_free(canonical);
+            g_free(raw);
+            g_strfreev(parts);
+            set_pcm_error(error, PCM_INVALID_PLAN, "The PCM checkpoint is invalid or does not match the plan digest.");
+            return FALSE;
+        }
+        g_free(canonical);
+    }
+    g_strfreev(parts);
+    doubles = (!raw && bytes == 0) ? 0 : (bytes % sizeof(gdouble) ? -1 : (gint) (bytes / sizeof(gdouble)));
+    if (doubles < 0 || doubles > STILL_PCM_FILTER_MAX_CHANNELS * (1 + STILL_PCM_FILTER_MAX_BANDS) * 2 || opened != checkpoint) {
+        g_free(raw);
+        set_pcm_error(error, PCM_INVALID_PLAN, "The PCM checkpoint is invalid or does not match the plan digest.");
+        return FALSE;
+    }
+    copy = doubles ? g_new(gdouble, (guint) doubles) : NULL;
+    if (doubles)
+        memcpy(copy, raw, bytes);
+    g_free(raw);
+    for (index = 0; index < doubles; ++index) {
+        if (!isfinite(copy[index])) {
+            g_free(copy);
+            set_pcm_error(error, PCM_INVALID_PLAN, "The PCM checkpoint state is not finite.");
+            return FALSE;
+        }
+    }
+    g_free(processing->checkpoint_state);
+    processing->checkpoint_state = copy;
+    processing->checkpoint_doubles = doubles;
+    processing->checkpoint_frame = checkpoint;
+    processing->target_frame = target;
+    processing->warmup_left = target - checkpoint;
+    processing->checkpoint_set = TRUE;
+    processing->filter_ready = FALSE;
+    ok = TRUE;
+    return ok;
 }

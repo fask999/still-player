@@ -278,6 +278,28 @@ function validateSealedResult({mode, parsed, membersLength, segment, sourceRate,
   });
 }
 
+const FILTER_DOMAIN = 'filtered-pcm-v2';
+
+function validateFilteredSeal({key, payload, macHex, parsed, expected} = {}) {
+  if (!Buffer.isBuffer(key) || !key.length) return {ok: false, reason: 'missing-key'};
+  if (!verifySealMac(key, payload, macHex)) return {ok: false, reason: 'tampered'};
+  if (!isPlainObject(parsed) || parsed.cacheDomain !== FILTER_DOMAIN || parsed.backSigned === true)
+    return {ok: false, reason: 'wrong-domain'};
+  if (typeof parsed.measurement?.profile === 'string' && parsed.measurement.profile.startsWith('gst-pcm-v1'))
+    return {ok: false, reason: 'wrong-domain'};
+  if (parsed.qualityTrack != null) return {ok: false, reason: 'quality-isolation'};
+  if (!isPlainObject(expected)) return {ok: false, reason: 'request'};
+  if (expected.requestKey && expected.requestKey !== parsed.requestKey) return {ok: false, reason: 'request-key'};
+  if (expected.helperIdentity && expected.helperIdentity !== parsed.helperIdentity) return {ok: false, reason: 'helper'};
+  if (expected.filterDigest && expected.filterDigest !== parsed.filterDigest) return {ok: false, reason: 'filter-spec'};
+  if (expected.rangeHash && expected.rangeHash !== parsed.rangeHash) return {ok: false, reason: 'range'};
+  if (expected.sourceRate && expected.sourceRate !== parsed.sourceRate) return {ok: false, reason: 'rate'};
+  if (expected.outputRate && expected.outputRate !== parsed.outputRate) return {ok: false, reason: 'rate'};
+  if (expected.layout && JSON.stringify(expected.layout) !== JSON.stringify(parsed.layout)) return {ok: false, reason: 'layout'};
+  if (expected.boundaryPolicy && expected.boundaryPolicy !== parsed.boundaryPolicy) return {ok: false, reason: 'boundary'};
+  return {ok: true, cacheDomain: FILTER_DOMAIN};
+}
+
 function createTrustedLoudnessCache({dataDir, analysisStore, executable, fileSystem = fs,
   platform = process.platform, enabled = true} = {}) {
   const keyManager = createSealKeyManager({dataDir, fileSystem, platform});
@@ -417,12 +439,128 @@ function createTrustedLoudnessCache({dataDir, analysisStore, executable, fileSys
     }
   }
 
-  return {read, keyManager};
+  const filteredCacheFile = dataDir ? path.join(path.resolve(dataDir), 'filtered-pcm-v2-cache.json') : null;
+  const MAX_FILTERED_ENTRIES = 64;
+  const MAX_FILTERED_CACHE_BYTES = 8 * 1024 * 1024;
+  const MAX_FILTERED_ENTRY_BYTES = 2 * 1024 * 1024;
+
+  async function loadFilteredStore() {
+    if (!filteredCacheFile) return {version: 1, domain: FILTER_DOMAIN, entries: []};
+    try {
+      const raw = await fileSystem.readFile(filteredCacheFile, 'utf8');
+      if (Buffer.byteLength(raw, 'utf8') > MAX_FILTERED_CACHE_BYTES) return {version: 1, domain: FILTER_DOMAIN, entries: []};
+      const parsed = JSON.parse(raw);
+      if (!isPlainObject(parsed) || parsed.version !== 1 || parsed.domain !== FILTER_DOMAIN || !Array.isArray(parsed.entries))
+        return {version: 1, domain: FILTER_DOMAIN, entries: []};
+      return parsed;
+    } catch {
+      return {version: 1, domain: FILTER_DOMAIN, entries: []};
+    }
+  }
+
+  async function writeFiltered({requestKey, helperIdentity, filterDigest, rangeHash, sourceRate, outputRate,
+    layout, boundaryPolicy = 'zero-pad-subrange', measurement, checkpoints = null} = {}) {
+    if (process.env.STILL_FILTER_CACHE === '0' || !enabled || !filteredCacheFile || !HEX_64.test(requestKey || '') ||
+        !isPlainObject(measurement) || measurement.cacheDomain !== FILTER_DOMAIN ||
+        measurement.backSigned === true || measurement.qualityTrack != null) return false;
+    if (typeof measurement.measurement?.profile === 'string' && measurement.measurement.profile.startsWith('gst-pcm-v1'))
+      return false;
+    try {
+      const keyMaterial = await keyManager.loadOrCreate();
+      if (!keyMaterial) return false;
+      const body = {
+        cacheDomain: FILTER_DOMAIN,
+        requestKey,
+        helperIdentity,
+        filterDigest,
+        rangeHash,
+        sourceRate,
+        outputRate,
+        layout,
+        boundaryPolicy,
+        scope: measurement.scope ?? 'track',
+        silent: measurement.silent === true,
+        truePeak: measurement.truePeak,
+        effectiveTruePeak: measurement.effectiveTruePeak,
+        samplePeak: measurement.samplePeak,
+        boundaryPeakBound: measurement.boundaryPeakBound,
+        integratedLufs: measurement.integratedLufs ?? null,
+        checkpoints: Array.isArray(checkpoints) ? checkpoints : null
+      };
+      let resultJson = JSON.stringify(body);
+      if (Buffer.byteLength(resultJson, 'utf8') > MAX_FILTERED_ENTRY_BYTES) {
+        body.checkpoints = null;
+        resultJson = JSON.stringify(body);
+        if (Buffer.byteLength(resultJson, 'utf8') > MAX_FILTERED_ENTRY_BYTES) return false;
+      }
+      const payload = Buffer.from(`still-filtered-pcm-v2\0${resultJson}`, 'utf8');
+      const macHex = computeSealMac(keyMaterial.key, payload);
+      const store = await loadFilteredStore();
+      const filtered = store.entries.filter(item => isPlainObject(item) && item.requestKey !== requestKey);
+      filtered.push({requestKey, sealVersion: SEAL_VERSION, keyId: keyMaterial.keyId, macHex, resultJson});
+      while (filtered.length > MAX_FILTERED_ENTRIES) filtered.shift();
+      let serialized = JSON.stringify({version: 1, domain: FILTER_DOMAIN, entries: filtered}) + '\n';
+      while (filtered.length > 1 && Buffer.byteLength(serialized, 'utf8') > MAX_FILTERED_CACHE_BYTES) {
+        filtered.shift();
+        serialized = JSON.stringify({version: 1, domain: FILTER_DOMAIN, entries: filtered}) + '\n';
+      }
+      if (Buffer.byteLength(serialized, 'utf8') > MAX_FILTERED_CACHE_BYTES) return false;
+      const dir = path.dirname(filteredCacheFile);
+      await fileSystem.mkdir(dir, {recursive: true});
+      const temp = `${filteredCacheFile}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+      let handle;
+      try {
+        handle = await fileSystem.open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0), 0o600);
+        await handle.writeFile(serialized, 'utf8');
+        await handle.sync();
+        await handle.close();
+        handle = null;
+        await fileSystem.rename(temp, filteredCacheFile);
+      } finally {
+        await handle?.close().catch(() => {});
+        await fileSystem.unlink(temp).catch(() => {});
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function readFiltered({requestKey, profile, cacheDomain = FILTER_DOMAIN,
+    helperIdentity, filterDigest, rangeHash, sourceRate, outputRate, layout, boundaryPolicy = 'zero-pad-subrange'} = {}) {
+    if (process.env.STILL_FILTER_CACHE === '0' || !enabled || !filteredCacheFile || cacheDomain !== FILTER_DOMAIN ||
+        !HEX_64.test(requestKey || '')) return null;
+    if (typeof profile === 'string' && profile.startsWith('gst-pcm-v1')) return null;
+    try {
+      const keyMaterial = await keyManager.loadExisting();
+      if (!keyMaterial) return null;
+      const store = await loadFilteredStore();
+      const entry = store.entries.find(item => isPlainObject(item) && item.requestKey === requestKey);
+      if (!entry || entry.sealVersion !== SEAL_VERSION || entry.keyId !== keyMaterial.keyId ||
+          typeof entry.resultJson !== 'string' || typeof entry.macHex !== 'string') return null;
+      let parsed;
+      try { parsed = JSON.parse(entry.resultJson); } catch { return null; }
+      const verdict = validateFilteredSeal({
+        key: keyMaterial.key,
+        payload: Buffer.from(`still-filtered-pcm-v2\0${entry.resultJson}`, 'utf8'),
+        macHex: entry.macHex,
+        parsed,
+        expected: {requestKey, helperIdentity, filterDigest, rangeHash, sourceRate, outputRate, layout, boundaryPolicy}
+      });
+      if (!verdict.ok) return null;
+      return {measurement: parsed, checkpoints: Array.isArray(parsed.checkpoints) ? parsed.checkpoints : null,
+        source: 'filtered-cache', cacheDomain: FILTER_DOMAIN};
+    } catch {
+      return null;
+    }
+  }
+
+  return {read, readFiltered, writeFiltered, keyManager};
 }
 
 module.exports = {
   SEAL_VERSION, SEAL_ALGORITHM, KEY_FILE_NAME, KEY_FILE_VERSION, KEY_BYTES,
   deriveKeyId, createSealKeyManager, canonicalRequestObject, canonicalRequestJson,
-  buildSealPayload, computeSealMac, verifySealMac, validateSealedResult,
-  createTrustedLoudnessCache
+  buildSealPayload, computeSealMac, verifySealMac, validateSealedResult, validateFilteredSeal,
+  createTrustedLoudnessCache, FILTER_DOMAIN
 };

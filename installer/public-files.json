@@ -143,6 +143,12 @@
       "path": "src/main/ipc-handlers.js"
     },
     {
+      "path": "src/main/journal-store.js"
+    },
+    {
+      "path": "src/main/journal-store-worker.js"
+    },
+    {
       "path": "src/main/library-metadata.js"
     },
     {
@@ -188,6 +194,12 @@
       "path": "src/main/output-volume-store.js"
     },
     {
+      "path": "src/main/peq-import.js"
+    },
+    {
+      "path": "src/main/peq-presets.js"
+    },
+    {
       "path": "src/main/playback-boundary.js"
     },
     {
@@ -198,6 +210,9 @@
     },
     {
       "path": "src/main/playlist-m3u8.js"
+    },
+    {
+      "path": "src/main/pre-emphasis.js"
     },
     {
       "path": "src/main/preload.js"
@@ -243,6 +258,9 @@
     },
     {
       "path": "src/main/trusted-loudness-cache.js"
+    },
+    {
+      "path": "src/main/waveform-spine.js"
     },
     {
       "path": "src/main/window-placement.js"

@@ -8,11 +8,16 @@ const {emptySpectrum} = require('./empty-spectrum');
 const {qualityInput, emptyQuality} = require('./quality-query');
 const {createPlaybackCoordinator} = require('./playback-coordinator');
 const {createPlaybackContextService, canonicalPlaybackContextPath} = require('./playback-context');
-const {fields, isManualEditionId} = require('./edition-overrides');
+const {fields, isAssetId, isManualEditionId} = require('./edition-overrides');
 const {sanitizeAbLoopPayload, publicAbLoopResult} = require('./ab-loop');
-const RECOVERY_READ_CHANNELS = new Set(['app:bootstrap', 'app:window', 'app:openDataFolder', 'app:restoreInfo', 'app:exportDiagnostics',
+const pre = require('./pre-emphasis');
+const {createWaveformService} = require('./waveform-spine');
+const journalStoreApi = require('./journal-store');
+const {createPeqPresets} = require('./peq-presets');
+const {createPeqImport} = require('./peq-import');
+const RECOVERY_READ_CHANNELS = new Set(['journal:list', 'hifi:getWaveform', 'app:bootstrap', 'app:window', 'app:openDataFolder', 'app:restoreInfo', 'app:exportDiagnostics',
   'app:safeOwnedExitStatus', 'source:status', 'library:list', 'library:quality', 'settings:get', 'player:state', 'player:context', 'player:spectrum',
-  'queue:list', 'audio:outputs', 'audio:details', 'desktop:status', 'library:watchStatus', 'edition:listOverrides']);
+  'queue:list', 'audio:outputs', 'audio:details', 'audio:peqList', 'desktop:status', 'library:watchStatus', 'edition:listOverrides']);
 const READ_ONLY_MESSAGE = '安全退出尚未完成；当前仅保留只读状态与诊断，播放和更改操作已关闭。请查看诊断后再次退出。';
 function commandAvailability(channel, {fatal = false, shuttingDown = false, readOnly = false} = {}, {payload, canRequestSafeOwnedExit} = {}) {
   if (fatal || shuttingDown) return {ok: false, error: '应用正在安全退出，命令已关闭。'};
@@ -273,6 +278,7 @@ function playbackLocation(track, withMetadata = false) {
     for (const field of ['sampleRate', 'bitsPerSample', 'channels']) {
       if (Number.isInteger(track[field]) && track[field] > 0) location[field] = track[field];
     }
+    if (track.preEmphasis && typeof track.preEmphasis === 'object') location.preEmphasis = track.preEmphasis;
   }
   return location;
 }
@@ -351,22 +357,50 @@ async function resolveHifiAlbum(library, track, {libraryView} = {}) {
 
 function createHandlers({library, localEngine, lyrics, settings, dialog, shell, dataDir, emit = () => {}, window, version, getRestoreInfo, getLibrarySnapshot, getLibraryTracks, findLibraryTrackByLocation, getPlayerTracks, getQueueTracks, getLibraryPlaylist, libraryReturnsDeltas = false, onSettingsChanged, coordinator, getBackendInfo, retryBackend, prepareLibraryPaths, persistUIState = true, getRuntimeState = () => ({}), getSafeOwnedExitTarget, canRequestSafeOwnedExit, requestSafeOwnedExit,
   libraryView, resumeBookmark, libraryWatcher, libraryRelocate, runEditionEdit = action => action(), exportDiagnostics, observeDiagnosticPlayer, observeDiagnosticSources, getLyricsTrack, decorateLibrarySnapshot = value => value, decorateTrack, decorateLibraryTrack = decorateTrack, readSpectrum, spectrumSupported = false, hifiAnalysis, analysisStore, abxPreview,
+  waveformService, waveformRuntime, smokeMode = false,
   abxAlignmentEnabled = true, stftEnabled = true, reportExportEnabled = true,
-  trustedLoudnessCacheEnabled = true, dspGaplessEnabled = true, abLoopEnabled = true, showSaveDialog}) {
+  trustedLoudnessCacheEnabled = true, dspGaplessEnabled = true, abLoopEnabled = true, showSaveDialog, journalStore,
+  deemphasisEnabled = process.env.STILL_DEEMPHASIS !== '0', peqEnabled = process.env.STILL_PEQ !== '0'}) {
   const localPlayback = localEngine || {};
   const playback = coordinator || createPlaybackCoordinator({engines: {local: localPlayback}});
   const withNormalOutput = action => playback.withNormalOutput ? playback.withNormalOutput(action) : action();
   const chosenMedia = new Map();
   const mediaReader = createMediaFileReader();
+  const peqPresets = localPlayback.peqStore || createPeqPresets({dataDir: dataDir || require('node:os').tmpdir(), persist: Boolean(persistUIState && dataDir)});
+  const peqImport = createPeqImport({dialog, window, peqPresets});
   const hifiReads = new Map();
   const revision = () => library?.getSnapshotState?.()?.revision;
   let hifiSuspended = false;
-  function hifiAllowed() {
-    const state = getRuntimeState(), status = library?.getStatus?.();
-    return !hifiSuspended && !state.shuttingDown && !state.shutdown && !state.fatal && !state.readOnly &&
+  function unrestricted(state = getRuntimeState()) {
+    const status = library?.getStatus?.();
+    return !state.shuttingDown && !state.shutdown && !state.fatal && !state.readOnly &&
       !state.smoke && !state.smokeMode && !state.recovery && !state.recovered && !status?.readOnly && !status?.recovered;
   }
+  const hifiAllowed = () => !hifiSuspended && unrestricted();
+  let startingAbx = 0;
+  function waveformAllowed() {
+    const state = getRuntimeState();
+    return !smokeMode && persistUIState && !hifiSuspended && unrestricted(state) && !state.restricted && !state.closing &&
+      !state.closed && !startingAbx && ['idle', 'finished', 'failed'].includes(abxPreview?.state?.()?.status ?? 'idle');
+  }
+  const waveform = waveformService || createWaveformService({...waveformRuntime, analysisStore, allowed: waveformAllowed,
+    async resolveTrack(id) {
+      const track = await library.getTrack(id);
+      if (!track || track.editionOrphan) throw new Error('Track unavailable');
+      return {...track, resolveSegment: () => library.resolveGStreamerLocation(checkedLocation(track, id))};
+    }});
+  function waveformRestricted() {
+    return Object.assign(new Error('当前模式不允许生成或取消波形。'), {code: 'ERR_WAVEFORM_RESTRICTED'});
+  }
   const reportAllowed = () => reportExportEnabled && persistUIState && hifiAllowed();
+  function journalWriteAllowed() {
+    const state = getRuntimeState();
+    return journalStoreApi.journalEnabled() && persistUIState && unrestricted(state) && !state.restricted && !state.closing && !state.closed;
+  }
+  const journal = journalStore || (typeof dataDir === 'string' && dataDir ? journalStoreApi.createJournalStore({
+    dataDir, persistUIState, getRestricted: () => !journalWriteAllowed(),
+    showSaveDialog: showSaveDialog ?? (options => dialog?.showSaveDialog?.(window?.(), options))
+  }) : null);
   function requireHifi() {
     if (!hifiAllowed()) throw Object.assign(new Error('当前模式已停用音频分析与盲听。'), {code: 'ERR_HIFI_UNAVAILABLE'});
   }
@@ -395,6 +429,8 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
   }
   function cancelHifi({libraryOnly = false, suspend = false} = {}) {
     if (suspend) hifiSuspended = true;
+    if (libraryOnly && waveform.invalidate) waveform.invalidate();
+    else waveform.cancel();
     reports.revoke(libraryOnly);
     for (const job of hifiReads.values()) if (!libraryOnly || job.libraryDependent) {
       job.controller.abort();
@@ -593,7 +629,7 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
   const libraryMutationResult = raw => {
     if (raw == null) return raw;
     // Runtime onDelta already applied and broadcast the committed mutation once.
-    if (raw?.kind === 'library-delta') return {...raw, tracks: raw.tracks.map(decorateLibraryTrack)};
+    if (raw?.kind === 'library-delta') return decorateLibraryTrack ? {...raw, tracks: raw.tracks.map(decorateLibraryTrack)} : raw;
     const value = decorateLibrarySnapshot(raw); emit('library', value); return value;
   };
   const mutateLibrary = fn => async payload => libraryMutationResult(await fn(payload));
@@ -677,6 +713,117 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     }
     return finalizeLibraryImport('files', await library.importFiles(regularFiles, options));
   }
+  async function journalTracks() {
+    try {
+      if (typeof getLibraryTracks === 'function') {
+        const value = await getLibraryTracks();
+        if (Array.isArray(value)) return value;
+      }
+      if (typeof library?.list === 'function') {
+        const listed = await library.list();
+        if (Array.isArray(listed?.tracks)) return listed.tracks;
+      }
+    } catch {return [];}
+    return [];
+  }
+  function journalText(value) {
+    return typeof value === 'string' ? value.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 500) : '';
+  }
+  function journalHint(track) {
+    const short = journalText(track?.editionShortLabel);
+    if (short) return short;
+    const display = track?.editionDisplay;
+    if (!display || typeof display !== 'object') return null;
+    const parts = ['label', 'country', 'catalogNumber'].map(key => journalText(display[key])).filter(Boolean);
+    return parts.length ? parts.join(' · ').slice(0, 200) : null;
+  }
+  function orderedAssets(tracks) {
+    const ids = [];
+    const seen = new Set();
+    for (const track of [...tracks].sort((a, b) => (a.discNumber || 1) - (b.discNumber || 1) || (a.trackNumber || 0) - (b.trackNumber || 0) || String(a.id || '').localeCompare(String(b.id || '')))) {
+      if (!isAssetId(track?.assetId) || seen.has(track.assetId)) continue;
+      seen.add(track.assetId);
+      ids.push(track.assetId);
+    }
+    return ids;
+  }
+  function editionMembers(tracks, editionKey) {
+    return tracks.filter(track => track?.editionKey === editionKey && !track.editionOrphan && track.editionAmbiguous !== true && track.valid !== false && track.supported !== false && isAssetId(track.assetId));
+  }
+  function requireJournalWrite() {
+    if (!journal || !journalWriteAllowed()) throw journalStoreApi.journalFailure('ERR_JOURNAL_UNAVAILABLE');
+  }
+  async function journalList(p) {
+    const input = journalStoreApi.acceptJournalFields(p, [], ['assetId', 'editionKey', 'orphanedOnly', 'cursor', 'limit']);
+    if (input.assetId != null && !isAssetId(input.assetId)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    if (input.editionKey != null && !journalStoreApi.isEditionKey(input.editionKey)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    if (input.orphanedOnly != null && typeof input.orphanedOnly !== 'boolean') throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    if (input.cursor != null && (typeof input.cursor !== 'string' || !input.cursor || input.cursor.length > 512)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    if (input.limit != null && (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 100)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    const tracks = await journalTracks();
+    const liveAssetIds = orderedAssets(tracks);
+    const query = {liveAssetIds, orphanedOnly: input.orphanedOnly === true};
+    if (Object.hasOwn(input, 'cursor')) query.cursor = input.cursor;
+    if (Object.hasOwn(input, 'limit')) query.limit = input.limit;
+    if (input.assetId) query.assetId = input.assetId;
+    if (input.editionKey) query.anyAssetIds = orderedAssets(editionMembers(tracks, input.editionKey));
+    if (!journal) return {items: [], nextCursor: null, total: 0, available: true, readOnly: true, enabled: journalStoreApi.journalEnabled()};
+    return journal.list(query);
+  }
+  async function journalSave(p) {
+    requireJournalWrite();
+    const input = journalStoreApi.acceptJournalFields(p, ['targetKind', 'body'], ['entryId', 'expectedRevision', 'assetId', 'editionKey', 'capturePlayback']);
+    if (!['track', 'edition'].includes(input.targetKind)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    if (input.capturePlayback != null && typeof input.capturePlayback !== 'boolean') throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    if (input.assetId != null && !isAssetId(input.assetId)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    if (input.editionKey != null && !journalStoreApi.isEditionKey(input.editionKey)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    const body = journalStoreApi.validateJournalBody(input.body);
+    const tracks = await journalTracks();
+    const liveAssetIds = orderedAssets(tracks);
+    if (input.entryId) {
+      if (!journalStoreApi.isEntryId(input.entryId) || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+      return journal.save({entryId: input.entryId, expectedRevision: input.expectedRevision, targetKind: input.targetKind, body, liveAssetIds});
+    }
+    let assetIds, titleSnapshot, artistSnapshot, albumSnapshot, editionHint, editionKey;
+    if (input.targetKind === 'track') {
+      const track = tracks.find(item => item.assetId === input.assetId);
+      if (!track) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+      assetIds = [track.assetId];
+      titleSnapshot = journalText(track.title);
+      artistSnapshot = journalText(track.artist);
+      albumSnapshot = journalText(track.album);
+      editionHint = journalHint(track);
+    } else {
+      editionKey = input.editionKey;
+      const members = editionMembers(tracks, editionKey);
+      assetIds = orderedAssets(members);
+      if (assetIds.length > journalStoreApi.MAX_JOURNAL_EDITION_ASSETS) throw journalStoreApi.journalFailure('ERR_JOURNAL_LIMIT');
+      if (!assetIds.length) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+      titleSnapshot = journalText(members.find(item => journalText(item.album))?.album) || journalText(members[0]?.title);
+      artistSnapshot = journalText(members.find(item => journalText(item.albumArtist))?.albumArtist) || journalText(members.find(item => journalText(item.artist))?.artist);
+      albumSnapshot = titleSnapshot;
+      editionHint = members.map(journalHint).find(Boolean) || null;
+    }
+    let playbackSnapshot = null;
+    if (input.capturePlayback === true) {
+      let state = null;
+      try {state = await player();} catch {state = null;}
+      playbackSnapshot = journalStoreApi.provePlaybackSnapshot(state, {targetKind: input.targetKind, assetIds, editionKey});
+    }
+    return journal.save({targetKind: input.targetKind, assetIds, titleSnapshot, artistSnapshot, albumSnapshot, editionHint, body, playbackSnapshot, liveAssetIds});
+  }
+  async function journalDelete(p) {
+    requireJournalWrite();
+    const input = journalStoreApi.acceptJournalFields(p, ['entryId', 'expectedRevision']);
+    return journal.delete(input);
+  }
+  async function journalExport(p) {
+    requireJournalWrite();
+    const input = journalStoreApi.acceptJournalFields(p, ['format', 'scope'], ['entryId']);
+    const tracks = await journalTracks();
+    const choose = showSaveDialog ?? (options => dialog.showSaveDialog(window?.(), options));
+    return journal.exportJournal(input, {chooser: choose, liveAssetIds: orderedAssets(tracks)});
+  }
   const h = {
     'app:safeOwnedExitStatus': async p => {
       validateSafeOwnedExitPayload(p);
@@ -702,6 +849,9 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
           trustedLoudnessCacheEnabled: Boolean(trustedLoudnessCacheEnabled),
           dspGaplessEnabled: Boolean(dspGaplessEnabled),
           abLoopEnabled: Boolean(abLoopEnabled),
+          journalEnabled: journalStoreApi.journalEnabled(),
+          deemphasisEnabled: Boolean(deemphasisEnabled),
+          peqEnabled: Boolean(peqEnabled),
           spectrum: spectrumSupported === true},
         safeOwnedExit: {label: '安全退出遗留后台', ...await h['app:safeOwnedExitStatus']({})}, version};
     },
@@ -732,6 +882,15 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       needLibraryWrite();
       return runEditionEdit(guard => library.updateOverride(p, guard));
     }),
+    'library:setPreEmphasisOverride': async p => {
+      const allowed = () => {
+        const state = getRuntimeState();
+        return persistUIState && pre.enabled() && unrestricted(state) && !state.restricted && !state.closing && !state.closed;
+      };
+      if (!allowed()) throw pre.conflict();
+      const result = await library.setPreEmphasisOverride(pre.validateInput(p), allowed);
+      return {...result, library: libraryMutationResult(result.library)};
+    },
     'library:relocatePreview': (p, caller) => {
       needLibraryWrite();
       return libraryRelocate.preview(p, caller);
@@ -861,21 +1020,35 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       if (Object.hasOwn(p, 'selectionToken')) {
         const value = key => Object.getOwnPropertyDescriptor(p, key)?.value;
         const selectionToken = value('selectionToken'), index = value('itemIndex'), generation = value('generation');
-        if (Reflect.ownKeys(p).some(key => !['source', 'selectionToken', 'itemIndex', 'generation'].includes(key)) ||
+        const override = Object.hasOwn(p, 'filterPolicyOverride') ? value('filterPolicyOverride') : undefined;
+        if (Reflect.ownKeys(p).some(key => !['source', 'selectionToken', 'itemIndex', 'generation', 'filterPolicyOverride'].includes(key)) ||
             typeof selectionToken !== 'string' || !/^local-select:[a-f0-9]{64}$/.test(selectionToken) ||
-            !Number.isInteger(index) || index < 0 || index >= 500 || !Number.isSafeInteger(generation) || generation < 0) {
+            !Number.isInteger(index) || index < 0 || index >= 500 || !Number.isSafeInteger(generation) || generation < 0 ||
+            (override !== undefined && override !== 'bypass-once' && override !== 'same-rate-once')) {
           throw new Error('当前播放列表选择参数无效。');
         }
-        return playback.commandForCurrentSource('local', generation, 'selectPlaybackContext', {selectionToken, index});
+        try {
+          return await playback.commandForCurrentSource('local', generation, 'selectPlaybackContext',
+            {selectionToken, index, ...(override ? {filterPolicyOverride: override} : {})});
+        } catch (error) {
+          if (error?.code === 'ERR_PCM_COMBINATION_UNVERIFIED') {
+            const latest = typeof playback.currentGeneration === 'function' ? playback.currentGeneration() : null;
+            if (Number.isSafeInteger(latest) && latest >= 0) error.generation = latest;
+          }
+          throw error;
+        }
       }
       if (Object.hasOwn(p, 'album') || Object.hasOwn(p, 'collection')) throw new Error('本地播放不支持集合上下文参数。');
       let skippedCount = 0;
       return playback.play({source, prepare: async context => {
       const selected = string(p.trackId);
+      const override = Object.hasOwn(p, 'filterPolicyOverride') ? p.filterPolicyOverride : undefined;
+      if (override !== undefined && override !== 'bypass-once' && override !== 'same-rate-once')
+        throw new TypeError('单次滤波策略无效。');
       if (Object.hasOwn(p, 'libraryOrder')) {
         const prepared = await prepareIndexedPlayback(p, context, selected);
         skippedCount = prepared.skippedCount;
-        return prepared;
+        return {...prepared, ...(override ? {filterPolicyOverride: override} : {})};
       }
       let order = p.trackIds;
       let playlistName;
@@ -900,7 +1073,8 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
         try { playable.push(playbackLocation(track, Boolean(localEngine))); }
         catch { skippedCount++; }
       }
-      return {locations: playable, startIndex, ...(localEngine && playlistName ? {playlistName} : {})};
+      return {locations: playable, startIndex, ...(localEngine && playlistName ? {playlistName} : {}),
+        ...(override ? {filterPolicyOverride: override} : {})};
       }}).then(value => ({...value, skippedCount}));
     }),
     'player:context': async p => {
@@ -968,11 +1142,13 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       emit('player', await player()); return result;
     }),
     'audio:preferences': p => withNormalOutput(async () => {
-      const {rateRule, loudness, dsdMode, confirmFullScaleDsd, volumeLimit} = hifiInput(p, [],
-        ['rateRule', 'loudness', 'dsdMode', 'confirmFullScaleDsd', 'volumeLimit']);
-      if ([rateRule, loudness, dsdMode, volumeLimit].filter(value => value !== undefined).length !== 1 ||
+      const {rateRule, loudness, dsdMode, confirmFullScaleDsd, volumeLimit, deemphasisPolicy} = hifiInput(p, [],
+        ['rateRule', 'loudness', 'dsdMode', 'confirmFullScaleDsd', 'volumeLimit', 'deemphasisPolicy']);
+      if ([rateRule, loudness, dsdMode, volumeLimit, deemphasisPolicy].filter(value => value !== undefined).length !== 1 ||
           (Object.hasOwn(p, 'confirmFullScaleDsd') && (typeof confirmFullScaleDsd !== 'boolean' || dsdMode === undefined)))
         throw new TypeError('每次保存一项音频设置。');
+      if (deemphasisPolicy !== undefined && deemphasisPolicy !== 'detect-only' && deemphasisPolicy !== 'confirmed-apply')
+        throw new TypeError('去加重策略无效。');
       if (volumeLimit !== undefined) {
         const rule = hifiInput(volumeLimit, ['deviceId', 'limit'], ['outputRevision']);
         string(rule.deviceId, 'output ID');
@@ -993,7 +1169,7 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
             ![value.targetLufs, value.truePeakDbtp].every(Number.isFinite)) throw new TypeError('响度设置无效。');
       }
       if (dsdMode !== undefined && !['off', 'dop', 'asio-native'].includes(dsdMode)) throw new TypeError('DSD 路线无效。');
-      const result = await localPlayback.setAudioPreferences({rateRule, loudness, dsdMode, confirmFullScaleDsd, volumeLimit});
+      const result = await localPlayback.setAudioPreferences({rateRule, loudness, dsdMode, confirmFullScaleDsd, volumeLimit, deemphasisPolicy});
       emit('player', await player()); return result;
     }),
     'audio:precisionPolicy': p => withNormalOutput(async () => {
@@ -1002,6 +1178,24 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       emit('player', await player());
       return result;
     }),
+    'hifi:getWaveform': p => {
+      hifiInput(p, ['trackId'], ['requestCompute']);
+      const trackId = string(p.trackId, 'track ID');
+      const requestCompute = Object.hasOwn(p, 'requestCompute') ? p.requestCompute : false;
+      if (typeof requestCompute !== 'boolean') throw new TypeError('波形请求参数无效。');
+      const memoryOnly = !waveformAllowed();
+      if (memoryOnly) {
+        waveform.cancel();
+        if (requestCompute) throw waveformRestricted();
+      }
+      return waveform.get({trackId, requestCompute, memoryOnly});
+    },
+    'hifi:cancelWaveform': p => {
+      hifiInput(p, [], ['requestId']);
+      const requestId = Object.hasOwn(p, 'requestId') ? string(p.requestId, 'request ID') : undefined;
+      if (!waveformAllowed()) throw waveformRestricted();
+      return waveform.cancel(requestId);
+    },
     'hifi:choose': async p => {
       hifiInput(p, []);
       const analysis = needAnalysis();
@@ -1108,9 +1302,13 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       const resolve = input => toolSegment(input).catch(() => {
         throw Object.assign(new Error('盲听样本不可用，请重新选择。'), {code: 'ABX_INVALID_INPUT'});
       });
-      const left = await resolve(a), right = await resolve(b);
-      requireHifi();
-      return abx.start({a: left, b: right, range: {startFrame, endFrame}, trials, levelMatch, maxOffsetFrames: abxAlignmentEnabled ? limit : 0});
+      waveform.cancel();
+      startingAbx++;
+      try {
+        const left = await resolve(a), right = await resolve(b);
+        requireHifi();
+        return await abx.start({a: left, b: right, range: {startFrame, endFrame}, trials, levelMatch, maxOffsetFrames: abxAlignmentEnabled ? limit : 0});
+      } finally {startingAbx--;}
     },
     'hifi:abxPreview': p => needAbx().preview(abxTrial(p, 'preview')),
     'hifi:abxAnswer': p => needAbx().answer(abxTrial(p, 'answer')),
@@ -1118,6 +1316,37 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     'hifi:abxFinish': p => needAbx().finish(hifiUuid(hifiInput(p, ['sessionId']).sessionId)),
     'hifi:abxCancel': p => needAbx().cancel(hifiUuid(hifiInput(p, ['sessionId']).sessionId)),
     'audio:details': () => localPlayback.audioDetails(),
+    'audio:peqList': async p => {
+      if (Reflect.ownKeys(record(p ?? {})).length) throw new TypeError('PEQ 列表不接受参数。');
+      if (!peqEnabled) {
+        return {enabled: false, selectedDeviceId: null, selectedDeviceWasapi: false, presets: [], bindings: {}, activeBinding: null};
+      }
+      await peqPresets.load();
+      if (typeof localPlayback.peqList === 'function') return localPlayback.peqList();
+      return peqPresets.list();
+    },
+    'audio:peqSave': async p => {
+      if (!peqEnabled || !unrestricted() || !persistUIState) throw Object.assign(new Error('当前模式不允许保存 PEQ。'), {code: 'ERR_PEQ_INVALID'});
+      const action = p?.action;
+      if (!['save-preset', 'delete-preset', 'bind-device'].includes(action))
+        throw Object.assign(new Error('PEQ 保存动作无效。'), {code: 'ERR_PEQ_INVALID'});
+      await peqPresets.load();
+      if (typeof localPlayback.peqSave === 'function') return localPlayback.peqSave(p);
+      if (action === 'save-preset') return peqPresets.savePreset(p.preset || p);
+      if (action === 'delete-preset') return peqPresets.deletePreset(p.presetId);
+      return peqPresets.bindDevice(p);
+    },
+    'audio:peqImportFile': async p => {
+      if (!peqEnabled || !unrestricted() || !persistUIState) throw Object.assign(new Error('当前模式不允许导入 PEQ。'), {code: 'ERR_PEQ_IMPORT'});
+      const action = p?.action;
+      if (action === 'preview') return peqImport.preview();
+      if (action === 'confirm') {
+        const result = await peqImport.confirm(p.previewToken, p.name);
+        if (typeof localPlayback.peqList === 'function') result.list = await localPlayback.peqList();
+        return result;
+      }
+      throw Object.assign(new Error('PEQ 导入动作无效。'), {code: 'ERR_PEQ_IMPORT'});
+    },
     'settings:get': () => settings.get(),
     'settings:update': async p => { const value = await settings.update(record(p.patch)); onSettingsChanged?.(value); emit('settings', value); return value; },
     'lyrics:resolve': p => lyrics.resolve({trackId: string(p.trackId), force: p.force === true}),
@@ -1130,6 +1359,10 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     'lyrics:bind': p => lyrics.bind({trackId: string(p.trackId), candidate: record(p.candidate)}),
     'lyrics:offset': p => lyrics.setOffset({trackId: string(p.trackId), offsetMs: numeric(p.offsetMs, -600000, 600000, 'lyrics offset')}),
     'lyrics:unbind': p => lyrics.unbind({trackId: string(p.trackId)}),
+    'journal:list': async p => journalList(p),
+    'journal:save': async p => journalSave(p),
+    'journal:delete': async p => journalDelete(p),
+    'journal:export': async p => journalExport(p),
     'lyrics:import': async p => {
       const trackId = string(p.trackId);
       if (!await (getLyricsTrack || (id => library.getTrack(id)))(trackId)) throw new Error('Track not found');
@@ -1154,23 +1387,29 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
   for (const [channel, handler] of Object.entries(h)) h[channel] = (payload, caller) => {
     const allowed = commandAvailability(channel, getRuntimeState(), {payload, canRequestSafeOwnedExit});
     if (!allowed.ok) {reports.revoke(); throw new Error(allowed.error);}
-    if (channel.startsWith('hifi:') && !['hifi:cancelAnalysis', 'hifi:exportReport'].includes(channel)) requireHifi();
+    if (channel.startsWith('hifi:') && !['hifi:cancelAnalysis', 'hifi:exportReport', 'hifi:getWaveform'].includes(channel)) requireHifi();
     if (channel.startsWith('hifi:abx')) {
       const value = handler(payload, caller);
       return value?.then ? value.then(publicAbx) : publicAbx(value);
     }
     return handler(payload, caller);
   };
-  Object.defineProperties(h, {closePlaybackContext: {value: () => {cancelHifi(); return playbackContext.close();}},
+  Object.defineProperties(h, {closePlaybackContext: {value: () => {cancelHifi(); return Promise.all([playbackContext.close(), journal?.close()]);}},
+    journalStore: {value: journal},
     invalidatePlaybackContext: {value: () => playbackContext.invalidate()}, readRuntimeStatus: {value: readRuntimeStatus},
-    reportService: {value: reports}, cancelHifi: {value: cancelHifi}});
+    reportService: {value: reports}, cancelHifi: {value: cancelHifi}, waveformService: {value: waveform}});
   return h;
 }
 async function invokeSafely(handler, payload, caller) {
   try { return {ok: true, value: await handler(record(payload ?? {}), caller)}; }
   catch (error) {
     const code = typeof error?.code === 'string' && /^[A-Z0-9_:-]{1,64}$/i.test(error.code) ? error.code : '';
-    return {ok: false, error: error instanceof Error ? error.message : String(error), ...(code ? {code} : {})};
+    const choices = Array.isArray(error?.choices) ? error.choices.filter(item => item && typeof item.id === 'string' && typeof item.label === 'string')
+      .map(item => ({id: item.id, label: item.label, ...(typeof item.detail === 'string' ? {detail: item.detail} : {})})) : null;
+    return {ok: false, error: error instanceof Error ? error.message : String(error), ...(code ? {code} : {}),
+      ...(choices?.length ? {choices} : {}),
+      ...(code === 'ERR_PCM_COMBINATION_UNVERIFIED' && Number.isSafeInteger(error?.generation) && error.generation >= 0
+        ? {generation: error.generation} : {})};
   }
 }
 

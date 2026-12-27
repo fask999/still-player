@@ -72,11 +72,18 @@ function parseCue(text) {
     } else if (command === 'TRACK') {
       const match = /^\s*TRACK\s+(\d{1,2})\s+AUDIO\s*$/iu.exec(line), number = match && Number(match[1]);
       if (!currentReference || !number || number <= lastTrack) throw invalid('CUE requires ordered unique AUDIO tracks after FILE.');
-      currentTrack = {number, reference: currentReference, metadata: {}, lastIndex: -1};
+      currentTrack = {number, reference: currentReference, metadata: {}, lastIndex: -1, preEmphasis: false};
       tracks.push(currentTrack);
       lastTrack = number;
       hasTracks = true;
       if (tracks.length > CUE_LIMITS.maxTracks) throw invalid('CUE has too many tracks.');
+    } else if (command === 'FLAGS') {
+      if (!currentTrack) continue;
+      const tokens = (value || '').trim().toUpperCase().split(/\s+/u);
+      if (tokens.some(token => !['DCP', '4CH', 'PRE', 'SCMS'].includes(token))) {
+        currentTrack.flagsWarning = 'unknown-flag';
+        currentTrack.preEmphasis = false;
+      } else if (!currentTrack.flagsWarning && tokens.includes('PRE')) currentTrack.preEmphasis = true;
     } else if (command === 'INDEX') {
       const match = /^(\d{2})\s+(\d+:\d{2}:\d{2})$/u.exec(value || '');
       if (!currentTrack || !match || Number(match[1]) <= currentTrack.lastIndex) throw invalid('CUE INDEX entries must be ordered and belong to an AUDIO TRACK.');
@@ -84,6 +91,7 @@ function parseCue(text) {
       if (frames < (lastFrameByReference.get(currentReference) ?? 0)) throw invalid('CUE INDEX times must be ordered within each FILE.');
       currentTrack.lastIndex = index;
       lastFrameByReference.set(currentReference, frames);
+      if (index === 0) currentTrack.pregapFrame = frames;
       if (index === 1) currentTrack.startFrame = frames;
     } else if (command === 'TITLE' || command === 'PERFORMER' || command === 'REM') {
       const target = currentTrack?.metadata || (!hasTracks ? album : null);
@@ -103,7 +111,17 @@ function parseCue(text) {
   }
   if (!references.length || !tracks.length) throw invalid('CUE has no supported FILE/AUDIO TRACK entries.');
   if (tracks.some(track => track.startFrame === undefined)) throw invalid('Every CUE AUDIO TRACK requires INDEX 01.');
+  const previous = new Map();
+  for (const track of tracks) {
+    const before = previous.get(track.reference);
+    if (before && mixedPregap(before, track)) before.preEmphasisBoundaryAmbiguous = true;
+    previous.set(track.reference, track);
+  }
   return {references, trackCount: tracks.length, album, tracks};
+}
+
+function mixedPregap(before, next) {
+  return next.pregapFrame < next.startFrame && before.preEmphasis !== next.preEmphasis;
 }
 
 function cueTracks(parsed, resolveReference) {
@@ -111,10 +129,13 @@ function cueTracks(parsed, resolveReference) {
   for (let index = parsed.tracks.length - 1; index >= 0; index--) {
     const {number, reference, startFrame, metadata} = parsed.tracks[index];
     const file = resolveReference(reference), key = normalized(file);
-    const stopFrame = nextStarts.get(key);
+    const next = nextStarts.get(key), stopFrame = next?.startFrame;
     if (stopFrame !== undefined && stopFrame <= startFrame) throw invalid('CUE INDEX 01 must increase between tracks in the same audio file.');
-    nextStarts.set(key, startFrame);
-    tracks.push({number, path: file, startNs: frameTime(startFrame), stopNs: stopFrame === undefined ? -1 : frameTime(stopFrame), metadata});
+    const track = parsed.tracks[index];
+    nextStarts.set(key, track);
+    tracks.push({number, path: file, startNs: frameTime(startFrame), stopNs: stopFrame === undefined ? -1 : frameTime(stopFrame), metadata,
+      preEmphasis: track.preEmphasis, preEmphasisBoundaryAmbiguous: Boolean(next && mixedPregap(track, next)),
+      ...(track.flagsWarning ? {flagsWarning: track.flagsWarning} : {})});
   }
   return tracks.reverse();
 }

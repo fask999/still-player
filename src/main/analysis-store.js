@@ -3,6 +3,7 @@
 const path = require('node:path');
 const {Worker} = require('node:worker_threads');
 const {digest, canonicalRangeHash, canonicalProfileHash} = require('./hifi-analysis');
+const {validateWaveformPayload} = require('./waveform-spine');
 const {qualityInput, emptyQuality} = require('./quality-query');
 
 const DEFAULT_TRUSTED_READ_TIMEOUT_MS = 500;
@@ -17,11 +18,12 @@ function projection(track, position) {
     identityHash: track._sourceIdentity ? hash(track._sourceIdentity) : '', rangeHash: rangeHash(track._analysisRange || {})};
 }
 
-function createAnalysisStore({dataDir, persistUIState = true, sealEnabled = true,
+function createAnalysisStore({dataDir, persistUIState = true, sealEnabled = true, maxBudgetBytes,
   trustedReadTimeoutMs = DEFAULT_TRUSTED_READ_TIMEOUT_MS, record = () => {}} = {}) {
   let worker, sequence = 0, closed = false, done = Promise.resolve(), latestConfirmedRevision = null;
   let disabled = !persistUIState || process.env.STILL_SMOKE_TEST === '1';
   const sealing = Boolean(sealEnabled);
+  let waveformReady = false;
   const pending = new Map();
   function clearPendingTimer(entry) {
     if (entry?.timer) {clearTimeout(entry.timer); entry.timer = null;}
@@ -39,7 +41,8 @@ function createAnalysisStore({dataDir, persistUIState = true, sealEnabled = true
     worker = new Worker(require.resolve('./analysis-store-worker'), {
       workerData: {file: path.join(dataDir, 'analysis.sqlite'), dataDir, sealEnabled: sealing}
     });
-    worker.on('message', ({id, result, error, fatal}) => {
+    worker.on('message', ({id, result, error, fatal, waveformValid}) => {
+      if (typeof waveformValid === 'boolean') waveformReady = waveformValid;
       if (error && fatal !== false && error !== 'ERR_ANALYSIS_WORKER_OP') return disable(error);
       const entry = pending.get(id);
       if (!entry) return;
@@ -122,6 +125,22 @@ function createAnalysisStore({dataDir, persistUIState = true, sealEnabled = true
       } catch {
         return null;
       }
+    },
+    waveformAvailable: () => waveformReady && !disabled && !closed && pending.size < 64,
+    async waveformGet(query) {
+      if (pending.size >= 64 || process.env.STILL_WAVEFORM_SPINE === '0') return null;
+      const row = await send('waveformGet', typeof query === 'string' ? {cacheKey: query} : query);
+      if (!row) return null;
+      row.data = Buffer.from(row.data);
+      return validateWaveformPayload(row) ? row : null;
+    },
+    async waveformPut(row, {signal, maxBudgetBytes: budget = maxBudgetBytes} = {}) {
+      if (pending.size >= 64 || signal?.aborted || process.env.STILL_WAVEFORM_SPINE === '0' || !validateWaveformPayload(row)) return null;
+      const cancelled = new Int32Array(new SharedArrayBuffer(4));
+      const abort = () => Atomics.store(cancelled, 0, 1);
+      signal?.addEventListener('abort', abort, {once: true});
+      try {return await send('waveformPut', {row, maxBudgetBytes: budget, cancelled});}
+      finally {signal?.removeEventListener('abort', abort);}
     },
     confirmedRevision: () => latestConfirmedRevision,
     async history(kind, id, resolveCurrent) {

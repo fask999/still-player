@@ -2,6 +2,7 @@
 #define STILL_PCM_PROCESSING_H
 
 #include <gst/gst.h>
+#include "still-pcm-filter.h"
 
 typedef enum {
     STILL_PCM_LOUDNESS_OFF,
@@ -17,6 +18,16 @@ typedef struct {
     gdouble gain;
     gdouble ceiling_dbtp;
     gdouble measured_dbtp;
+    gboolean filter_plan;
+    gboolean silent_peak;
+    gboolean has_deemphasis;
+    gchar *deemphasis_id;
+    gchar *peq_spec;
+    gchar *plan_digest;
+    gdouble preamp_db;
+    StillPcmBiquad deemphasis;
+    StillPcmBiquad peq[STILL_PCM_FILTER_MAX_BANDS];
+    gint peq_count;
 } StillPcmPlan;
 
 typedef struct {
@@ -37,6 +48,10 @@ typedef struct {
     gboolean src_applied;
     gboolean gain_applied;
     gboolean endpoint_verified;
+    gboolean deemphasis_applied;
+    gboolean peq_applied;
+    gboolean peak_guard_active;
+    guint64 warmup_dropped_frames;
 } StillPcmStats;
 
 typedef struct StillPcmProcessing StillPcmProcessing;
@@ -66,6 +81,8 @@ void still_pcm_processing_set_source_valid_bits(StillPcmProcessing *processing, 
  * Only the matching downstream TIME segment may pass audible samples.
  * Activation by another segment requires a new matching plan/evidence. */
 void still_pcm_processing_expect_range(StillPcmProcessing *processing, gint64 start_ns, gint64 stop_ns);
+/* Same-rate Plan v2 only. Wire is the decoded ASCII checkpoint, not a second base64 layer. */
+gboolean still_pcm_processing_set_checkpoint(StillPcmProcessing *processing, const gchar *wire, GError **error);
 gboolean still_pcm_processing_can_shorten(StillPcmProcessing *processing, gint64 stop_ns);
 gboolean still_pcm_processing_shorten_range(StillPcmProcessing *processing, gint64 stop_ns);
 void still_pcm_processing_snapshot(StillPcmProcessing *processing, StillPcmStats *stats);

@@ -83,6 +83,23 @@ test('abLoop capability accepts 0 or 1, defaults to 0, and rejects invalid types
   }
 });
 
+test('pcm filter capabilities default to 0 and accept only the integers 0 and 1', () => {
+  const absent = decodeCapabilities();
+  assert.equal(absent.pcmFilterPlan, 0);
+  assert.equal(absent.filteredScan, 0);
+  assert.equal(absent.peakGuard, 0);
+  assert.equal(decodeCapabilities({}).pcmFilterPlan, 0);
+  const ready = decodeCapabilities({pcmFilterPlan: 1, filteredScan: 1, peakGuard: 1, pcmProcessing: 1});
+  assert.equal(ready.pcmFilterPlan, 1);
+  assert.equal(ready.filteredScan, 1);
+  assert.equal(ready.peakGuard, 1);
+  for (const key of ['pcmFilterPlan', 'filteredScan', 'peakGuard']) {
+    for (const bad of [true, false, '1', '0', -1, 2, 1.5, NaN, null, {}]) {
+      assert.throws(() => decodeCapabilities({[key]: bad}), invalid);
+    }
+  }
+});
+
 test('abLoop snapshot decoding validates phases, bounded integers, u64 strings and preserves existing guards', () => {
   const negotiated = decodeCapabilities({abLoop: 1});
   const baseLoop = {

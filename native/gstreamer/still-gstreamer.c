@@ -1466,6 +1466,8 @@ holds_output(const Playback *playback)
     return playback->pipeline != NULL || playback->teardown_failed;
 }
 
+static void update_position(Playback *playback);
+
 static gboolean
 playback_release(Playback *playback)
 {
@@ -1488,6 +1490,9 @@ playback_release(Playback *playback)
     if (!playback->pipeline)
         return !playback->teardown_failed;
 
+    /* Once NULL, the sink clock and logical A-B position are unavailable. */
+    if (!playback->teardown_failed)
+        update_position(playback);
     still_ab_loop_prepare_stop(playback->ab_loop);
     GstState current = GST_STATE_VOID_PENDING;
     GstState pending = GST_STATE_VOID_PENDING;
@@ -2273,13 +2278,17 @@ append_pcm_processing(GString *json, Playback *playback)
         ",\"sourceFullScaleSamples\":\"%" G_GUINT64_FORMAT "\",\"sourceOverFullScaleSamples\":\"%" G_GUINT64_FORMAT "\""
         ",\"preGainOverFullScaleSamples\":\"%" G_GUINT64_FORMAT "\",\"outputOverFullScaleSamples\":\"%" G_GUINT64_FORMAT "\""
         ",\"preGainSamplePeak\":%s,\"outputSamplePeak\":%s,\"loudness\":\"%s\""
-        ",\"rangeMatched\":%s,\"srcApplied\":%s,\"gainApplied\":%s,\"endpointVerified\":%s}",
+        ",\"rangeMatched\":%s,\"srcApplied\":%s,\"gainApplied\":%s,\"endpointVerified\":%s"
+        ",\"deemphasisApplied\":%s,\"peqApplied\":%s,\"peakGuardActive\":%s,"
+        "\"warmupDroppedFrames\":\"%" G_GUINT64_FORMAT "\"}",
         playback->token, playback->epoch, stats.source_rate, stats.output_rate, stats.source_valid_bits,
         stats.endpoint_valid_bits, stats.source_frames, stats.processed_frames, stats.source_full_scale_samples,
         stats.source_over_full_scale_samples, stats.pre_gain_over_full_scale_samples, stats.output_over_full_scale_samples,
         g_ascii_dtostr(pre, sizeof(pre), stats.pre_gain_sample_peak), g_ascii_dtostr(post, sizeof(post), stats.output_sample_peak),
         loudness, stats.range_matched ? "true" : "false", stats.src_applied ? "true" : "false",
-        stats.gain_applied ? "true" : "false", stats.endpoint_verified ? "true" : "false");
+        stats.gain_applied ? "true" : "false", stats.endpoint_verified ? "true" : "false",
+        stats.deemphasis_applied ? "true" : "false", stats.peq_applied ? "true" : "false",
+        stats.peak_guard_active ? "true" : "false", stats.warmup_dropped_frames);
 }
 
 static void
@@ -2875,7 +2884,8 @@ static void
 open_audio(Playback *playback, gint64 id, gint64 token, const gchar *uri,
            gint64 start_ns, gint64 stop_ns, const gchar *output_id, gdouble volume,
            const gchar *witness, const gchar *precision_policy, const CuePlan *plan, const FilePlan *files,
-           gint64 position_ns, gboolean play, const StillPcmPlan *pcm, const gchar *dsd_wire)
+           gint64 position_ns, gboolean play, const StillPcmPlan *pcm, const gchar *dsd_wire,
+           const gchar *checkpoint_wire)
 {
     playback_invalidate(playback);
     if (!playback_release(playback)) {
@@ -2960,6 +2970,15 @@ open_audio(Playback *playback, gint64 id, gint64 token, const gchar *uri,
             playback->guard->media_pcm.format == STILL_MEDIA_PCM_FLAC) ? playback->guard->media_pcm.valid_bits : 0u;
         still_pcm_processing_set_source_valid_bits(playback->processing, verified_int_bits);
         still_pcm_processing_expect_range(playback->processing, position_ns, playback->run_stop_ns);
+        if (checkpoint_wire && !still_pcm_processing_set_checkpoint(playback->processing, checkpoint_wire,
+                                                                    &playback->pipeline_error)) {
+            fail_and_release(playback, id, "PCM_INVALID_PLAN", playback->pipeline_error
+                ? playback->pipeline_error->message : "The PCM checkpoint was rejected.");
+            return;
+        }
+    } else if (checkpoint_wire) {
+        fail_and_release(playback, id, "PCM_INVALID_PLAN", "A checkpoint requires a filtered PCM plan.");
+        return;
     }
     const gint64 deadline = g_get_monotonic_time() + STATE_TIMEOUT_US;
     if (!set_state(playback, GST_STATE_PAUSED, deadline)) {
@@ -3066,12 +3085,15 @@ handle_open(Playback *playback, gint64 id, gchar **args, guint count)
         count--;
     const gboolean explicit_dsd = count > 9 && g_str_has_prefix(args[count - 1], "dsd=");
     gchar *dsd_wire = explicit_dsd ? decode_text(args[--count] + 4, 8192) : NULL;
+    const gboolean explicit_checkpoint = count > 9 && g_str_has_prefix(args[count - 1], "checkpoint=");
+    gchar *checkpoint_wire = explicit_checkpoint ? decode_text(args[--count] + 11, 16384) : NULL;
     const gboolean explicit_pcm = count > 9 && g_str_has_prefix(args[count - 1], "pcm=");
     gchar *pcm_wire = explicit_pcm ? decode_text(args[--count] + 4, 8192) : NULL;
-    if ((explicit_dsd && !dsd_wire) || (explicit_pcm && !pcm_wire) || (explicit_dsd && explicit_pcm) ||
-        (explicit_dsd && start_paused)) {
+    if ((explicit_dsd && !dsd_wire) || (explicit_pcm && !pcm_wire) || (explicit_checkpoint && !checkpoint_wire) ||
+        (explicit_dsd && explicit_pcm) || (explicit_checkpoint && !explicit_pcm) || (explicit_dsd && start_paused)) {
         g_free(pcm_wire);
         g_free(dsd_wire);
+        g_free(checkpoint_wire);
         send_error(playback, id, explicit_dsd ? "INVALID_DSD_ROUTE" : "PCM_INVALID_PLAN",
                    "Invalid or conflicting explicit audio processing options");
         return;
@@ -3082,6 +3104,7 @@ handle_open(Playback *playback, gint64 id, gchar **args, guint count)
         (stop_ns >= 0 && stop_ns <= start_ns) || !parse_volume(args[7], &volume)) {
         g_free(pcm_wire);
         g_free(dsd_wire);
+        g_free(checkpoint_wire);
         send_error(playback, id, "INVALID_OPEN", "Invalid token, audio range, or volume");
         return;
     }
@@ -3089,6 +3112,7 @@ handle_open(Playback *playback, gint64 id, gchar **args, guint count)
     if (count == 10 && !file_plan && !parse_cue_plan(args[9], token, stop_ns, &plan)) {
         g_free(pcm_wire);
         g_free(dsd_wire);
+        g_free(checkpoint_wire);
         send_error(playback, id, "INVALID_CONTINUATION", "The planned audio ranges are not contiguous and unique");
         return;
     }
@@ -3115,18 +3139,22 @@ handle_open(Playback *playback, gint64 id, gchar **args, guint count)
                             : "Processed PCM supports only a single segment or contiguous same-source CUE plan");
     else if (pcm_wire && !still_pcm_plan_parse(pcm_wire, &pcm, &pcm_error))
         send_error(playback, id, "PCM_INVALID_PLAN", pcm_error->message);
+    else if (pcm_wire && pcm.filter_plan && plan.count > 0)
+        send_error(playback, id, "INVALID_CONTINUATION",
+                   "Filtered PCM plans cannot use contiguous CUE continuations");
     else {
         files.entries[0] = (StillMediaEntry) { token, uri, witness };
         if (file_plan && (start_ns != 0 || stop_ns != -1 || !parse_file_plan(args[9] + 6, &files)))
             send_error(playback, id, "INVALID_CONTINUATION", "An album continuation needs distinct whole-file entries");
         else
             open_audio(playback, id, token, uri, start_ns, stop_ns, output, volume, witness, precision_policy, &plan, &files,
-                       start_ns, !start_paused, pcm_wire ? &pcm : NULL, dsd_wire);
+                       start_ns, !start_paused, pcm_wire ? &pcm : NULL, dsd_wire, checkpoint_wire);
     }
     g_clear_error(&pcm_error);
     still_pcm_plan_clear(&pcm);
     g_free(pcm_wire);
     g_free(dsd_wire);
+    g_free(checkpoint_wire);
     free_file_plan(&files);
     g_free(witness);
     g_free(uri);
@@ -3150,7 +3178,7 @@ restart_current_file(Playback *playback, gint64 id, gint64 position_ns, gboolean
     if (duration_ns > 0)
         position_ns = CLAMP(position_ns, 0, duration_ns - 1);
     open_audio(playback, id, item.token, uri, 0, -1, output, playback->volume, witness, playback->precision_policy, &empty,
-               NULL, position_ns, play, NULL, NULL);
+               NULL, position_ns, play, NULL, NULL, NULL);
     g_free(output);
     g_free(witness);
     g_free(uri);
@@ -3499,7 +3527,6 @@ static void
 handle_stop(Playback *playback, gint64 id)
 {
     if (holds_output(playback)) {
-        update_position(playback);
         playback_invalidate(playback);
         if (!playback_release(playback)) {
             send_error(playback, id, "RELEASE_FAILED", "The audio sink did not close");
@@ -3512,7 +3539,7 @@ handle_stop(Playback *playback, gint64 id)
 static gboolean
 handle_command(Playback *playback, const InputLine *line)
 {
-    gchar **args = g_strsplit(line->text, "\t", 14);
+    gchar **args = g_strsplit(line->text, "\t", 16);
     const guint count = g_strv_length(args);
     const gchar *command = count >= 2 ? args[1] : "";
     gint64 id = 0;
@@ -3530,8 +3557,12 @@ handle_command(Playback *playback, const InputLine *line)
         wire_control(playback->wire, g_strdup_printf(
             "{\"id\":%" G_GINT64_FORMAT ",\"ok\":true,\"protocol\":1,\"gstreamerVersion\":%s,"
             "\"capabilities\":{\"signalPath\":true,\"contiguousCue\":true,\"gapless\":true,\"gaplessRefill\":true,"
-            "\"precisionPolicy\":%d,\"submittedSignalPath\":%d,\"outputHealth\":%d,\"hifiAnalysis\":1,\"pcmProcessing\":%d,\"dspGapless\":%d,\"abLoop\":1,\"dsdTransport\":%d}}\n",
+            "\"precisionPolicy\":%d,\"submittedSignalPath\":%d,\"outputHealth\":%d,\"hifiAnalysis\":1,\"pcmProcessing\":%d,"
+            "\"pcmFilterPlan\":%d,\"filteredScan\":%d,\"peakGuard\":%d,\"dspGapless\":%d,\"abLoop\":1,\"dsdTransport\":%d}}\n",
             id, quoted, playback->precision_supported, playback->submission_supported, playback->health_supported,
+            playback->precision_supported || playback->test_exclusive_sink,
+            playback->precision_supported || playback->test_exclusive_sink,
+            playback->precision_supported || playback->test_exclusive_sink,
             playback->precision_supported || playback->test_exclusive_sink,
             playback->precision_supported || playback->test_exclusive_sink,
 #ifdef G_OS_WIN32
@@ -3551,7 +3582,7 @@ handle_command(Playback *playback, const InputLine *line)
         } else {
             send_error(playback, id, "OUTPUTS_FAILED", "The audio outputs could not be enumerated");
         }
-    } else if (strcmp(command, "open") == 0 && count >= 8 && count <= 13) {
+    } else if (strcmp(command, "open") == 0 && count >= 8 && count <= 15) {
         handle_open(playback, id, args, count);
     } else if (playback->teardown_failed && strcmp(command, "stop") != 0 && strcmp(command, "quit") != 0) {
         send_error(playback, id, "RELEASE_FAILED", "The audio sink did not close");
