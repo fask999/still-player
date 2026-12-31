@@ -4,12 +4,14 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const {randomUUID} = require('node:crypto');
 const {validatePeqPreset} = require('./peq-presets');
+const {summarizePeqCompatibility} = require('./peq-math');
 
 const MAX_IMPORT_BYTES = 64 * 1024;
 const MAX_IMPORT_LINES = 256;
 const MAX_LINE_BYTES = 512;
 const PREVIEW_TTL_MS = 5 * 60 * 1000;
 const FILTER_LINE = /^Filter\s+(\d+)\s*:\s*(ON|OFF)\s+(PK|LS|LSC|HS|HSC)\s+Fc\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*Hz\s+Gain\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*dB\s+Q\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*$/i;
+const OFF_NONE_LINE = /^Filter\s+(\d+)\s*:\s*OFF\s+None\s*$/i;
 const SLOPE_SHELF_LINE = /^Filter\s+\d+\s*:\s*(?:ON|OFF)\s+(?:LS|LSC|HS|HSC)\b/i;
 const PREAMP_LINE = /^Preamp\s*:\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*dB\s*$/i;
 const REJECT_LINE = /^(Include|Device|Channel|Convolution|GraphicEQ)\s*:/i;
@@ -42,8 +44,18 @@ function parseAutoEqText(text, options = {}) {
     if (Buffer.byteLength(raw) > MAX_LINE_BYTES) throw importError('ERR_PEQ_IMPORT', 'AutoEQ 单行超过 512 字节上限。');
     const line = raw.trim();
     if (!line) continue;
+    if (line.startsWith('#') || line.startsWith(';')) continue;
     if (REJECT_LINE.test(line) || URL_OR_PATH.test(line) || /[<>]/.test(line))
       throw importError('ERR_PEQ_IMPORT', 'AutoEQ 文本包含不受支持的指令或外部引用。');
+    const offNone = OFF_NONE_LINE.exec(line);
+    if (offNone) {
+      const idx = Number(offNone[1]);
+      if (!Number.isInteger(idx) || idx < 1) throw importError('ERR_PEQ_IMPORT', 'AutoEQ 滤波序号无效。');
+      if (seen.has(idx)) throw importError('ERR_PEQ_IMPORT', 'AutoEQ 文本包含重复的滤波序号。');
+      seen.add(idx);
+      ignoredOffCount++;
+      continue;
+    }
     const preamp = PREAMP_LINE.exec(line);
     if (preamp) {
       if (sawPreamp) throw importError('ERR_PEQ_IMPORT', 'AutoEQ 文本包含重复的 Preamp。');
@@ -134,17 +146,22 @@ function createPeqImport({dialog, window, peqPresets, now = Date.now} = {}) {
       tokens.set(previewToken, {parsed, name: file.name, expiresAt: now() + PREVIEW_TTL_MS});
       return {
         canceled: false, previewToken, name: file.name, preampDb: parsed.preampDb, bands: parsed.bands,
-        ignoredOffCount: parsed.ignoredOffCount, lineCount: parsed.lineCount, byteSize: file.byteSize
+        ignoredOffCount: parsed.ignoredOffCount, lineCount: parsed.lineCount, byteSize: file.byteSize,
+        compatibility: summarizePeqCompatibility(parsed.bands, parsed.preampDb)
       };
     },
     async confirm(previewToken, nameOverride) {
       sweep();
       if (typeof previewToken !== 'string' || !previewToken) throw importError('ERR_PEQ_EXPIRED', '导入预览已失效，请重新选择文件。');
       const row = tokens.get(previewToken);
-      tokens.delete(previewToken);
-      if (!row || row.expiresAt <= now()) throw importError('ERR_PEQ_EXPIRED', '导入预览已失效，请重新选择文件。');
+      if (!row || row.expiresAt <= now()) {
+        tokens.delete(previewToken);
+        throw importError('ERR_PEQ_EXPIRED', '导入预览已失效，请重新选择文件。');
+      }
       const finalName = typeof nameOverride === 'string' && nameOverride.trim() ? nameOverride.trim() : row.name;
+      // Only consume previewToken AFTER savePreset succeeds so validation errors allow retry.
       const preset = await peqPresets.savePreset({name: finalName, preampDb: row.parsed.preampDb, bands: row.parsed.bands});
+      tokens.delete(previewToken);
       return {saved: true, preset, list: peqPresets.list()};
     }
   };

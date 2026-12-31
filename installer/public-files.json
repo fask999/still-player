@@ -107,6 +107,9 @@
       "path": "src/main/entry.js"
     },
     {
+      "path": "src/main/evidence-revision.js"
+    },
+    {
       "path": "src/main/filter-checkpoint-budget.js"
     },
     {
@@ -143,6 +146,9 @@
       "path": "src/main/hifi-batch.js"
     },
     {
+      "path": "src/main/hifi-batch-receipt.js"
+    },
+    {
       "path": "src/main/hifi-pcm-policy.js"
     },
     {
@@ -153,6 +159,12 @@
     },
     {
       "path": "src/main/ipc-handlers.js"
+    },
+    {
+      "path": "src/main/journal-anchor.js"
+    },
+    {
+      "path": "src/main/journal-anchor-registry.js"
     },
     {
       "path": "src/main/journal-store.js"
@@ -186,6 +198,9 @@
     },
     {
       "path": "src/main/main.js"
+    },
+    {
+      "path": "src/main/measurement-validity.js"
     },
     {
       "path": "src/main/media-controls-native.js"
@@ -278,6 +293,9 @@
       "path": "src/main/shutdown-cover-gc.js"
     },
     {
+      "path": "src/main/signal-verdict.js"
+    },
+    {
       "path": "src/main/sleep-timer.js"
     },
     {
@@ -312,6 +330,9 @@
     },
     {
       "path": "src/renderer/command-palette.js"
+    },
+    {
+      "path": "src/renderer/comparison-selection.js"
     },
     {
       "path": "src/renderer/cover-pool.js"

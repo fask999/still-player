@@ -1,5 +1,29 @@
 # 更新日志（CHANGELOG）
 
+## [1.7.0] 候选版（Reprise · 复听）
+
+### 播放安全、信号诚实底盘与连续性预检 2.0
+- 修复 `playback-coordinator` 独占输出 `mayOwnOutput` 释放后未回收导致的旧异步释放穿透风险；将 `setEndLatch` 与 `abLoop` 纳入关机排空操作集；修复 `timedStop` 与 `sleep-timer` / `end-latch` 的竞争条件，确保按代际共享单次释放证据。
+- 新增全局统一三态 Bit-Perfect 裁决器（`src/main/signal-verdict.js`：`verified` / `modified` / `unknown`，强制核验 `submission` 单位增益正证据，明确 `hardwareMeasured: false`），统一 `gstreamer` 快照、`journal-store` 回放快照与信号路径抽屉口径。
+- 强化 `gstreamer.js` 多成员 `filtered-pcm-v2` 整碟缓存逐成员重算 `requestKey` 写回；修复 `cpStartNs` 浮点舍入为 `BigInt` 精确整数换算；将 `abLoop('set')` 的 `boundary.reset()` 移至原生确认之后；在 `peqSave` / `deemphasisPolicy` 变更时清理失效续播计划；新增只读 `peekContinuityState()`，彻底消除连续性预检（`library:continuityPreview`）写续听书签的副作用，并引入跨接口 `evidenceRevision`（`src/main/evidence-revision.js`）。
+
+### 听音手帐时间锚点、受控复听与曲库迁移联动
+- 新增听音手帐时间锚点与受控复听闭环（新增 `journal:mark` / `journal:replay` 2 条调用通道；`journal.sqlite` 维持 `user_version=1`，首次创建可选 STRICT 扩展表 `journal_anchor_v1` 前自动执行 `VACUUM INTO` 一致性备份）。打点与保存分离，复听严格核验 `assetId` / `identityHash` / `rangeHash` 并不自动改动 DAC、PEQ、SRC 或音量；跨率或缺检查点沿用既有 `PCM_SEEK_REOPEN_REQUIRED` 恢复链。
+- 放开只读恢复态手帐显式导出（恢复态白名单增至 25 条，smoke 保持 23 条并禁止导出），新增 SQL 层 `query` 关键词与 `editionHint` 过滤，修复 Markdown 导出转义误伤负小数与时间戳。
+- 曲库目录重定位（`library:relocateApply`）自动迁移已重定位曲目的手动歌词绑定与时间偏移（`lyrics.migrateRelocatedTracks`），保持外部返回契约不变。
+
+### 测量诚实性、批量分析队列与 Hi-Fi Lab 精度校准
+- 彻底区分 `analysis.sqlite` 的存储不可用 / 只读与“零测量”（`storageStatus: 'ready' | 'read-only' | 'unavailable'` + `unavailableReason`），引入统一测量有效性判定（`src/main/measurement-validity.js`）；双发行版本横评严格排除历史/过期测量，并公开各指标覆盖率分母（`truePeakCoverage` / `clippingCoverage` / `drCoverage`）与分页参数。
+- 增强后台批量分析队列（`hifi-batch`）：单任务互斥（`ERR_BATCH_BUSY` + 显式替换确认）、单调修订号、`granularity: 'tracks' | 'editions'` 整碟分析计数分离、未测优先调度，以及有界计划 sidecar（`analysis-batch-receipt.json`，重启后绝不自动续跑，需用户显式确认并以 SQLite 历史为准）。
+- 修复 `pcm-event-detector` 满幅硬削波被插值超峰挤出统计的问题（为 `full-scale-run` / `over-full-scale` 保留保底配额）；修复 Hi-Fi Lab 对比时间线点击 `padX` 偏移与重叠帧区计算（`src/renderer/comparison-selection.js`）；非滤波扫描跳过无意义的 `kadaneBound()`；正式接入 `peq-math.js`（标注 `> 0.45×fs` 超带点并提供多采样率兼容摘要）、支持 PEQ 全局旁路与 AutoEQ `#`/`;` 注释及失败保留 `previewToken`；新增 `hifi:analyze` 同率离线 `simulateDsp` 仿真（严禁写入原曲 SQLite）；ABX 仅在结案后透出脱敏电平摘要（`trimDb`）并透传白名单诊断错误码；N6 离线滤波 ABX 维持冻结。
+
+### Acoustic Gallery 2.0 极简净化与桌面校准
+- 将专辑封面格式徽章移至封面下方 `.tile-caption` 元数据行（消除封面不透明黑底遮挡，保持 `DSD > Hi-Res > CUE` 单徽章顺序），保留 `#queueButton` 无障碍入口；命令面板空查询展示全部命令；信号路径抽屉在仅播放位置变化时不再销毁重建 DOM；统一鼠标侧键 / `Escape` 返回栈并隔离 Hi-Fi Lab 键盘事件防止 `Space`/`Arrow` 穿透主播放器；`acoustic-stage` 适配 `paper-light` 浅色主题与 `reducedMotion`。
+- 对齐前后端全局快捷键白名单（支持 11 个标点键与 `F13–F24`，同步拒收 Windows 保留组合键）；`desktop-integration` 在非快捷键设置变更时不再反复注销/重注册全局快捷键。
+
+### 工程纪律与验收边界
+- 严守 IPC 终局硬预算（`preload 94 / union 98 / smoke 23 / recovery 25 / events 7`）、0 原生 `native/gstreamer/*.{c,h}` 改动、0 新增第三方 npm 运行时依赖、0 核心存储格式升版。新增 `scripts/v17-cli-acceptance.mjs` 纯 CLI 验收脚本；真机 USB DAC 独占、原生编译与物理硬件链路仍保持 `hardwareVerified: false`。
+
 ## [1.6.0] 候选版（Continuum · 连奏）
 
 ### 播放恢复、信号路径与 PEQ

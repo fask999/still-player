@@ -18,30 +18,49 @@
     return node;
   }
   function message(text, error) { return text + (error ? ` ${String(error)}` : ''); }
-  function validHotkey(value) {
-    if (!value) return true;
-    const parts = value.split('+').map(part => part.trim());
-    if (parts.some(part => !part) || parts.length < 2 || parts.some(part => /^(media.*|volumeup|volumedown|volumemute)$/i.test(part))) return false;
-    const modifiers = /^(control|ctrl|alt|shift)$/i, prefix = parts.slice(0, -1);
-    return prefix.every(part => modifiers.test(part)) && prefix.some(part => /^(control|ctrl|alt)$/i.test(part)) && !modifiers.test(parts[parts.length - 1]);
-  }
   const CODE_PUNCTUATION = Object.freeze({
     Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\',
     Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/', Backquote: '`'
   });
+  const PUNCTUATION_KEYS = new Set(Object.values(CODE_PUNCTUATION));
+  const NAMED_KEYS = new Set(['space', 'left', 'right', 'up', 'down', 'home', 'end', 'pageup', 'pagedown', 'insert', 'delete']);
+  function validHotkey(value) {
+    if (!value) return true;
+    if (typeof value !== 'string' || value.length > 64 || value !== value.trim()) return false;
+    const parts = value.split('+');
+    if (parts.length < 2 || parts.length > 4 || parts.some(part => !part)) return false;
+    const rawKey = parts[parts.length - 1];
+    if (/^(media.*|volumeup|volumedown|volumemute)$/i.test(rawKey)) return false;
+    const keyValid = /^[a-z0-9]$/i.test(rawKey)
+      || PUNCTUATION_KEYS.has(rawKey)
+      || /^f(?:[1-9]|1\d|2[0-4])$/i.test(rawKey)
+      || NAMED_KEYS.has(rawKey.toLowerCase());
+    if (!keyValid) return false;
+    const modifiers = new Set();
+    for (const part of parts.slice(0, -1)) {
+      const mod = /^(?:control|ctrl)$/i.test(part) ? 'Control' : /^alt$/i.test(part) ? 'Alt' : /^shift$/i.test(part) ? 'Shift' : null;
+      if (!mod || modifiers.has(mod)) return false;
+      modifiers.add(mod);
+    }
+    if (!modifiers.has('Control') && !modifiers.has('Alt')) return false;
+    const lowerKey = rawKey.toLowerCase();
+    if (modifiers.has('Alt') && !modifiers.has('Control') && (lowerKey === 'f4' || lowerKey === 'space')) return false;
+    if (modifiers.has('Control') && modifiers.has('Alt') && lowerKey === 'delete') return false;
+    return true;
+  }
   function acceleratorFromEvent(event) {
     if (!event || event.metaKey || !(event.ctrlKey || event.altKey)) return '';
     const key = String(event.key || ''), code = String(event.code || '');
-    if (['Control', 'Shift', 'Alt', 'Meta', 'Tab', 'Escape', 'Enter', 'Backspace', 'Delete'].includes(key)) return '';
+    if (['Control', 'Shift', 'Alt', 'Meta', 'Tab', 'Escape', 'Enter', 'Backspace'].includes(key)) return '';
     let main = '';
     if (/^Key([A-Z])$/.test(code)) main = code.slice(3);
     else if (/^Digit([0-9])$/.test(code)) main = code.slice(5);
-    else if (/^F([1-9]|1[0-2])$/i.test(key)) main = key.toUpperCase();
+    else if (/^F(?:[1-9]|1\d|2[0-4])$/i.test(key)) main = key.toUpperCase();
     else if (code === 'Space' || key === ' ') main = 'Space';
     else if (/^Arrow(Up|Down|Left|Right)$/.test(key)) main = key.slice(5);
-    else if (['Home', 'End', 'PageUp', 'PageDown', 'Insert'].includes(key)) main = key;
+    else if (['Home', 'End', 'PageUp', 'PageDown', 'Insert', 'Delete'].includes(key)) main = key;
     else if (Object.hasOwn(CODE_PUNCTUATION, code)) main = CODE_PUNCTUATION[code];
-    else if (key.length === 1 && /^[a-z0-9\-=[\]\\;',./`]$/i.test(key)) main = key.toUpperCase();
+    else if (key.length === 1 && (/^[a-z0-9]$/i.test(key) || PUNCTUATION_KEYS.has(key))) main = key.toUpperCase();
     if (!main) return '';
     const parts = [];
     if (event.ctrlKey) parts.push('Control');

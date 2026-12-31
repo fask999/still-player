@@ -15,6 +15,11 @@ function createPcmEventDetector({sampleRate, channels, totalFramesHint = null, m
     throw new RangeError('Invalid PCM event detector parameters');
   }
   const cap = Number.isSafeInteger(maxEvents) && maxEvents >= 1 && maxEvents <= MAX_PCM_EVENTS ? maxEvents : MAX_PCM_EVENTS;
+  const reservedFloor = {
+    'full-scale-run': Math.min(32, Math.floor(cap / 4)),
+    'over-full-scale': Math.min(32, Math.floor(cap / 4)),
+    'intersample-over': 0
+  };
   const openRuns = Array.from({length: channels}, () => ({
     'full-scale-run': null,
     'over-full-scale': null,
@@ -23,22 +28,50 @@ function createPcmEventDetector({sampleRate, channels, totalFramesHint = null, m
   const retained = [];
   let totalEvents = 0;
 
+  function countKind(kind) {
+    let n = 0;
+    for (let i = 0; i < retained.length; i++) if (retained[i].kind === kind) n++;
+    return n;
+  }
+
+  function weakestIndex(predicate) {
+    let minIdx = -1;
+    for (let i = 0; i < retained.length; i++) {
+      if (!predicate(retained[i])) continue;
+      if (minIdx === -1 ||
+          retained[i].peakAmplitude < retained[minIdx].peakAmplitude ||
+          (retained[i].peakAmplitude === retained[minIdx].peakAmplitude && retained[i].peakK8 > retained[minIdx].peakK8)) {
+        minIdx = i;
+      }
+    }
+    return minIdx;
+  }
+
   function admit(event) {
     totalEvents += 1;
     if (retained.length < cap) {
       retained.push(event);
       return;
     }
-    // Replace weakest retained event if the new event has strictly higher peak amplitude.
-    let minIdx = 0;
-    for (let i = 1; i < retained.length; i++) {
-      if (retained[i].peakAmplitude < retained[minIdx].peakAmplitude ||
-          (retained[i].peakAmplitude === retained[minIdx].peakAmplitude && retained[i].peakK8 > retained[minIdx].peakK8)) {
-        minIdx = i;
+    const counts = {
+      'full-scale-run': countKind('full-scale-run'),
+      'over-full-scale': countKind('over-full-scale'),
+      'intersample-over': countKind('intersample-over')
+    };
+    // Hard-clipping events below their reserved floor can always evict an excess event from an over-quota kind.
+    if (counts[event.kind] < reservedFloor[event.kind]) {
+      const evictExcess = weakestIndex(item => counts[item.kind] > reservedFloor[item.kind]);
+      if (evictExcess >= 0) {
+        retained[evictExcess] = event;
+        return;
       }
     }
-    if (event.peakAmplitude > retained[minIdx].peakAmplitude) {
-      retained[minIdx] = event;
+    // Never allow an over-quota kind (e.g., 128 intersample-overs) to evict another kind at/below its reserved floor.
+    const sameKindIdx = weakestIndex(item => item.kind === event.kind);
+    const excessIdx = weakestIndex(item => counts[item.kind] > reservedFloor[item.kind]);
+    const targetIdx = excessIdx >= 0 ? excessIdx : sameKindIdx;
+    if (targetIdx >= 0 && event.peakAmplitude > retained[targetIdx].peakAmplitude) {
+      retained[targetIdx] = event;
     }
   }
 

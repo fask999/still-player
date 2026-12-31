@@ -16,6 +16,7 @@ const DESKTOP_DEFAULTS = Object.freeze({
 const HOTKEY_ACTIONS = Object.freeze({toggle: 'hotkeyToggle', previous: 'hotkeyPrevious', next: 'hotkeyNext', showWindow: 'hotkeyShowWindow'});
 const BOOLEAN_KEYS = new Set(['closeToTray', 'preventSleep', 'systemMediaControls', 'globalShortcutsEnabled']);
 const HOTKEY_KEYS = new Set(Object.values(HOTKEY_ACTIONS));
+const PUNCTUATION_KEYS = new Set(['-', '=', '[', ']', '\\', ';', "'", ',', '.', '/', '`']);
 const NAMED_KEYS = new Map(['Space', 'Left', 'Right', 'Up', 'Down', 'Home', 'End', 'PageUp', 'PageDown', 'Insert', 'Delete'].map(key => [key.toLowerCase(), key]));
 
 function record(value) {
@@ -29,7 +30,10 @@ function normalizeDesktopShortcut(value) {
   const parts = value.split('+');
   if (parts.length < 2 || parts.length > 4 || parts.some(part => !part)) throw new Error('快捷键需要 Ctrl 或 Alt 修饰键。');
   const rawKey = parts.pop();
-  let key = /^[a-z0-9]$/i.test(rawKey) ? rawKey.toUpperCase() : /^f(?:[1-9]|1\d|2[0-4])$/i.test(rawKey) ? rawKey.toUpperCase() : NAMED_KEYS.get(rawKey.toLowerCase());
+  let key = /^[a-z0-9]$/i.test(rawKey) ? rawKey.toUpperCase()
+    : PUNCTUATION_KEYS.has(rawKey) ? rawKey
+    : /^f(?:[1-9]|1\d|2[0-4])$/i.test(rawKey) ? rawKey.toUpperCase()
+    : NAMED_KEYS.get(rawKey.toLowerCase());
   if (!key) throw new Error('此快捷键不受支持；媒体键由 Windows 媒体控制处理。');
   const modifiers = new Set();
   for (const part of parts) {

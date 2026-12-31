@@ -246,7 +246,7 @@ async function setupEnv(t, {native = ownedChild(), sourceRate = 48000, editionKe
 
 test('IPC channel counts stay aligned after v1.6 (SMOKE 23 / RECOVERY 24)', () => {
   assert.equal(SMOKE_READ_CHANNELS.size, 23);
-  assert.equal(RECOVERY_READ_CHANNELS.size, 24);
+  assert.equal(RECOVERY_READ_CHANNELS.size, 25);
 });
 
 test('bootstrap exposes trustedLoudnessCacheEnabled and dspGaplessEnabled switches independently', async t => {

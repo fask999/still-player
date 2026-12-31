@@ -211,7 +211,10 @@ test('corrupt or locked SQLite remains in place and never prevents in-memory lib
       db.exec('CREATE TABLE retained(id INTEGER); BEGIN EXCLUSIVE;');
     }
     const {handlers, library, close} = await session(t, dir, {record: event => events.push(event)});
-    assert.deepEqual(await handlers['library:quality']({}), emptyQuality());
+    const degraded = await handlers['library:quality']({});
+    assert.equal(degraded.storageStatus, 'unavailable');
+    assert.equal(typeof degraded.unavailableReason, 'string');
+    assert.deepEqual({...degraded, storageStatus: undefined, unavailableReason: undefined}, {...emptyQuality(), storageStatus: undefined, unavailableReason: undefined});
     assert.equal((await library.createPlaylist('x')).playlists.length, 1);
     assert.deepEqual(events, ['analysis-store-disabled']);
     await close();
@@ -231,7 +234,10 @@ test('smoke only allows empty validated quality queries, never opens SQLite or W
   await assert.rejects(library.reset());
   await library.close();
   const handlers = createHandlers({library, analysisStore: store, persistUIState: false});
-  assert.deepEqual(await handlers['library:quality']({}), emptyQuality());
+  const roResult = await handlers['library:quality']({});
+  assert.equal(roResult.storageStatus, 'read-only');
+  assert.equal(roResult.unavailableReason, 'ERR_ANALYSIS_READ_ONLY');
+  assert.deepEqual({...roResult, storageStatus: undefined, unavailableReason: undefined}, {...emptyQuality(), storageStatus: undefined, unavailableReason: undefined});
   assert.throws(() => handlers['library:quality']({bad: true}));
   handlers.closePlaybackContext();
   await store.close();

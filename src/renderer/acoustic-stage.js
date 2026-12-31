@@ -151,7 +151,30 @@
       return measureCanvas();
     }
 
+    function isLightSurface() {
+      return document.body?.dataset?.theme === 'paper-light' && !document.body?.classList?.contains?.('listening');
+    }
+
+    function readAccentRgb(isLight) {
+      if (isLight) {
+        const computed = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(document.body)?.getPropertyValue?.('--accent-readable-rgb')?.trim() : '';
+        return document.body.style.getPropertyValue('--accent-readable-rgb').trim() || computed || '59, 86, 194';
+      }
+      return document.body.style.getPropertyValue('--cover-ambient-rgb').trim()
+        || document.body.style.getPropertyValue('--accent-readable-rgb').trim()
+        || '168, 185, 255';
+    }
+
     function stepPhysics(dtMs) {
+      if (app.isMotionReduced?.()) {
+        for (let i = 0; i < BANDS; i++) {
+          pos[i] = targets[i];
+          vel[i] = 0;
+          peaks[i] = targets[i];
+          peakVel[i] = 0;
+        }
+        return false;
+      }
       const clampedMs = Math.max(1, Math.min(50, dtMs));
       const dt = clampedMs / 1000;
       let moving = false;
@@ -204,29 +227,29 @@
       }
     }
 
-    function getGradients(c, padX, padTop, plotW, plotH, accentRgb) {
-      if (gradCache && gradCache.accentRgb === accentRgb && gradCache.plotW === plotW && gradCache.plotH === plotH) {
+    function getGradients(c, padX, padTop, plotW, plotH, accentRgb, isLight) {
+      if (gradCache && gradCache.accentRgb === accentRgb && gradCache.plotW === plotW && gradCache.plotH === plotH && gradCache.isLight === isLight) {
         return gradCache;
       }
       if (typeof c.createLinearGradient !== 'function') {
-        gradCache = {accentRgb, plotW, plotH, glow: null, vertical: `rgba(${accentRgb}, 0.9)`, crest: 'rgba(255, 255, 255, 0.82)'};
+        gradCache = {accentRgb, plotW, plotH, isLight, glow: null, vertical: `rgba(${accentRgb}, 0.9)`, crest: isLight ? `rgba(${accentRgb}, 0.92)` : 'rgba(255, 255, 255, 0.82)'};
         return gradCache;
       }
       const glow = c.createLinearGradient(0, padTop, 0, padTop + plotH);
-      glow.addColorStop(0, `rgba(${accentRgb}, 0.26)`);
-      glow.addColorStop(0.5, `rgba(${accentRgb}, 0.1)`);
+      glow.addColorStop(0, `rgba(${accentRgb}, ${isLight ? 0.2 : 0.26})`);
+      glow.addColorStop(0.5, `rgba(${accentRgb}, ${isLight ? 0.08 : 0.1})`);
       glow.addColorStop(1, `rgba(${accentRgb}, 0.0)`);
       const vertical = c.createLinearGradient(0, padTop, 0, padTop + plotH);
-      vertical.addColorStop(0, 'rgba(255, 255, 255, 0.96)');
-      vertical.addColorStop(0.22, `rgba(${accentRgb}, 0.92)`);
-      vertical.addColorStop(0.62, `rgba(${accentRgb}, 0.48)`);
-      vertical.addColorStop(1, `rgba(${accentRgb}, 0.1)`);
+      vertical.addColorStop(0, isLight ? `rgba(${accentRgb}, 0.95)` : 'rgba(255, 255, 255, 0.96)');
+      vertical.addColorStop(0.22, `rgba(${accentRgb}, ${isLight ? 0.86 : 0.92})`);
+      vertical.addColorStop(0.62, `rgba(${accentRgb}, ${isLight ? 0.45 : 0.48})`);
+      vertical.addColorStop(1, `rgba(${accentRgb}, ${isLight ? 0.12 : 0.1})`);
       const crest = c.createLinearGradient(padX, 0, padX + plotW, 0);
-      crest.addColorStop(0, `rgba(${accentRgb}, 0.65)`);
-      crest.addColorStop(0.35, 'rgba(255, 255, 255, 0.9)');
+      crest.addColorStop(0, `rgba(${accentRgb}, ${isLight ? 0.72 : 0.65})`);
+      crest.addColorStop(0.35, isLight ? 'rgba(23, 25, 31, 0.84)' : 'rgba(255, 255, 255, 0.9)');
       crest.addColorStop(0.7, `rgba(${accentRgb}, 0.92)`);
-      crest.addColorStop(1, 'rgba(220, 232, 255, 0.68)');
-      gradCache = {accentRgb, plotW, plotH, glow, vertical, crest};
+      crest.addColorStop(1, isLight ? `rgba(${accentRgb}, 0.72)` : 'rgba(220, 232, 255, 0.68)');
+      gradCache = {accentRgb, plotW, plotH, isLight, glow, vertical, crest};
       return gradCache;
     }
 
@@ -241,10 +264,9 @@
       const padX = 14, padTop = 18, padBottom = 24;
       const plotW = Math.max(20, width - padX * 2);
       const plotH = Math.max(20, height - padTop - padBottom);
-      const accentRgb = document.body.style.getPropertyValue('--cover-ambient-rgb').trim()
-        || document.body.style.getPropertyValue('--accent-readable-rgb').trim()
-        || '168, 185, 255';
-      const grads = getGradients(ctx, padX, padTop, plotW, plotH, accentRgb);
+      const isLight = isLightSurface();
+      const accentRgb = readAccentRgb(isLight);
+      const grads = getGradients(ctx, padX, padTop, plotW, plotH, accentRgb, isLight);
 
       spatialSmooth5(pos, visual);
       spatialSmooth5(peaks, peakVisual);
@@ -254,7 +276,7 @@
       ctx.clearRect(0, 0, width, height);
 
       // Minimal hairline grid references
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.048)';
+      ctx.strokeStyle = isLight ? 'rgba(20, 24, 34, 0.08)' : 'rgba(255, 255, 255, 0.048)';
       ctx.lineWidth = 1;
       ctx.beginPath();
       for (const frac of [0.25, 0.5, 0.75]) {
@@ -334,13 +356,13 @@
       }
       if (peakEnergy > 0.025) {
         ctx.lineWidth = 1;
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)';
+        ctx.strokeStyle = isLight ? 'rgba(20, 24, 34, 0.28)' : 'rgba(255, 255, 255, 0.36)';
         ctx.stroke();
       }
 
       // Subtle frequency anchor ticks
       ctx.font = '10px "Cascadia Mono", Consolas, monospace';
-      ctx.fillStyle = 'rgba(206, 214, 228, 0.42)';
+      ctx.fillStyle = isLight ? 'rgba(28, 32, 42, 0.56)' : 'rgba(206, 214, 228, 0.42)';
       for (const [frac, label] of [[0.03, '60Hz'], [0.25, '250Hz'], [0.49, '1kHz'], [0.74, '4kHz'], [0.94, '16kHz']]) {
         ctx.fillText(label, padX + frac * plotW - 12, height - 6);
       }
@@ -357,6 +379,11 @@
 
     function scheduleLoop() {
       if (!active || document.hidden || rafId !== null || typeof window.requestAnimationFrame !== 'function') return;
+      if (app.isMotionReduced?.()) {
+        stepPhysics(16);
+        paint();
+        return;
+      }
       rafId = window.requestAnimationFrame(ts => {
         rafId = null;
         if (!active || document.hidden) return;
@@ -425,8 +452,16 @@
         targets.fill(0);
       }
       if (active) {
-        if (typeof window.requestAnimationFrame === 'function') scheduleLoop();
-        else { stepPhysics(16); paint(); }
+        if (app.isMotionReduced?.()) {
+          cancelLoop();
+          stepPhysics(16);
+          paint();
+        } else if (typeof window.requestAnimationFrame === 'function') {
+          scheduleLoop();
+        } else {
+          stepPhysics(16);
+          paint();
+        }
       }
     }
 

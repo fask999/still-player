@@ -1282,8 +1282,9 @@
     let loading = false, submitting = false, loadedOnce = false;
     let backendAvailable = true, backendCorrupted = false, backendReadOnly = false;
     let errorBanner = '', infoBanner = '';
-    let editing = null, draftBody = typeof initialDraft === 'string' ? initialDraft.slice(0, JOURNAL_MAX_CHARS) : '', draftSaved = false, capturePlayback = false, confirmDeleteId = null;
+    let editing = null, draftBody = typeof initialDraft === 'string' ? initialDraft.slice(0, JOURNAL_MAX_CHARS) : '', draftSaved = false, capturePlayback = false, markedAnchor = null, searchQuery = '', confirmDeleteId = null;
     const canWrite = () => journalWritable() && backendAvailable && !backendCorrupted && !backendReadOnly;
+    const canExport = () => journalEnabled() && backendAvailable && !backendCorrupted && state.capabilities?.smokeMode !== true;
     const canCreate = () => (resolvedMode === 'track' && Boolean(assetId)) ||
       (resolvedMode === 'edition' && Boolean(resolvedEditionKey) && memberAssetIds.length <= 100);
 
@@ -1292,6 +1293,7 @@
       if (resolvedMode === 'orphaned') payload.orphanedOnly = true;
       else if (resolvedMode === 'edition') payload.editionKey = resolvedEditionKey;
       else payload.assetId = assetId;
+      if (searchQuery.trim()) payload.query = searchQuery.trim();
       if (cursor) payload.cursor = cursor;
       return payload;
     }
@@ -1328,7 +1330,7 @@
     }
 
     async function runExport(format, scope, entryId = '') {
-      if (!canWrite() || submitting) return;
+      if (!canExport() || submitting) return;
       submitting = true;
       errorBanner = '';
       infoBanner = '';
@@ -1350,6 +1352,89 @@
         submitting = false;
         if (current()) renderDialog();
       }
+    }
+
+    async function runMarkPlayhead() {
+      if (!canWrite() || submitting || resolvedMode !== 'track' || !targetTrack?.id) return;
+      const p = state.player || {};
+      if (!p.available || !['playing', 'paused'].includes(p.state) || !p.playbackOccurrence) {
+        errorBanner = '当前曲目未在可证明的播放状态，无法记录时间锚点。';
+        renderDialog();
+        return;
+      }
+      submitting = true;
+      errorBanner = '';
+      infoBanner = '';
+      renderDialog();
+      try {
+        const res = await app.tryInvoke('journal:mark', {
+          kind: 'playhead',
+          trackId: targetTrack.id,
+          generation: p.generation,
+          playbackOccurrence: p.playbackOccurrence
+        }, {quiet: true});
+        if (!current()) return;
+        if (!res.ok) {
+          errorBanner = journalErrorMessage(res.code, res.error);
+          notify(errorBanner, {tone: 'error'});
+          return;
+        }
+        markedAnchor = res.value;
+        capturePlayback = false;
+        infoBanner = `已锁定时间锚点：${formatSecShort(markedAnchor.positionSec)}（保存正文时保持此刻位置）。`;
+      } finally {
+        submitting = false;
+        if (current()) renderDialog();
+      }
+    }
+
+    async function runReplayAnchor(entry, preRollMs = 0) {
+      if (!canWrite() || submitting || !entry?.entryId || !entry.anchor) return;
+      const p = state.player || {};
+      if (!p.available || !['playing', 'paused'].includes(p.state) || !p.playbackOccurrence) {
+        errorBanner = '请先播放该曲目，再从此处复听时间锚点。';
+        renderDialog();
+        return;
+      }
+      submitting = true;
+      errorBanner = '';
+      infoBanner = '';
+      renderDialog();
+      try {
+        const res = await app.tryInvoke('journal:replay', {
+          entryId: entry.entryId,
+          expectedRevision: entry.revision,
+          mode: 'current-track',
+          preRollMs,
+          generation: p.generation,
+          playbackOccurrence: p.playbackOccurrence
+        }, {quiet: true});
+        if (!current()) return;
+        if (!res.ok) {
+          if (res.code === 'PCM_SEEK_REOPEN_REQUIRED' && Array.isArray(res.recoveryOptions) && res.recoveryOptions.length) {
+            handlePausedFilterRecovery(res);
+            return;
+          }
+          errorBanner = journalErrorMessage(res.code, res.error);
+          notify(errorBanner, {tone: 'error'});
+          return;
+        }
+        infoBanner = `已定位至 ${formatSecShort(res.value?.targetSec ?? 0)} 复听（保持当前输出与 DSP 配置不变）。`;
+        notify(infoBanner);
+      } finally {
+        submitting = false;
+        if (current()) renderDialog();
+      }
+    }
+
+    function formatSecShort(sec) {
+      if (!Number.isFinite(sec) || sec < 0) return '00:00';
+      const totalMs = Math.round(sec * 1000);
+      const mins = Math.floor(totalMs / 60000);
+      const remSec = Math.floor((totalMs % 60000) / 1000);
+      const ms = totalMs % 1000;
+      const base = `${String(mins).padStart(2, '0')}:${String(remSec).padStart(2, '0')}`;
+      return ms > 0 ? `${base}.${String(ms).padStart(3, '0')}` : base;
     }
 
     async function runSave() {
@@ -1375,7 +1460,7 @@
               targetKind: resolvedMode === 'edition' ? 'edition' : 'track',
               ...(resolvedMode === 'edition' ? {editionKey: resolvedEditionKey} : {assetId}),
               body: draftBody,
-              capturePlayback: Boolean(capturePlayback)
+              ...(markedAnchor?.markRef ? {markRef: markedAnchor.markRef} : {capturePlayback: Boolean(capturePlayback)})
             };
         const res = await app.tryInvoke('journal:save', payload, {quiet: true});
         if (!current()) return;
@@ -1395,6 +1480,7 @@
         if (wasNew) draftSaved = true;
         draftBody = '';
         capturePlayback = false;
+        markedAnchor = null;
         confirmDeleteId = null;
         infoBanner = '已保存听音手帐。';
         notify(infoBanner);
@@ -1446,7 +1532,7 @@
       if (clean(subtitle, '')) body.append(paragraph(clean(subtitle, '')));
       if (journalRestricted()) body.append(node('p', 'relocate-warn', journalReadOnlyMessage()));
       else if (backendCorrupted) body.append(node('p', 'relocate-warn', '听音手帐库已损坏或版本不受支持，原文件已保留，当前仅可只读查看。'));
-      else if (backendReadOnly) body.append(node('p', 'relocate-warn', '听音手帐库当前处于只读保护状态，无法写入、删除或导出。'));
+      else if (backendReadOnly) body.append(node('p', 'relocate-warn', '听音手帐库当前处于只读保护状态，无法写入或删除（仍可导出备份）。'));
       else if (!backendAvailable) body.append(node('p', 'relocate-warn', '听音手帐库当前不可用，原文件已保留。'));
       if (resolvedMode === 'edition' && memberAssetIds.length > 100) {
         body.append(node('p', 'relocate-warn', '当前唱片超过 100 首曲目上限，无法新建唱片手帐，可改为记录单曲手帐。'));
@@ -1458,7 +1544,7 @@
       }
       if (infoBanner) body.append(node('p', 'pre-summary', infoBanner));
 
-      if (writable) {
+      if (canExport()) {
         const exportBar = node('div', 'jrn-a');
         const exportMd = button('导出 Markdown', 'button', () => runExport('md', 'all'));
         const exportJson = button('导出 JSON', 'button', () => runExport('json', 'all'));
@@ -1497,15 +1583,29 @@
         editorSec.append(textarea, counterMeta);
 
         if (!editing) {
-          const captureLabel = node('label', 'relocate-check');
-          const captureInput = node('input');
-          captureInput.type = 'checkbox';
-          captureInput.checked = capturePlayback;
-          captureInput.disabled = submitting;
-          captureInput.dataset.journalCapture = 'true';
-          captureInput.addEventListener('change', () => { capturePlayback = Boolean(captureInput.checked); });
-          captureLabel.append(captureInput, node('span', '', '记录此刻播放状态'));
-          editorSec.append(captureLabel);
+          if (resolvedMode === 'track') {
+            const markRow = node('div', 'jrn-a');
+            const markBtn = button(markedAnchor ? `重新锁定时间点（当前 ${formatSecShort(markedAnchor.positionSec)}）` : '锁定此刻时间锚点', 'button', () => runMarkPlayhead());
+            markBtn.disabled = submitting;
+            markRow.append(markBtn);
+            if (markedAnchor) {
+              const clearMark = button('放弃时间锚点', 'button subtle', () => { markedAnchor = null; renderDialog(); });
+              clearMark.disabled = submitting;
+              markRow.append(clearMark);
+            }
+            editorSec.append(markRow);
+          }
+          if (!markedAnchor) {
+            const captureLabel = node('label', 'relocate-check');
+            const captureInput = node('input');
+            captureInput.type = 'checkbox';
+            captureInput.checked = capturePlayback;
+            captureInput.disabled = submitting;
+            captureInput.dataset.journalCapture = 'true';
+            captureInput.addEventListener('change', () => { capturePlayback = Boolean(captureInput.checked); });
+            captureLabel.append(captureInput, node('span', '', '记录此刻播放状态'));
+            editorSec.append(captureLabel);
+          }
         }
 
         const editorActions = node('div', 'jrn-a');
@@ -1556,8 +1656,23 @@
           }
           const snapText = formatJournalSnapshot(entry.playbackSnapshot);
           if (snapText) meta.append(node('small', '', `回放快照：${snapText}`));
+          if (entry.anchor && Number.isFinite(entry.anchor.positionSec)) {
+            meta.append(node('small', 'is-detected', `时间锚点：${formatSecShort(entry.anchor.positionSec)}`));
+          }
           const contentEl = node('p', 'jrn-b', entry.body || '');
           card.append(meta, contentEl);
+
+          if (writable && entry.anchor && entry.orphaned !== true) {
+            const replayRow = node('div', 'jrn-a');
+            const btn0 = button('从此处复听', 'button', () => runReplayAnchor(entry, 0));
+            const btn2 = button('提前 2 秒', 'button subtle', () => runReplayAnchor(entry, 2000));
+            const btn5 = button('提前 5 秒', 'button subtle', () => runReplayAnchor(entry, 5000));
+            btn0.disabled = submitting;
+            btn2.disabled = submitting;
+            btn5.disabled = submitting;
+            replayRow.append(btn0, btn2, btn5);
+            card.append(replayRow);
+          }
 
           if (writable) {
             const rowActions = node('div', 'jrn-a');
@@ -1669,12 +1784,16 @@
       const yieldText = batch.yieldReason ? `（${BATCH_YIELD_LABELS[batch.yieldReason] || batch.yieldReason}）` : '';
       const hasFailures = Number(batch.failed) > 0;
       body.append(paragraph(`状态：${statusText}${batch.status === 'completed' && hasFailures ? '（含失败项）' : ''}${yieldText}`));
+      const unitLabel = batch.granularity === 'editions' ? '版本' : '轨';
+      const memberSuffix = batch.granularity === 'editions' && Number(batch.membersTotal) > 0
+        ? `（成员进度 ${batch.membersCompleted ?? 0}/${batch.membersTotal} 轨）`
+        : '';
       body.append(paragraph(
-        `总计 ${batch.total ?? 0} 轨 · 已保存 ${batch.completed ?? 0} · 已跳过 ${batch.skipped ?? 0} · 失败 ${batch.failed ?? 0} · 待处理 ${batch.remaining ?? 0}`,
+        `总计 ${batch.total ?? 0} ${unitLabel}${memberSuffix} · 已保存 ${batch.completed ?? 0} · 已跳过 ${batch.skipped ?? 0} · 失败 ${batch.failed ?? 0} · 待处理 ${batch.remaining ?? 0}`,
         'dialog-note'
       ));
       body.append(paragraph(
-        '仅由用户显式触发，单并发且独占播放/ABX 时立即让路；支持本次运行内让路续扫，重启应用后需重新发起（已测且未过期曲目会自动跳过）。',
+        '仅由用户显式触发，单并发且独占播放/ABX 时立即让路；重启后不自动开扫，可显式恢复中断计划并以 SQLite 实际记录复核。',
         'dialog-note'
       ));
       if (Array.isArray(batch.errors) && batch.errors.length) {
@@ -1696,6 +1815,18 @@
           stopBatchDialogPolling();
           const res = await invoke('hifi:batchCancel', batch.jobId ? {jobId: batch.jobId} : {});
           if (res?.state) renderBatch(res.state);
+        }));
+      }
+      if (!canCancel && batch.interruptedJob?.resumable && batchCancelAllowed) {
+        actions.append(button(`恢复上次中断计划（${batch.interruptedJob.targetCount} 项）`, 'button primary', async () => {
+          const resumed = await invoke('hifi:batchStart', {resumeJobId: batch.interruptedJob.jobId});
+          if (resumed) renderBatch(resumed);
+        }));
+      }
+      if (!canCancel && batchCancelAllowed) {
+        actions.append(button('按发行版整碟分析', 'button', async () => {
+          const startedEd = await invoke('hifi:batchStart', {granularity: 'editions'});
+          if (startedEd) renderBatch(startedEd);
         }));
       }
       actions.append(button('刷新状态', 'button subtle', async () => {
@@ -1721,10 +1852,24 @@
       }
     };
     if (Array.isArray(trackIds) && trackIds.length) {
-      const started = await invoke('hifi:batchStart', {trackIds});
+      const started = await invoke('hifi:batchStart', {trackIds}, {quiet: true});
       if (started) renderBatch(started);
       else if (isCurrent()) {
-        body.replaceChildren(paragraph('未能启动后台批量分析，请确认当前不处于只读/恢复模式后重试。', 'dialog-note'));
+        const cur = await invoke('hifi:batchState', {}, {quiet: true});
+        if (cur && (cur.status === 'running' || cur.status === 'yielded') && cur.jobId) {
+          renderBatch(cur);
+          body.append(paragraph('已有正在进行的批量分析任务。你可以继续等待，或确认取消旧任务并替换为本次分析。', 'dialog-note'));
+          body.append(button('取消旧任务并启动本次分析', 'button', async () => {
+            const replaced = await invoke('hifi:batchStart', {
+              trackIds,
+              replaceJobId: cur.jobId,
+              replaceRevision: cur.revision
+            });
+            if (replaced) renderBatch(replaced);
+          }));
+        } else {
+          body.replaceChildren(paragraph('未能启动后台批量分析，请确认当前不处于只读/恢复模式后重试。', 'dialog-note'));
+        }
       }
     } else {
       const current = await invoke('hifi:batchState', {}, {quiet: true});
@@ -1733,6 +1878,9 @@
   }
   function renderQualityView(content, qv, {onBack, onFilter, onSort, onOpenAlbum, onRegisterRoving}) {
     content.append(button('返回', 'back-button', onBack, 'back'));
+    if (qv.storageStatus === 'unavailable') {
+      content.append(paragraph('测量数据库当前不可用（原文件已保留，未统计为“已测量 0”）。', 'dialog-note'));
+    }
     const filterRow = node('div', 'quality-filter-bar');
     filterRow.setAttribute('role', 'group');
     filterRow.setAttribute('aria-label', '成色筛选');
@@ -1899,12 +2047,13 @@
           });
         }
       }
-      if (playableIds.length > 1) {
+      const allOrderIds = ordered.filter(t => t && t.id).map(t => t.id);
+      if (allOrderIds.length > 1) {
         actions.push({
           label: '连续性只读预检…', icon: 'signal',
           run: async () => {
             const reqRev = dialogRevision;
-            const preview = await invoke('library:continuityPreview', {trackIds: playableIds});
+            const preview = await invoke('library:continuityPreview', {trackIds: allOrderIds});
             if (!preview || reqRev !== dialogRevision) return;
             openContinuityPreviewDialog(preview, menuTitle);
           }
@@ -1944,12 +2093,13 @@
     ];
     if (list.some(t => typeof t?.assetId === 'string' && t.assetId)) {
       actions.push({label: '管理版本分组…', icon: 'album', run: () => openEditionManagerDialog({tracks: list, onDone})});
-      if (playableIds.length > 1) {
+      const selectedOrderIds = list.filter(t => t && t.id).map(t => t.id);
+      if (selectedOrderIds.length > 1) {
         actions.push({
           label: '连续性只读预检…', icon: 'signal',
           run: async () => {
-            const preview = await invoke('library:continuityPreview', {trackIds: playableIds});
-            if (preview) openContinuityPreviewDialog(preview, `已选 ${playableIds.length} 首`);
+            const preview = await invoke('library:continuityPreview', {trackIds: selectedOrderIds});
+            if (preview) openContinuityPreviewDialog(preview, `已选 ${selectedOrderIds.length} 首`);
           }
         });
       }
@@ -2633,6 +2783,7 @@
     for (let i = 0; i < count; i++) {
       const t = i / (count - 1);
       const freq = Math.pow(10, logMin + (logMax - logMin) * t);
+      const outOfBand = freq > fs * 0.45;
       const evalFreq = Math.min(freq, fs * 0.495);
       const w = 2 * Math.PI * evalFreq / fs;
       const cw = Math.cos(w), sw = Math.sin(w);
@@ -2647,7 +2798,7 @@
         const den = dr * dr + di * di;
         if (den > 1e-24) db += 10 * Math.log10(Math.max(1e-24, num / den));
       }
-      out.push({freq, db});
+      out.push({freq, db, outOfBand});
     }
     return out;
   }
@@ -2744,10 +2895,12 @@
         ctx.strokeStyle = colors.label;
         ctx.lineWidth = 1.5;
         ctx.beginPath?.();
-        compareResponse.forEach((pt, i) => {
+        let startedCompare = false;
+        for (const pt of compareResponse) {
+          if (pt.outOfBand) break;
           const x = xOf(pt.freq), y = yOf(pt.db);
-          if (i === 0) ctx.moveTo?.(x, y); else ctx.lineTo?.(x, y);
-        });
+          if (!startedCompare) { ctx.moveTo?.(x, y); startedCompare = true; } else ctx.lineTo?.(x, y);
+        }
         ctx.stroke?.();
         ctx.restore?.();
       }
@@ -2755,11 +2908,13 @@
       ctx.strokeStyle = colors.curve;
       ctx.lineWidth = 2;
       ctx.beginPath?.();
-      response.forEach((pt, i) => {
+      let startedMain = false;
+      for (const pt of response) {
+        if (pt.outOfBand) break;
         if (pt.db > 0.05) overZero = true;
         const x = xOf(pt.freq), y = yOf(pt.db);
-        if (i === 0) ctx.moveTo?.(x, y); else ctx.lineTo?.(x, y);
-      });
+        if (!startedMain) { ctx.moveTo?.(x, y); startedMain = true; } else ctx.lineTo?.(x, y);
+      }
       ctx.stroke?.();
       if (overZero) {
         ctx.strokeStyle = colors.warn;
@@ -3008,14 +3163,48 @@
       presetRow.append(presetLabel, presetSelect);
       host.append(presetRow);
 
+      const globalOn = peqData.globalEnabled !== false;
+      const globalLabel = node('label', 'switch-row');
+      const globalCheck = node('input');
+      globalCheck.type = 'checkbox';
+      globalCheck.id = 'peqGlobalEnableCheck';
+      globalCheck.checked = globalOn;
+      globalCheck.disabled = !peqWritable || busy;
+      globalCheck.addEventListener('change', async () => {
+        if (!peqWritable || busy) return;
+        const nextVal = Boolean(globalCheck.checked);
+        busy = true; render();
+        const res = await app.tryInvoke('audio:peqSave', {action: 'set-global-enabled', enabled: nextVal}, {isCurrent: current, quiet: true});
+        busy = false;
+        if (!current()) return;
+        if (res.ok) {
+          notify(nextVal ? '已恢复全局 PEQ 启用（下次开流生效）。' : '已全局旁路 PEQ（不丢失各 DAC 绑定，下次开流生效）。');
+          await refreshPeq();
+        } else {
+          if (!res.canceled) notify(res.error || '切换全局 PEQ 旁路失败。', {tone: 'error'});
+          render();
+        }
+      });
+      globalLabel.append(globalCheck, node('span', '', globalOn ? '全局 PEQ 开关（已开启）' : '全局 PEQ 开关（当前已全局旁路，保留各 DAC 绑定）'));
+      host.append(globalLabel);
+
       const enableLabel = node('label', 'switch-row');
       const enableCheck = node('input');
       enableCheck.type = 'checkbox';
       enableCheck.id = 'peqEnableCheck';
       enableCheck.checked = Boolean(isWasapi && selectedDeviceId && binding?.enabled === true && activePreset && binding.presetId === activePreset.id);
       enableCheck.disabled = !peqWritable || !isWasapi || !selectedDeviceId || !activePreset || busy;
-      enableLabel.append(enableCheck, node('span', '', '为此 DAC 启用所选 PEQ（默认关闭，下次开流生效）'));
+      enableLabel.append(enableCheck, node('span', '', globalOn
+        ? '为此 DAC 启用所选 PEQ（默认关闭，下次开流生效）'
+        : '为此 DAC 启用所选 PEQ（全局旁路中，当前不会实际生效）'));
       host.append(enableLabel);
+      if (activePreset?.compatibility?.rates) {
+        const compatRates = Object.entries(activePreset.compatibility.rates)
+          .map(([r, info]) => `${Math.round(Number(r) / 1000 * 10) / 10}k:${info?.ok ? '✓' : '超带'}`)
+          .join(' · ');
+        const sug = Number.isFinite(activePreset.compatibility.suggestedPreampDb) ? ` · 建议 Preamp ${activePreset.compatibility.suggestedPreampDb.toFixed(1)} dB` : '';
+        host.append(paragraph(`采样率兼容（0.45×fs 上限）：${compatRates}${sug}`));
+      }
 
       const applyNowLabel = node('label', 'switch-row');
       const applyNowCheck = node('input');
@@ -3376,6 +3565,13 @@
         const pSr = getSampleRate();
         pBox.append(node('strong', '', 'AutoEQ 导入只读预览'));
         pBox.append(paragraph(`有效段数 ${pBands.length} · Preamp ${pPre.toFixed(1)} dB · 忽略 OFF ${importPreview.ignoredOffCount ?? 0} 段 · ${importPreview.lineCount ?? 0} 行 / ${importPreview.byteSize ?? 0} B`));
+        if (importPreview.compatibility?.rates) {
+          const compatText = Object.entries(importPreview.compatibility.rates)
+            .map(([r, info]) => `${Math.round(Number(r) / 1000 * 10) / 10}k:${info?.ok ? '✓' : '超带'}`)
+            .join(' · ');
+          const sugText = Number.isFinite(importPreview.compatibility.suggestedPreampDb) ? ` · 建议 Preamp ${importPreview.compatibility.suggestedPreampDb.toFixed(1)} dB` : '';
+          pBox.append(paragraph(`多采样率兼容性（0.45×fs）：${compatText}${sugText}`));
+        }
         const nameRow = node('div', 'dialog-row');
         const nameLabel = node('label', '', '导入预设名');
         const nameInput = node('input');
@@ -3465,6 +3661,12 @@
       if (!data) {
         resultHost.append(paragraph('无法读取发行版本对照数据。', 'dialog-note'));
         return;
+      }
+      if (data.storageStatus === 'unavailable') {
+        resultHost.append(paragraph('测量数据库当前不可用，无法读取已有测量；原文件已保留。', 'dialog-note'));
+      }
+      if (data.evidenceState === 'stale' || data.retryRequired) {
+        resultHost.append(paragraph('此对照结果基于旧曲库快照，请刷新后再判断。', 'dialog-note'));
       }
       const fmtVal = (v, unit = '') => Number.isFinite(v) ? `${v.toFixed(2)}${unit}` : '未知';
       const fmtDelta = (v, unit = '') => Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}${unit}` : '—';
@@ -3594,6 +3796,12 @@
       `只读预检 · 硬件实测：未取得（hardwareMeasured = false）· 连续 SRC 门控：${preview.continuousSrcEnabled ? '已显式开启' : '默认关闭'} · 实际播放时仍须重新核验。`,
       'dialog-note'
     ));
+    if (preview.evidenceState === 'stale' || preview.retryRequired) {
+      body.append(paragraph(
+        '提示：此结果基于旧曲库或输出快照，请刷新后重新预检。',
+        'dialog-note'
+      ));
+    }
     if (preview.libraryRevision != null || preview.outputRevision != null) {
       body.append(paragraph(
         `快照修订：曲库 #${preview.libraryRevision ?? '—'} · 输出 #${preview.outputRevision ?? '—'}`,
@@ -3611,7 +3819,7 @@
         const routeLabel = b.route ? `（${CONTINUITY_ROUTE_LABELS[b.route] || b.route}）` : '';
         const reasonLabel = CONTINUITY_REASON_LABELS[b.reason] || b.reason;
         const pregapSuffix = Number.isInteger(b.pregapFrames) && b.pregapFrames > 0
-          ? ` · 预间隙 ${b.pregapFrames} 帧 (${(b.pregapFrames / 75).toFixed(2)}s) 未含于播放区间`
+          ? ` · 预间隙 ${b.pregapFrames} 帧 (${(b.pregapFrames / 75).toFixed(2)}s)${b.pregapNotice ? `（${b.pregapNotice}）` : ''}`
           : '';
         listWrap.append(paragraph(
           `#${b.fromIndex + 1}→#${b.toIndex + 1} · ${statusLabel}${routeLabel}：${reasonLabel}${pregapSuffix}`,

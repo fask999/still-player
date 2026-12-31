@@ -2,6 +2,7 @@
 
 const {DR_METRIC_ID} = require('./quality-query');
 const {compareAuthoritativeTrackOrder} = require('./listening-unit');
+const {classifyMeasurementValidity} = require('./measurement-validity');
 
 const MAX_COMPARISON_MEMBERS = 100;
 const EDITION_COMPARISON_VERSION = 'still-edition-comparison-v1';
@@ -13,7 +14,7 @@ function validEditionKey(value) {
 function validateEditionComparisonInput(value) {
   const fail = () => { throw new TypeError('发行版本对照参数无效。'); };
   if (!value || ![null, Object.prototype].includes(Object.getPrototypeOf(value))) fail();
-  const allowed = new Set(['scope', 'leftEditionKey', 'rightEditionKey']);
+  const allowed = new Set(['scope', 'leftEditionKey', 'rightEditionKey', 'cursor', 'limit', 'libraryRevision']);
   for (const key of Reflect.ownKeys(value)) {
     const desc = Object.getOwnPropertyDescriptor(value, key);
     if (typeof key !== 'string' || !allowed.has(key) || !desc || !Object.hasOwn(desc, 'value')) fail();
@@ -23,7 +24,13 @@ function validateEditionComparisonInput(value) {
   const leftEditionKey = value.leftEditionKey.trim();
   const rightEditionKey = value.rightEditionKey.trim();
   if (leftEditionKey === rightEditionKey) throw new TypeError('请选择两个不同的发行版本进行对照。');
-  return {scope: 'edition-comparison', leftEditionKey, rightEditionKey};
+  const cursor = value.cursor === undefined ? 0 : value.cursor;
+  const limit = value.limit === undefined ? MAX_COMPARISON_MEMBERS : value.limit;
+  if (!Number.isSafeInteger(cursor) || cursor < 0) fail();
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_COMPARISON_MEMBERS) fail();
+  const libraryRevision = value.libraryRevision === undefined ? null : value.libraryRevision;
+  if (libraryRevision !== null && (!Number.isSafeInteger(libraryRevision) || libraryRevision < 0)) fail();
+  return {scope: 'edition-comparison', leftEditionKey, rightEditionKey, cursor, limit, libraryRevision};
 }
 
 function pairKeyForTrack(track) {
@@ -47,18 +54,13 @@ function deltaIfBothCurrent(leftRow, rightRow, field) {
   return Math.round((b - a) * 1000) / 1000;
 }
 
-function projectMember(track, metrics) {
+function projectMember(track, metrics, {storageUnavailable = false} = {}) {
+  const validity = classifyMeasurementValidity(metrics, {storageUnavailable});
   const hasMetrics = Boolean(metrics && typeof metrics === 'object');
   const stale = Boolean(hasMetrics && metrics.stale === true);
-  const hasScalar = Boolean(hasMetrics && (
-    finiteOrNull(metrics.lufs) !== null ||
-    finiteOrNull(metrics.truePeak) !== null ||
-    finiteOrNull(metrics.drScore) !== null
-  ));
-  const versionCurrent = Boolean(hasMetrics && metrics.algorithmVersion === 'still-pcm-analysis-v2');
-  const historical = Boolean(hasMetrics && (metrics.historical === true || (hasScalar && !versionCurrent)));
-  const measuredCurrent = hasScalar && versionCurrent && !stale && !historical;
-  const measuredHistorical = hasScalar && (stale || historical || !versionCurrent);
+  const measuredCurrent = validity.state === 'current';
+  const measuredHistorical = validity.state === 'historical';
+  const historical = measuredHistorical;
   const truePeak = finiteOrNull(metrics?.truePeak);
   const clippedSamples = Number.isSafeInteger(metrics?.clippedSamples) && metrics.clippedSamples >= 0 ? metrics.clippedSamples : null;
   const clippingRisk = Boolean((truePeak !== null && truePeak > 0) || (clippedSamples !== null && clippedSamples > 0));
@@ -84,6 +86,8 @@ function projectMember(track, metrics) {
     codec: typeof track.codec === 'string' ? track.codec : null,
     measuredCurrent,
     measuredHistorical,
+    validityState: validity.state,
+    validityReason: validity.reason,
     stale,
     historical,
     lufs: finiteOrNull(metrics?.lufs),
@@ -98,15 +102,19 @@ function projectMember(track, metrics) {
   });
 }
 
-function summarizeEdition(editionKey, rawTracks, albumMeasurement, metricsMap) {
+function summarizeEdition(editionKey, rawTracks, albumMeasurement, metricsMap, {storageUnavailable = false} = {}) {
   const ordered = (Array.isArray(rawTracks) ? rawTracks : []).slice().sort(compareAuthoritativeTrackOrder);
   const truncated = ordered.length > MAX_COMPARISON_MEMBERS;
-  const members = ordered.map(track => projectMember(track, metricsMap.get(track.id) || null));
+  const members = ordered.map(track => projectMember(track, metricsMap.get(track.id) || null, {storageUnavailable}));
 
   let measuredCurrentCount = 0;
   let measuredHistoricalCount = 0;
   let unmeasuredCount = 0;
+  let unavailableCount = 0;
   let clippingRiskCount = 0;
+  let truePeakCoverage = 0;
+  let clippingCoverage = 0;
+  let drCoverage = 0;
   let preEmphasisCount = 0;
   let maxTruePeakDbtp = null;
   let minDrScore = null;
@@ -115,15 +123,27 @@ function summarizeEdition(editionKey, rawTracks, albumMeasurement, metricsMap) {
   const channelCounts = new Set();
 
   for (const m of members) {
-    if (m.measuredCurrent) measuredCurrentCount += 1;
-    else if (m.measuredHistorical) measuredHistoricalCount += 1;
+    if (m.validityState === 'current') measuredCurrentCount += 1;
+    else if (m.validityState === 'historical') measuredHistoricalCount += 1;
+    else if (m.validityState === 'unavailable') unavailableCount += 1;
     else unmeasuredCount += 1;
-    if (m.clippingRisk) clippingRiskCount += 1;
     if (m.preEmphasisStatus && m.preEmphasisStatus !== 'none') preEmphasisCount += 1;
-    if (m.truePeak !== null) maxTruePeakDbtp = maxTruePeakDbtp === null ? m.truePeak : Math.max(maxTruePeakDbtp, m.truePeak);
-    if (m.drScore !== null) {
-      minDrScore = minDrScore === null ? m.drScore : Math.min(minDrScore, m.drScore);
-      maxDrScore = maxDrScore === null ? m.drScore : Math.max(maxDrScore, m.drScore);
+    // v1.7 validity isolation: main summary peak, clipping risk, and DR range
+    // ONLY aggregate current valid measurements — never historical/stale rows.
+    if (m.measuredCurrent) {
+      if (m.truePeak !== null) {
+        truePeakCoverage += 1;
+        maxTruePeakDbtp = maxTruePeakDbtp === null ? m.truePeak : Math.max(maxTruePeakDbtp, m.truePeak);
+      }
+      if (m.truePeak !== null || m.clippedSamples !== null) {
+        clippingCoverage += 1;
+        if (m.clippingRisk) clippingRiskCount += 1;
+      }
+      if (m.drScore !== null) {
+        drCoverage += 1;
+        minDrScore = minDrScore === null ? m.drScore : Math.min(minDrScore, m.drScore);
+        maxDrScore = maxDrScore === null ? m.drScore : Math.max(maxDrScore, m.drScore);
+      }
     }
     if (m.sampleRate !== null) sampleRates.add(m.sampleRate);
     if (m.channels !== null) channelCounts.add(m.channels);
@@ -132,6 +152,7 @@ function summarizeEdition(editionKey, rawTracks, albumMeasurement, metricsMap) {
   // Whole-album integrated LUFS is ONLY reported from a verified, fresh, complete
   // analysis_kind='album' measurement — never as an arithmetic average of tracks.
   const completeAlbumMeasurement = Boolean(
+    !storageUnavailable &&
     !truncated &&
     members.length > 0 &&
     albumMeasurement &&
@@ -142,6 +163,7 @@ function summarizeEdition(editionKey, rawTracks, albumMeasurement, metricsMap) {
   );
   const albumIntegratedLufs = completeAlbumMeasurement ? finiteOrNull(albumMeasurement.integratedLufs) : null;
   const first = ordered[0] || null;
+  const coverageComplete = !storageUnavailable && ordered.length <= 2000;
   return {
     summary: Object.freeze({
       editionKey,
@@ -152,9 +174,21 @@ function summarizeEdition(editionKey, rawTracks, albumMeasurement, metricsMap) {
       totalTracks: ordered.length,
       displayedTracks: Math.min(members.length, MAX_COMPARISON_MEMBERS),
       truncated,
+      coverageComplete,
       measuredCurrentCount,
       measuredHistoricalCount,
       unmeasuredCount,
+      unavailableCount,
+      coverage: Object.freeze({
+        total: ordered.length,
+        current: measuredCurrentCount,
+        historical: measuredHistoricalCount,
+        missing: unmeasuredCount,
+        unavailable: unavailableCount
+      }),
+      truePeakCoverage,
+      clippingCoverage,
+      drCoverage,
       clippingRiskCount,
       preEmphasisCount,
       completeAlbumMeasurement,
@@ -176,13 +210,21 @@ function buildEditionComparison({
   rightTracks = [],
   leftAlbumMeasurement = null,
   rightAlbumMeasurement = null,
-  trackMetricsById = new Map()
+  trackMetricsById = new Map(),
+  cursor = 0,
+  limit = MAX_COMPARISON_MEMBERS,
+  storageStatus = 'ready',
+  unavailableReason = null,
+  evidenceState = 'current',
+  retryRequired = false,
+  libraryRevision = null
 } = {}) {
+  const storageUnavailable = storageStatus === 'unavailable' || storageStatus === 'read-only';
   const metricsMap = trackMetricsById instanceof Map
     ? trackMetricsById
     : new Map(Object.entries(trackMetricsById || {}));
-  const left = summarizeEdition(leftEditionKey, leftTracks, leftAlbumMeasurement, metricsMap);
-  const right = summarizeEdition(rightEditionKey, rightTracks, rightAlbumMeasurement, metricsMap);
+  const left = summarizeEdition(leftEditionKey, leftTracks, leftAlbumMeasurement, metricsMap, {storageUnavailable});
+  const right = summarizeEdition(rightEditionKey, rightTracks, rightAlbumMeasurement, metricsMap, {storageUnavailable});
 
   const leftCounts = new Map();
   for (const m of left.members) {
@@ -292,10 +334,16 @@ function buildEditionComparison({
     comparabilityNotes.push(`存在 ${ambiguousCount} 项碟号/曲号重复或缺失曲目，已标为待手工核对，未按数组下标强行配对。`);
   }
 
-  const rowsTruncated = rows.length > MAX_COMPARISON_MEMBERS;
-  const displayedRows = rowsTruncated ? rows.slice(0, MAX_COMPARISON_MEMBERS) : rows;
+  const pageStart = Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0;
+  const pageLimit = Number.isSafeInteger(limit) && limit >= 1 ? Math.min(limit, MAX_COMPARISON_MEMBERS) : MAX_COMPARISON_MEMBERS;
+  const displayedRows = rows.slice(pageStart, pageStart + pageLimit);
+  const nextCursor = pageStart + displayedRows.length < rows.length ? pageStart + displayedRows.length : null;
+  const rowsTruncated = rows.length > displayedRows.length;
   if (rowsTruncated) {
-    comparabilityNotes.push(`配对明细共 ${rows.length} 行，受界面上限约束仅展示前 ${MAX_COMPARISON_MEMBERS} 行；未测覆盖统计与批量补测仍覆盖完整版本曲目。`);
+    comparabilityNotes.push(`配对明细共 ${rows.length} 行，当前展示 ${pageStart + 1}–${pageStart + displayedRows.length} 行；未测覆盖统计与批量补测仍覆盖完整版本曲目。`);
+  }
+  if (storageUnavailable) {
+    comparabilityNotes.push('测量数据库当前不可用，无法读取已有测量结果；原文件已保留，未将其统计为“未测量”。');
   }
 
   const albumLufsDelta = left.summary.albumIntegratedLufs !== null && right.summary.albumIntegratedLufs !== null
@@ -306,6 +354,12 @@ function buildEditionComparison({
     version: EDITION_COMPARISON_VERSION,
     scope: 'edition-comparison',
     readOnly: true,
+    storageStatus,
+    unavailableReason: storageUnavailable ? unavailableReason : null,
+    evidenceState: evidenceState === 'stale' ? 'stale' : 'current',
+    retryRequired: Boolean(retryRequired),
+    libraryRevision,
+    coverageComplete: left.summary.coverageComplete && right.summary.coverageComplete,
     metricId: DR_METRIC_ID,
     left: left.summary,
     right: right.summary,
@@ -317,6 +371,9 @@ function buildEditionComparison({
       rightOnlyCount,
       totalRows: rows.length,
       displayedRows: displayedRows.length,
+      cursor: pageStart,
+      limit: pageLimit,
+      nextCursor,
       truncated: rowsTruncated
     }),
     rows: Object.freeze(displayedRows),

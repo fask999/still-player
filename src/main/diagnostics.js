@@ -108,6 +108,20 @@ function verification(raw) {
   return compact({selectedPlaybackReadback: bool(own(raw, 'selectedPlaybackReadback')),
     subscriptionFullSong: bool(own(raw, 'subscriptionFullSong')), actualDacRate: null});
 }
+function signalVerdictView(raw) {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const integrity = enumValue(own(raw, 'integrity'), new Set(['verified', 'modified', 'unknown']));
+  if (!integrity) return undefined;
+  const transport = enumValue(own(raw, 'transport'), new Set(['pcm', 'dsd', 'dop', 'unknown'])) || 'unknown';
+  const evidenceLevel = enumValue(own(raw, 'evidenceLevel'), new Set(['submitted', 'processed', 'planned', 'none'])) || 'none';
+  const bp = own(raw, 'bitPerfect');
+  const bitPerfect = bp === true ? true : bp === false ? false : null;
+  const reasonCodes = safeArray(own(raw, 'reasonCodes'), 16, v => (typeof v === 'string' && /^[A-Z0-9_]{1,48}$/.test(v) ? v : undefined));
+  if (reasonCodes?.includes('ABX_ACTIVE')) {
+    return {integrity: 'unknown', transport: 'unknown', bitPerfect: null, evidenceLevel: 'none', reasonCodes: ['ABX_ACTIVE'], hardwareMeasured: false};
+  }
+  return compact({integrity, transport, bitPerfect, evidenceLevel, reasonCodes: reasonCodes || [], hardwareMeasured: false});
+}
 function player(raw, allowLocalPath = true) {
   if (!raw || typeof raw !== 'object') return undefined;
   const result = {state: enumValue(own(raw, 'state'), STATES), source: enumValue(own(raw, 'source'), SOURCES), lastSource: enumValue(own(raw, 'lastSource'), SOURCES),
@@ -116,6 +130,7 @@ function player(raw, allowLocalPath = true) {
     currentTrackId: own(raw, 'currentTrackId') === null ? null : id(own(raw, 'currentTrackId')), currentTrack: own(raw, 'currentTrack') === null ? null : metadata(own(raw, 'currentTrack'), allowLocalPath &&
       (own(raw, 'source') === 'local' || own(raw, 'lastSource') === 'local')),
     output: output(own(raw, 'output')), outputConnection: connection(own(raw, 'outputConnection')),
+    signalVerdict: signalVerdictView(own(raw, 'signalVerdict')),
     errorCode: errorCode(raw), fullSongVerified: bool(own(raw, 'fullSongVerified')), actualDacRate: null, ...readHealth(raw)};
   result.pending = bool(own(raw, 'pending')); result.controlsReady = bool(own(raw, 'controlsReady'));
   result.lifecyclePhase = enumValue(own(raw, 'lifecyclePhase'), new Set(['closed', 'starting', 'closing', 'ready']));

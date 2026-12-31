@@ -28,17 +28,27 @@ function projection(track, position, preOverrides = null) {
 function createAnalysisStore({dataDir, persistUIState = true, sealEnabled = true, maxBudgetBytes,
   trustedReadTimeoutMs = DEFAULT_TRUSTED_READ_TIMEOUT_MS, record = () => {}} = {}) {
   let worker, sequence = 0, closed = false, done = Promise.resolve(), latestConfirmedRevision = null;
-  let disabled = !persistUIState || process.env.STILL_SMOKE_TEST === '1';
+  const readOnlyInit = !persistUIState || process.env.STILL_SMOKE_TEST === '1';
+  let disabled = readOnlyInit;
+  let lastDisableCode = readOnlyInit ? 'ERR_ANALYSIS_READ_ONLY' : null;
   const sealing = Boolean(sealEnabled);
   let waveformReady = false;
   const pending = new Map();
   function clearPendingTimer(entry) {
     if (entry?.timer) {clearTimeout(entry.timer); entry.timer = null;}
   }
+  function storageStatus() {
+    if (readOnlyInit) return 'read-only';
+    if (disabled || closed) return 'unavailable';
+    return 'ready';
+  }
   function disable(code) {
     if (!disabled) {
       disabled = true;
-      try {record('analysis-store-disabled', {level: 'warning', code});} catch {}
+      lastDisableCode = typeof code === 'string' && code ? code : 'ERR_ANALYSIS_UNAVAILABLE';
+      try {record('analysis-store-disabled', {level: 'warning', code: lastDisableCode});} catch {}
+    } else if (!lastDisableCode && typeof code === 'string' && code) {
+      lastDisableCode = code;
     }
     latestConfirmedRevision = null;
     for (const entry of pending.values()) {clearPendingTimer(entry); entry.resolve(null);}
@@ -123,10 +133,45 @@ function createAnalysisStore({dataDir, persistUIState = true, sealEnabled = true
       return send('save', {kind, key, version, helperIdentity, profileHash: canonicalProfileHash(request),
         request: canonicalRequest, value, members, measuredAt});
     },
-    async quality(input) {return await send('quality', qualityInput(input)) || emptyQuality();},
+    getStatus() {
+      return Object.freeze({storageStatus: storageStatus(), unavailableReason: storageStatus() === 'ready' ? null : lastDisableCode});
+    },
+    async quality(input) {
+      const validated = qualityInput(input);
+      const currentStatus = storageStatus();
+      if (currentStatus !== 'ready') {
+        return {...emptyQuality(), storageStatus: currentStatus, unavailableReason: lastDisableCode};
+      }
+      if (!worker) {
+        return {...emptyQuality(), storageStatus: 'ready', unavailableReason: null};
+      }
+      const busy = pending.size >= 64;
+      const result = await send('quality', validated);
+      if (result) return {...result, storageStatus: 'ready', unavailableReason: null};
+      const postStatus = storageStatus();
+      return {
+        ...emptyQuality(),
+        storageStatus: postStatus === 'ready' ? 'unavailable' : postStatus,
+        unavailableReason: lastDisableCode || (busy ? 'ERR_ANALYSIS_QUEUE_FULL' : 'ERR_ANALYSIS_UNAVAILABLE')
+      };
+    },
     async editionMetrics(editionKeys) {
-      if (!Array.isArray(editionKeys) || !editionKeys.length) return {tracks: {}, albums: {}};
-      return await send('editionMetrics', {editionKeys}) || {tracks: {}, albums: {}};
+      if (!Array.isArray(editionKeys) || !editionKeys.length) return {tracks: {}, albums: {}, storageStatus: storageStatus()};
+      const currentStatus = storageStatus();
+      if (currentStatus !== 'ready') {
+        return {tracks: {}, albums: {}, storageStatus: currentStatus, unavailableReason: lastDisableCode};
+      }
+      if (!worker) return {tracks: {}, albums: {}, storageStatus: 'ready', unavailableReason: null};
+      const busy = pending.size >= 64;
+      const result = await send('editionMetrics', {editionKeys});
+      if (result) return {...result, storageStatus: 'ready', unavailableReason: null};
+      const postStatus = storageStatus();
+      return {
+        tracks: {},
+        albums: {},
+        storageStatus: postStatus === 'ready' ? 'unavailable' : postStatus,
+        unavailableReason: lastDisableCode || (busy ? 'ERR_ANALYSIS_QUEUE_FULL' : 'ERR_ANALYSIS_UNAVAILABLE')
+      };
     },
     async trustedRead({kind, requestKey, trackId, expectedRevision, timeoutMs} = {}) {
       if (!sealing || disabled || closed || !worker) return null;

@@ -203,7 +203,7 @@ function meterBlocks(rate, layout) {
 
 // Polyphase bandlimited interpolation. The double-length ring gives each phase
 // a contiguous window. Include the input sample peak and flush the FIR at EOS.
-function truePeakMeter(channels, onIntersample = null) {
+function truePeakMeter(channels, onIntersample = null, {computeBoundaryBound = true} = {}) {
   const factor = 8, taps = 64, half = taps / 2;
   const history = Array.from({length: channels}, () => new Float64Array(taps * 2));
   const phases = Array.from({length: factor - 1}, (_, phase) => {
@@ -242,8 +242,10 @@ function truePeakMeter(channels, onIntersample = null) {
         const magn = Math.abs(value);
         if (magn > peak) peak = magn;
         if (onIntersample && magn > 1) onIntersample(currentFrame, c, p + 1, magn);
-        const bound = kadaneBound(coefficients, ring, start);
-        if (bound > boundaryPeak) boundaryPeak = bound;
+        if (computeBoundaryBound) {
+          const bound = kadaneBound(coefficients, ring, start);
+          if (bound > boundaryPeak) boundaryPeak = bound;
+        }
       }
     }
     cursor = (cursor + 1) % taps;
@@ -506,7 +508,11 @@ async function measure(decoder, budgetSeconds, includeStft, sampleMemory, includ
   const events = includeEvents && rawSourcePcm
     ? createPcmEventDetector({sampleRate: streamRate, channels: source.channels, totalFramesHint: range.frames})
     : null;
-  const peaks = truePeakMeter(source.channels, events ? (f, c, p, m) => events.recordIntersample(f, c, p, m) : null);
+  const peaks = truePeakMeter(
+    source.channels,
+    events ? (f, c, p, m) => events.recordIntersample(f, c, p, m) : null,
+    {computeBoundaryBound: Boolean(decoder.filterField)}
+  );
   const spectrum = spectrumMeter(streamRate, source.channels);
   const blocks = meterBlocks(streamRate, source.layout);
   const dr = dynamicRange(streamRate, source.channels);
@@ -1121,8 +1127,14 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
       for (const segment of rawSegments) { checkCancelled(signal); segments.push(await verify(segment)); }
       const request = buildCanonicalAnalysisRequest({job, segments, targetRates, maxOffsetFrames, alignmentMode});
       if (dsp?.filters) {
-        if (job === 'probe' || job === 'compare' || !dsp.filters.deemphasis) throw failure('REQUEST');
-        request.filters = dsp.filters;
+        const hasDeemph = typeof dsp.filters.deemphasis === 'string' && dsp.filters.deemphasis && dsp.filters.deemphasis !== 'none';
+        const hasPeq = typeof dsp.filters.peqSpec === 'string' && dsp.filters.peqSpec.length > 0 && dsp.filters.peqSpec !== '0';
+        if (job === 'probe' || job === 'compare' || (!hasDeemph && !hasPeq)) throw failure('REQUEST');
+        request.filters = {
+          deemphasis: hasDeemph ? dsp.filters.deemphasis : 'none',
+          peqSpec: hasPeq ? dsp.filters.peqSpec : '0',
+          preampDb: Number.isFinite(dsp.filters.preampDb) ? dsp.filters.preampDb : 0
+        };
         request.checkpointStrideFrames = Number.isInteger(dsp.checkpointStrideFrames) ? dsp.checkpointStrideFrames : 0;
         request.cacheDomain = 'filtered-pcm-v2';
       } else if (perTrackFilters) {
@@ -1163,8 +1175,8 @@ function createHifiAnalysis({executable, runtimeEnvironment = {}, scan = runWork
         return settled;
       }
       checkCancelled(signal);
-      const bypassFilterCache = request.cacheDomain === 'filtered-pcm-v2' && process.env.STILL_FILTER_CACHE === '0';
-      const isolated = includeStft || includeEvents || fresh || bypassFilterCache;
+      const bypassFilterCache = request.cacheDomain === 'filtered-pcm-v2' && (process.env.STILL_FILTER_CACHE === '0' || options.skipFilteredCache === true);
+      const isolated = includeStft || includeEvents || fresh || bypassFilterCache || options.skipFilteredCache === true;
       const cache = request.cacheDomain === 'filtered-pcm-v2' ? filteredCache : caches[job];
       const cacheLimit = request.cacheDomain === 'filtered-pcm-v2' ? 16 : CACHE_LIMITS[job];
       const cached = !isolated && cache.get(key);

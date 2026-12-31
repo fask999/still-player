@@ -135,6 +135,10 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
     // Invoke synchronously: a newer play/stop must cancel old pending commits
     // before any asynchronous library lookup, release probe or transport wait.
     const request = preserveVolume ? {...hint, preserveVolume} : hint;
+    if (hint.intent === 'play' ||
+        (hint.intent === 'command' && (EXCLUSIVE_ACQUIRE_METHODS.has(hint.method) || hint.method === 'peqSave'))) {
+      mayOwnOutput = true;
+    }
     context.barrier = cancelWrites(request);
     context.barrier.catch(() => {});
     intent = context;
@@ -287,10 +291,19 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
       const check = () => checkCurrentSource(LOCAL, expectedGeneration);
       check();
       if (previewLease) throw cancelled();
-      await engine.setEndLatch(request, {check});
-      check();
-      epoch++;
-      const state = await getState(); check(); return state;
+      normalOperations++;
+      const work = (async () => {
+        await engine.setEndLatch(request, {check});
+        check();
+        epoch++;
+        const state = await getState(); check(); return state;
+      })();
+      operations.add(work);
+      try {return await work;}
+      finally {
+        operations.delete(work);
+        normalOperations = Math.max(0, normalOperations - 1);
+      }
     },
     canRecoverPaused({generation: expectedGeneration, holdGeneration, action} = {}) {
       if (pendingPlayCount > 0) {
@@ -324,6 +337,7 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
       notifyExclusive('before-acquire');
       const begin = preemptPreview ? action => withNormalOutput(action, context) : action => action();
       return run(context, () => begin(async () => {
+        mayOwnOutput = true;
         const result = await engine.peqSave(payload, context);
         context.check();
         lastSource = LOCAL;
@@ -349,39 +363,86 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
       check();
       if (typeof engine.abLoop !== 'function') throw errorWith('ERR_AB_LOOP_UNSUPPORTED', '当前播放来源不支持 A-B 循环。');
       normalOperations++;
-      try {
+      const work = (async () => {
         const result = await engine.abLoop(request, {check});
         check();
         epoch++;
         return result;
-      } finally {normalOperations--;}
+      })();
+      operations.add(work);
+      try {return await work;}
+      finally {
+        operations.delete(work);
+        normalOperations = Math.max(0, normalOperations - 1);
+      }
     },
-    stopAndReleaseForCurrentSource({source, generation: expectedGeneration, signal, isCurrent = () => true, origin} = {}) {
+    stopAndReleaseForCurrentSource({source, generation: expectedGeneration, signal, isCurrent, origin} = {}) {
+      const defaultIsCurrent = () => true;
+      const hasCustomIsCurrent = isCurrent !== undefined;
+      const currentCheck = hasCustomIsCurrent ? isCurrent : defaultIsCurrent;
+      const wrapClaimant = (shared, claimantSignal, claimantIsCurrent, customCheck) => {
+        const entry = {signal: claimantSignal, isCurrent: claimantIsCurrent, active: true};
+        shared.claimants.add(entry);
+        if (!claimantSignal && !customCheck) return shared.work;
+        return new Promise((resolve, reject) => {
+          const onClaimantAbort = () => {
+            entry.active = false;
+            shared.checkClaimants();
+            reject(cancelled());
+          };
+          if (claimantSignal?.aborted || !claimantIsCurrent()) {
+            onClaimantAbort();
+            return;
+          }
+          claimantSignal?.addEventListener('abort', onClaimantAbort, {once: true});
+          shared.work.then(value => {
+            claimantSignal?.removeEventListener('abort', onClaimantAbort);
+            if (!entry.active || claimantSignal?.aborted || !claimantIsCurrent()) reject(cancelled());
+            else resolve(value);
+          }, err => {
+            claimantSignal?.removeEventListener('abort', onClaimantAbort);
+            reject(err);
+          });
+        });
+      };
       let context;
       try {
-        if (!['sleep-timer', 'end-latch'].includes(origin) || typeof isCurrent !== 'function') throw errorWith('STILL_CONTEXT_CHANGED', '定时停止上下文无效。');
-        if (signal?.aborted || !isCurrent()) throw cancelled();
+        if (!['sleep-timer', 'end-latch'].includes(origin) || typeof currentCheck !== 'function') throw errorWith('STILL_CONTEXT_CHANGED', '定时停止上下文无效。');
+        if (signal?.aborted || !currentCheck()) throw cancelled();
+        // A timer and EOS racing in the same generation must share the release proof
+        // while keeping their cancellation signals independent: cancelling a sleep timer
+        // must never abort an independently required EOS end-latch release.
+        if (!closed && source === LOCAL && timedStop && timedStop.origin !== origin &&
+            (timedStop.sourceGeneration === expectedGeneration || timedStop.generation === expectedGeneration)) {
+          return wrapClaimant(timedStop, signal, currentCheck, hasCustomIsCurrent);
+        }
         checkCurrentSource(source, expectedGeneration);
-        // A timer and EOS racing in the same generation must share the release proof.
-        if (timedStop?.generation === generation && timedStop.origin !== origin) return timedStop.work;
         if (typeof engine.stop !== 'function' || typeof engine.releaseOutput !== 'function') throw errorWith('STILL_OUTPUT_RELEASE_UNVERIFIED', '当前播放来源没有可核验的停止释放能力。');
         // Claim the generation and invalidate every older commit synchronously,
         // before entering an async read, snapshot, transport or release boundary.
         context = beginIntent({intent: 'command', source, method: 'stop', origin});
         context.origin = origin;
       } catch (error) {return Promise.reject(error);}
-      const cancel = () => {
+      const claimants = new Set();
+      const anyClaimantLive = () => {
+        for (const c of claimants) {
+          if (c.active && !c.signal?.aborted && c.isCurrent()) return true;
+        }
+        return false;
+      };
+      const cancelShared = () => {
         if (intent !== context || generation !== context.generation || context.signal.aborted) return;
         context.controller.abort(); epoch++;
         cancelWrites({intent: 'cancel', origin}).catch(() => {});
       };
+      const checkClaimants = () => {
+        if (!anyClaimantLive()) cancelShared();
+      };
       const coordinatorCheck = context.check;
       context.check = () => {
         coordinatorCheck();
-        if (signal?.aborted || !isCurrent()) {cancel(); throw cancelled();}
+        if (!anyClaimantLive()) {cancelShared(); throw cancelled();}
       };
-      signal?.addEventListener('abort', cancel, {once: true});
-      if (signal?.aborted) cancel();
       const work = run(context, () => withNormalOutput(async () => {
         await waitBarrier(context.barrier); context.check();
         const before = await read(); context.check();
@@ -401,12 +462,12 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
           return {released: true, evidence: release.evidence, state};
         });
       }, context)).finally(() => {
-        signal?.removeEventListener('abort', cancel);
         if (timedStop?.work === work) timedStop = null;
         notifyExclusive('settled');
       });
-      timedStop = {generation: context.generation, origin, work};
-      return work;
+      const shared = {generation: context.generation, sourceGeneration: expectedGeneration, origin, work, claimants, checkClaimants};
+      timedStop = shared;
+      return wrapClaimant(shared, signal, currentCheck, hasCustomIsCurrent);
     },
     command(method, ...args) {
       const adjustsVolume = method === 'setVolume';
@@ -431,6 +492,7 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
         let reading;
         try {
           if (previous) {await previous; context.check();}
+          if (beginsAcquire) mayOwnOutput = true;
           try {
             await engine[method](...args, context);
           } catch (error) {

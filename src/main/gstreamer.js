@@ -26,6 +26,7 @@ const {supportsPcmProcessing, supportsPcmFilters, classifyAudioFormatCapability,
 const {planCheckpointStride} = require('./filter-checkpoint-budget');
 const {buildPausedRecoveryOptions, validateRecoverPausedPayload} = require('./resume-recovery');
 const {resolveWorkUnit, buildBookmarkListeningContext} = require('./listening-unit');
+const {evaluateSignalVerdict} = require('./signal-verdict');
 
 const NS = 1e9;
 const MAX_SPECTRUM_AGE = 250;
@@ -475,7 +476,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     // A superseded open can still hold an output while its compensating stop runs.
     const occurrence = uncommittedPlayback() ? null : current;
     const cold = enabled && !current && (status === 'idle' || status === 'starting');
-    return {available, backendReachable: available, state: available || cold ? state : 'unavailable', ...values, ...gain(),
+    const baseSnapshot = {available, backendReachable: available, state: available || cold ? state : 'unavailable', ...values, ...gain(),
       currentTrack: occurrence?.entry.track || null, playbackOccurrence: occurrence?.proof || null, signalPath: presentSignalPath(),
       abLoop: observedAbLoop(),
       endLatch: boundary.snapshot(available && activeState(state) && !controlsUncertain() ? occurrence : null, order),
@@ -495,6 +496,8 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       holdGeneration: pausedHold?.holdGeneration ?? null,
       checkpointBudgetReason: occurrence?.checkpointBudgetReason ?? null,
       ...publicFilterState(occurrence)};
+    baseSnapshot.signalVerdict = evaluateSignalVerdict({...baseSnapshot, source: 'local', pausedHold: Boolean(pausedHold)});
+    return baseSnapshot;
   }
   function getInfo() {
     return {backend: 'GStreamer', status, available: status === 'ready', verified: status === 'ready',
@@ -939,11 +942,12 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
           ? await inspectHelperIdentity(executable).then(info => info.helperIdentity).catch(() => analysisDigest(['helper', executable]))
           : analysisDigest(['helper', 'virtual']);
         context.check();
-        const filterDigest = analysisDigest({
-          deemphasis: plan.filter?.deemphasis ?? 'none',
-          peqSpec: plan.filter?.peqSpec ?? '0',
-          preampDb: plan.filter?.preampDb ?? 0
-        });
+        const canonicalFilterDigest = f => (f ? analysisDigest({
+          deemphasis: f.deemphasis ?? 'none',
+          peqSpec: f.peqSpec ?? '0',
+          preampDb: f.preampDb ?? 0
+        }) : 'none');
+        const filterDigest = canonicalFilterDigest(plan.filter);
         const rangeHash = canonicalRangeHash(segment);
         const boundaryPolicy = 'zero-pad-subrange';
         let albumMembers = null, memberIndex = 0, memberKeys = null;
@@ -985,11 +989,11 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
           }
           albumMembers = members;
           memberKeys = members.map(m => [m.segment.uri, m.segment.witness, canonicalRangeHash(m.segment), m.sourceRate,
-            m.targetRate ?? m.sourceRate, m.filter ? analysisDigest(m.filter) : 'none']);
+            m.targetRate ?? m.sourceRate, canonicalFilterDigest(m.filter)]);
         }
         const requestKey = analysisDigest(['filtered-pcm-v2', mode, helperIdentity, segment.uri, segment.witness,
           rangeHash, sourceRate, outputRate, probed.source.layout, filterDigest, boundaryPolicy, memberKeys]);
-        let measurement = null, filterCheckpoints = null;
+        let measurement = null, filterCheckpoints = null, albumWritebackRows = null;
         if (filterCacheEnabled) {
           const cached = await loudnessCache.readFiltered({
             requestKey, profile: plan.measurementProfile, cacheDomain: 'filtered-pcm-v2',
@@ -1066,6 +1070,9 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
                 scope: 'album',
                 cacheDomain: 'filtered-pcm-v2'
               };
+              if (Array.isArray(analyzedAlbum.tracks) && analyzedAlbum.tracks.length === albumMembers.length) {
+                albumWritebackRows = analyzedAlbum.tracks;
+              }
             }
           } else {
             const selected = await analysis.analyze(segment, {signal: context.signal, dsp: {
@@ -1089,11 +1096,34 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
           const cacheableMeasurement = measurement &&
             (mode === 'off' || measurement.silent || Number.isFinite(measurement.integratedLufs));
           if (cacheableMeasurement && filterCacheEnabled && typeof loudnessCache.writeFiltered === 'function') {
-            await loudnessCache.writeFiltered({
-              requestKey, helperIdentity, filterDigest, rangeHash, sourceRate, outputRate,
-              layout: probed.source.layout, boundaryPolicy, measurement, checkpoints: filterCheckpoints
-            }).catch(() => {});
-            context.check();
+            if (mode === 'album' && albumMembers && Array.isArray(albumWritebackRows)) {
+              for (const [idx, member] of albumMembers.entries()) {
+                const row = albumWritebackRows[idx];
+                if (!member?.filter) continue;
+                if (!row || typeof row !== 'object' || !Number.isFinite(row.effectiveTruePeak) || !Number.isFinite(row.samplePeak)) continue;
+                if (row.checkpoints !== undefined && row.checkpoints !== null && !Array.isArray(row.checkpoints)) continue;
+                if (!member?.segment?.uri || !member.segment.witness || !Number.isInteger(member.sourceRate) || member.sourceRate <= 0) continue;
+                const mOutputRate = member.targetRate ?? member.sourceRate;
+                const mFilterDigest = canonicalFilterDigest(member.filter);
+                const mRangeHash = canonicalRangeHash(member.segment);
+                if (!mRangeHash || !member.sourceLayout) continue;
+                const mKey = analysisDigest(['filtered-pcm-v2', mode, helperIdentity, member.segment.uri, member.segment.witness,
+                  mRangeHash, member.sourceRate, mOutputRate, member.sourceLayout, mFilterDigest, boundaryPolicy, memberKeys]);
+                const mCheckpoints = Array.isArray(row.checkpoints) ? row.checkpoints : null;
+                await loudnessCache.writeFiltered({
+                  requestKey: mKey, helperIdentity, filterDigest: mFilterDigest, rangeHash: mRangeHash,
+                  sourceRate: member.sourceRate, outputRate: mOutputRate, layout: member.sourceLayout,
+                  boundaryPolicy, measurement, checkpoints: mCheckpoints
+                }).catch(() => {});
+                context.check();
+              }
+            } else {
+              await loudnessCache.writeFiltered({
+                requestKey, helperIdentity, filterDigest, rangeHash, sourceRate, outputRate,
+                layout: probed.source.layout, boundaryPolicy, measurement, checkpoints: filterCheckpoints
+              }).catch(() => {});
+              context.check();
+            }
           }
         }
         if (product.filters?.deemphasis === FILTER_CURVE_ID && mode === 'album' &&
@@ -1286,7 +1316,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       }
     }
     if (!chosen) return null;
-    const cpStartNs = Math.round(chosen.frame * NS / sourceRate);
+    const cpStartNs = Number((BigInt(chosen.frame) * 1_000_000_000n + BigInt(Math.floor(sourceRate / 2))) / BigInt(sourceRate));
     const pcmCheckpoint = ['1', String(chosen.frame), String(targetFrame), planDigest, chosen.stateBase64].join('|');
     return {cpStartNs, pcmCheckpoint};
   }
@@ -2612,7 +2642,6 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       await clearContinuationsForAbLoop(context, load);
       context.check();
       if (connection !== host || current !== load || !activeState(native.state)) throw CONTEXT_CHANGED();
-      boundary.reset();
       const attempt = abLoop.beginCommand({sessionId: host.sessionId, token: load.token, epoch: native.epoch, playbackOccurrence: load.proof});
       abLoopSetInFlight = true;
       try {
@@ -2632,6 +2661,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       finally {abLoopSetInFlight = false;}
       context.check();
       if (connection !== host || current !== load || !abLoop.isCurrentAttempt(attempt)) throw CONTEXT_CHANGED();
+      boundary.reset();
       publish();
       return abLoop.ipcResult({segment: load.segment, sampleRate, paused: native.state === 'paused'});
     });
@@ -3208,13 +3238,37 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
         pausedHold = {...pausedHold, allowFilterChange: true};
         return true;
       };
+      const clearQueuedContinuations = async () => {
+        if (!hasContinuations()) return true;
+        try {
+          await write(null, () => clearContinuations());
+          return true;
+        } catch {
+          disableAuto();
+          boundary.reset();
+          publish();
+          return false;
+        }
+      };
+      if (payload.action === 'set-global-enabled') {
+        if (typeof payload.enabled !== 'boolean') {
+          throw Object.assign(new Error('enabled 参数必须为布尔值。'), {code: 'ERR_PEQ_INVALID'});
+        }
+        await peqPresets.setEnabled(payload.enabled);
+        await clearQueuedContinuations();
+        markPausedHoldFilterChanged();
+        publish();
+        return {enabled: peqPresets.enabled};
+      }
       if (payload.action === 'save-preset') {
         const saved = await peqPresets.savePreset(payload.preset || payload);
+        await clearQueuedContinuations();
         if (markPausedHoldFilterChanged()) publish();
         return saved;
       }
       if (payload.action === 'delete-preset') {
         const saved = await peqPresets.deletePreset(payload.presetId);
+        await clearQueuedContinuations();
         if (markPausedHoldFilterChanged()) publish();
         return saved;
       }
@@ -3228,6 +3282,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
         const saved = await peqPresets.bindDevice(payload);
         const holdUpdated = markPausedHoldFilterChanged();
         if (payload.applyNow !== true) {
+          await clearQueuedContinuations();
           if (holdUpdated) publish();
           return saved;
         }
@@ -3307,6 +3362,10 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       return write(context, async () => {
         if (deemphasisPolicy !== undefined) {
           await audioPreferences.setDeemphasisPolicy(deemphasisPolicy, context.check);
+          if (hasContinuations()) {
+            try { await clearContinuations(context); }
+            catch { disableAuto(); boundary.reset(); }
+          }
           if (pausedHold) pausedHold = {...pausedHold, allowFilterChange: true};
           publish(); return outputSnapshot();
         }
@@ -3384,6 +3443,23 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
         });
       }, true);
     },
+    peekContinuityState() {
+      const state = snapshot();
+      const filter = publicFilterState();
+      return {
+        selection: selectedDevice(),
+        output: state.output,
+        capabilities: capabilities(),
+        pcmPreferences: audioPreferences.pcm,
+        deemphasisPolicy: audioPreferences.deemphasisPolicy,
+        peqActive: Boolean(filter.peqActive),
+        peq: filter.peq,
+        outputRevision,
+        dspGaplessEnabled: Boolean(dspGaplessEnabled),
+        endLatch: state.endLatch,
+        playbackOccurrence: state.playbackOccurrence
+      };
+    },
     async audioDetails() {
       await getState();
       const state = snapshot(), outputs = outputSnapshot();
@@ -3395,6 +3471,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       return {available: state.available, backendReachable: state.backendReachable, selection: outputs.selected, ...gain(),
         configured: selectedDevice(), active: outputs.active, outputConnection: outputs.outputConnection,
         source: state.currentTrack, signalPath: state.signalPath, submittedSignalPath: state.submittedSignalPath,
+        signalVerdict: state.signalVerdict,
         ...(loudnessSource ? {loudnessSource} : {}),
         ...(crossBoundaryPeakVerified !== undefined ? {crossBoundaryPeakVerified} : {}),
         outputHealth: state.outputHealth,

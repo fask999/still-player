@@ -136,13 +136,25 @@ function createDesktopIntegration({window, screen, settings, powerSaveBlocker, g
   if (window && screen) placement = createWindowPlacementController({window, screen, getSaved: () => preferences.windowPlacement,
     persist: value => enabled && !readOnly && typeof settings.update === 'function' ? settings.update({desktop: {windowPlacement: value}}) : Promise.resolve(),
     onError: () => report('STILL_DESKTOP_WINDOW'), clock: {setTimeout, clearTimeout, ...clock}});
+  let lastShortcutSignature = null;
   function observeSettings(value) {
     if (shuttingDown) return;
     preferences = readDesktopPreferences(value);
     tray.configure(active() && preferences.closeToTray);
     power.setEnabled(active() && preferences.preventSleep);
     media.setEnabled(active() && preferences.systemMediaControls);
-    shortcuts.configure({desktop: {...preferences, globalShortcutsEnabled: active() && preferences.globalShortcutsEnabled}});
+    const shortcutConfig = {...preferences, globalShortcutsEnabled: active() && preferences.globalShortcutsEnabled};
+    const shortcutSignature = JSON.stringify([
+      shortcutConfig.globalShortcutsEnabled,
+      shortcutConfig.hotkeyToggle,
+      shortcutConfig.hotkeyPrevious,
+      shortcutConfig.hotkeyNext,
+      shortcutConfig.hotkeyShowWindow
+    ]);
+    if (shortcutSignature !== lastShortcutSignature) {
+      lastShortcutSignature = shortcutSignature;
+      shortcuts.configure({desktop: shortcutConfig});
+    }
     publish();
   }
   observeSettings(settings.get());

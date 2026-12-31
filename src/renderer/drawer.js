@@ -330,7 +330,10 @@
     }
 
     const limitCapped = Number.isFinite(player.volumeLimit) && player.volumeLimit < 1;
-    const unmodifiedSamples = Boolean(submitted && unityGain && noDither && !srcApplied && !loudnessApplied && !limitCapped && !abBlocked && !filterBlocked);
+    const verdict = player.signalVerdict && typeof player.signalVerdict === 'object' ? player.signalVerdict : null;
+    const unmodifiedSamples = verdict
+      ? verdict.bitPerfect === true
+      : Boolean(submitted && unityGain && noDither && !srcApplied && !loudnessApplied && !limitCapped && !abBlocked && !filterBlocked);
 
     if (isExclusive && unmodifiedSamples) {
       const shortMode = mode === 'wasapi-exclusive' ? '独占' : modeLabel;
@@ -1078,8 +1081,12 @@
       if (!open || !body) return;
       const token = ++refreshToken;
       app.clearContent(body);
-      if (activeTab === 'signal') renderSignalTab(body, token);
-      else if (activeTab === 'inspector') renderInspectorTab(body);
+      if (activeTab === 'signal') {
+        lastSignalRenderKey = computeSignalRenderKey(app.state.player, currentTrack());
+        renderSignalTab(body, token);
+      } else if (activeTab === 'inspector') {
+        renderInspectorTab(body);
+      }
       else await renderQueueTab(body, token);
     }
 
@@ -1130,22 +1137,76 @@
 
     let lastQueueTrackKey = '';
     let lastInspectorTrackId = '';
+    let lastSignalRenderKey = '';
+
+    function computeSignalRenderKey(player, track) {
+      if (!player || typeof player !== 'object') return 'none';
+      const summary = classifySignalPath(player, track);
+      return JSON.stringify([
+        player.currentTrackId || player.currentTrack?.id || '',
+        player.playbackOccurrence || '',
+        player.state || '',
+        player.source || '',
+        player.available !== false,
+        player.stale === true,
+        player.controlUncertain === true,
+        player.volume ?? '',
+        player.muted === true,
+        player.hardwareVolume === true,
+        summary.quality,
+        summary.pill,
+        summary.headline,
+        player.output || null,
+        player.signalPath || null,
+        player.submittedSignalPath || null,
+        player.pcmProcessing || null,
+        player.pcmPolicy || null,
+        player.dsdTransport || null,
+        player.outputHealth || null,
+        player.signalVerdict || null,
+        player.signalEvidence || null,
+        player.checkpointBudgetReason || null,
+        player.peakGuard || null,
+        player.peqActive || null,
+        player.deemphasisApplied === true,
+        player.volumeLimit ?? null,
+        player.outputRevision ?? null,
+        player.abLoop || null,
+        player.endLatch || null
+      ]);
+    }
+
     function playerChanged() {
       syncFooterSignalPill();
       const player = app.state.player;
+      const track = currentTrack();
       const trackId = player?.currentTrackId || player?.currentTrack?.id || '';
       const queueTrackKey = `${trackId}:${player?.playbackOccurrence || ''}:${player?.state || ''}`;
       if (open && activeTab === 'queue' && queueTrackKey !== lastQueueTrackKey) {
         lastQueueTrackKey = queueTrackKey;
         void renderActiveTab();
       } else if (open && activeTab === 'signal') {
-        const body = bodyEl();
-        if (body) {
-          const prevScroll = body.scrollTop;
-          const token = ++refreshToken;
-          app.clearContent(body);
-          renderSignalTab(body, token);
-          body.scrollTop = prevScroll;
+        const nextSignalKey = computeSignalRenderKey(player, track);
+        if (nextSignalKey !== lastSignalRenderKey) {
+          lastSignalRenderKey = nextSignalKey;
+          const body = bodyEl();
+          if (body) {
+            const prevScroll = body.scrollTop;
+            const activeEl = document.activeElement;
+            const focusInside = Boolean(activeEl && body.contains?.(activeEl));
+            const focusId = focusInside ? (activeEl.id || '') : '';
+            const focusLabel = focusInside ? (activeEl.getAttribute?.('aria-label') || activeEl.textContent || '') : '';
+            const token = ++refreshToken;
+            app.clearContent(body);
+            renderSignalTab(body, token);
+            body.scrollTop = prevScroll;
+            if (focusInside) {
+              const escapedId = focusId ? (typeof CSS?.escape === 'function' ? CSS.escape(focusId) : focusId.replace(/([^\w-])/g, '\\$1')) : '';
+              const target = (escapedId && body.querySelector?.(`#${escapedId}`))
+                || [...(body.querySelectorAll?.('button, [tabindex]') || [])].find(el => (el.getAttribute?.('aria-label') || el.textContent || '') === focusLabel);
+              target?.focus?.({preventScroll: true});
+            }
+          }
         }
       } else if (open && activeTab === 'inspector' && !inspectedTrack) {
         if (trackId !== lastInspectorTrackId) {

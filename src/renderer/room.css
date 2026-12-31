@@ -133,7 +133,7 @@ body[data-theme="paper-light"]:not(.listening) .nav-item.active{background:#fff;
 .tile-card:is(:hover,:focus-within) .tile-cover{transform:translateY(-5px) scale(1.012);border-color:rgb(var(--r),.52);box-shadow:var(--st),0 20px 38px #00000085,0 6px 20px rgb(var(--a),.16)}
 .tile-card:is(:hover,:focus-within) .tile-cover img{transform:scale(1.04)}
 .tile:active .tile-cover{transform:translateY(-2px) scale(.985)}
-.tile-format-badge{position:absolute;left:9px;top:9px;z-index:3;padding:2px 7px;border-radius:6px;background:#0b0d12d1;border:1px solid rgb(var(--q-rgb,255,255,255),.38);color:var(--q,#f4f6fa);font:600 10px/1.35 var(--fm);letter-spacing:.04em;pointer-events:none}
+.tile-format-badge{display:inline-flex;align-items:center;flex:none;margin-top:4px;padding:1px 6px;border-radius:5px;background:rgb(var(--q-rgb,255,255,255),.09);border:1px solid rgb(var(--q-rgb,255,255,255),.28);color:var(--q,var(--m));font:600 10px/1.35 var(--fm);letter-spacing:.04em;pointer-events:none}
 .tile-quick-play,.tile-quick-more{position:absolute;z-index:3;padding:0;border-radius:50%;background:#0e1118e0;display:grid;place-items:center;opacity:0;transform:translateY(4px) scale(.92);transition:opacity .2s var(--e),transform .22s var(--e),background-color .15s var(--e)}
 .tile-quick-play{right:10px;top:calc(100cqi - 48px);width:38px;height:38px;border:1px solid #ffffff47;color:#fff;box-shadow:0 10px 24px #00000080}
 .tile-quick-play .icon{width:16px;height:16px;transform:translateX(1px)}

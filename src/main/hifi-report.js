@@ -91,7 +91,7 @@ function snapshot(kind, row, name, titles = []) {
     limitations: 'DR 为 STILL 自定义 3 秒功率分位差，不是标准 TT DR meter。缺失值为 null；历史测量不保证与当前文件一致。'};
 }
 function markdown(row) {
-  const escape = s => s.replace(/[&<>`*_{}[\]()#+.!|~$=:\\-]/gu, c => `&#${c.codePointAt(0)};`);
+  const escape = s => s.replace(/[&<>`*_{}[\]()#!|~]/gu, c => `&#${c.codePointAt(0)};`);
   const lines = ['# STILL', ''];
   function fields(item) {
     for (const [key, value] of Object.entries(item)) {
@@ -290,14 +290,29 @@ function createReportService({showSaveDialog, dataDir, allowed, revision, io = f
     if (allowed()) return true;
     revoke(); return false;
   }
-  function issue(caller, kind, value, libraryDependent, name, titles) {
+  function issue(caller, kind, value, libraryDependent, name, titles, meta = null) {
     if (!value || !Number.isSafeInteger(caller?.id) || caller.isDestroyed?.() || !enabled()) return value;
     const measurementRef = 'ref1_' + randomUUID();
     const report = snapshot(kind, value, name, titles);
+    const events = Array.isArray(value?.events?.items)
+      ? value.events.items.map(ev => Object.freeze({...ev}))
+      : (Array.isArray(value?.events) ? value.events.map(ev => Object.freeze({...ev})) : null);
     refs.set(measurementRef, {sender: caller.id, libraryDependent, revision: libraryDependent ? revision() : null,
-      json: JSON.stringify(report, null, 2), md: markdown(report)});
+      json: JSON.stringify(report, null, 2), md: markdown(report),
+      events, sourceRate: Number.isInteger(value?.source?.rate) ? value.source.rate : null,
+      trackId: typeof meta?.trackId === 'string' ? meta.trackId : null});
     if (refs.size > 64) refs.delete(refs.keys().next().value);
     return {...value, measurementRef};
+  }
+  function getEvent(caller, measurementRef, eventIndex) {
+    const entry = refs.get(measurementRef);
+    if (!enabled() || !entry || entry.sender !== caller?.id || caller?.isDestroyed?.()) return null;
+    if (entry.libraryDependent && entry.revision !== revision()) {
+      refs.delete(measurementRef);
+      return null;
+    }
+    if (!Array.isArray(entry.events) || !Number.isSafeInteger(eventIndex) || eventIndex < 0 || eventIndex >= entry.events.length) return null;
+    return Object.freeze({event: entry.events[eventIndex], sourceRate: entry.sourceRate, trackId: entry.trackId});
   }
   async function save(caller, {measurementRef, format} = {}) {
     const entry = refs.get(measurementRef);
@@ -330,7 +345,7 @@ function createReportService({showSaveDialog, dataDir, allowed, revision, io = f
       active = null;
     }
   }
-  return {issue, revoke, suspend, drain, save};
+  return {issue, getEvent, revoke, suspend, drain, save};
 }
 async function writeProtectedExport({io = fs, file, format, dataDir, bytes, check = () => {}} = {}) {
   if (!['md', 'json'].includes(format)) throw problem('DESTINATION');
@@ -340,4 +355,4 @@ async function writeProtectedExport({io = fs, file, format, dataDir, bytes, chec
   await writeReport(io, file, format, dataDir, original, body, check);
   return {saved: true};
 }
-module.exports = {createReportService, snapshot, writeProtectedExport};
+module.exports = {createReportService, snapshot, markdown, writeProtectedExport};

@@ -1129,8 +1129,8 @@ test('v14-pr2-budgets: app.js < 3400 lines, CSS <= 92928B, room.css:818 uses --h
   assert.equal(/--warn(?![a-z0-9-])/i.test(roomLines[817]), false);
 
   assert.deepEqual(jsFiles, [
-    'acoustic-stage.js', 'app.js', 'bootstrap.js', 'command-palette.js', 'cover-pool.js',
-    'desktop-controls.js', 'drawer.js', 'features.js', 'glass.js', 'hifi-lab.js',
+    'acoustic-stage.js', 'app.js', 'bootstrap.js', 'command-palette.js', 'comparison-selection.js',
+    'cover-pool.js', 'desktop-controls.js', 'drawer.js', 'features.js', 'glass.js', 'hifi-lab.js',
     'library-state.js', 'popover.js', 'timeline.js', 'track-format.js'
   ]);
   assert.deepEqual(cssFiles, [

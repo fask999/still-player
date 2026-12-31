@@ -14,7 +14,12 @@ const errors = {
   ABX_PREFLIGHT_FAILED: '无法核实两段的预览路线和安全电平，请检查输出设置或重新选段。',
   ABX_PREVIEW_REQUIRED: '请先请求播放本试次的 X。',
   ABX_PREVIEW_FAILED: '预览未能按已验证的路线完成，本次会话没有可报告的结果。',
-  ABX_RELEASE_UNVERIFIED: '盲听预览的释放尚未确认，请重试结束或取消。'
+  ABX_RELEASE_UNVERIFIED: '盲听预览的释放尚未确认，请重试结束或取消。',
+  ABX_REQUIRES_EXCLUSIVE: '盲听预览仅支持受控 WASAPI 独占输出设备。',
+  ABX_VOLUME_ZERO: '当前输出音量为 0 或已静音，请先恢复音量后再开始盲听。',
+  ABX_CHANNEL_LIMIT: '盲听预览仅支持 1–2 声道样本。',
+  ABX_RANGE_TOO_SHORT_FOR_LOUDNESS: '开启等响度匹配时，有效重叠选段至少需要 0.4 秒。',
+  ABX_DURATION_OUT_OF_RANGE: '盲听选段长度必须在 0.2 至 10 秒之间。'
 };
 
 function problem(code) {
@@ -130,7 +135,10 @@ function createAbxService({analyzePair, preparePair, acquireOutput, onPreviewFai
     const signal = session.controller.signal;
     let analysis;
     try {analysis = await analyzePair({a, b, range, maxOffsetFrames, signal});}
-    catch {throw problem('ABX_ALIGNMENT');}
+    catch (error) {
+      if (Object.hasOwn(errors, error?.code)) throw problem(error.code);
+      throw problem('ABX_ALIGNMENT');
+    }
     if (signal.aborted) throw problem('ABX_STALE');
     const effectiveRange = analysis.effectiveRange ?? range;
     session.levels = planLevels(analysis, effectiveRange, session.levelMatch, peakLimitDbfs);

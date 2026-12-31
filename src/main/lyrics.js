@@ -1464,6 +1464,56 @@ function createLyricsService(options) {
     try { return await operation; }
     finally { if (manualPending.get(trackId) === operation) manualPending.delete(trackId); }
   }
+  async function migrateRelocatedTracks(pairs = []) {
+    await initialize();
+    if (!storageWritable || !Array.isArray(pairs) || !pairs.length) return {migrated: 0, conflicts: 0};
+    const validPairs = pairs.filter(item => item && typeof item.fromId === 'string' && typeof item.toId === 'string' &&
+      item.fromId && item.toId && item.fromId !== item.toId);
+    if (!validPairs.length) return {migrated: 0, conflicts: 0};
+    let migrated = 0;
+    let conflicts = 0;
+    await commit(next => {
+      for (const {fromId, toId} of validPairs) {
+        let movedAny = false;
+        let conflicted = false;
+        if (Object.hasOwn(next.bindings, fromId)) {
+          if (Object.hasOwn(next.bindings, toId)) {
+            conflicted = true;
+          } else {
+            const entry = next.bindings[fromId];
+            if (entry && typeof entry === 'object') {
+              next.bindings[toId] = {
+                ...entry,
+                document: entry.document && typeof entry.document === 'object'
+                  ? {...entry.document, trackId: toId}
+                  : entry.document
+              };
+            }
+            delete next.bindings[fromId];
+            movedAny = true;
+          }
+        }
+        if (Object.hasOwn(next.offsets, fromId)) {
+          if (Object.hasOwn(next.offsets, toId)) {
+            conflicted = true;
+          } else {
+            next.offsets[toId] = next.offsets[fromId];
+            delete next.offsets[fromId];
+            movedAny = true;
+          }
+        }
+        if (conflicted) conflicts += 1;
+        if (movedAny) {
+          noMatches.delete(fromId);
+          noMatches.delete(toId);
+          recordCache.delete(fromId);
+          recordCache.delete(toId);
+          migrated += 1;
+        }
+      }
+    });
+    return {migrated, conflicts};
+  }
   async function close() {
     closed = true;
     client.close();
@@ -1475,7 +1525,7 @@ function createLyricsService(options) {
     clearBindingBodies();
     recordCache.clear(); searchCache.clear(); recentCandidates.clear(); noMatches.clear();
   }
-  return { supportedFormats: [...supportedFormats], initialize, resolve, search, preview, bind, importFile, setOffset, unbind, close };
+  return { supportedFormats: [...supportedFormats], initialize, resolve, search, preview, bind, importFile, setOffset, unbind, migrateRelocatedTracks, close };
 }
 
 function createSearchingDocument(trackId) {

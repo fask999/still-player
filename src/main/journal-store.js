@@ -5,6 +5,8 @@ const fs = require('node:fs/promises');
 const {Worker} = require('node:worker_threads');
 const {isAssetId} = require('./edition-overrides');
 const {writeProtectedExport} = require('./hifi-report');
+const {evaluateSignalVerdict} = require('./signal-verdict');
+const {sanitizePublicAnchor} = require('./journal-anchor');
 
 const JOURNAL_SCHEMA_VERSION = 1;
 const MAX_JOURNAL_BODY_CHARS = 2000;
@@ -101,22 +103,15 @@ function fromPublic(value) {
 }
 function fromPlayer(state) {
   const signal = state.signalPath && typeof state.signalPath === 'object' ? state.signalPath : null;
-  const submitted = state.submittedSignalPath && typeof state.submittedSignalPath === 'object' ? state.submittedSignalPath : null;
   const source = signal?.source && typeof signal.source === 'object' ? signal.source : null;
   const output = state.output && typeof state.output === 'object' ? state.output : null;
   const dsd = state.dsdTransport && typeof state.dsdTransport === 'object' ? state.dsdTransport : null;
-  const abx = state.abxActive === true || state.abx?.status === 'active' || state.hifiAbx?.status === 'active';
-  const processing = Boolean(state.pcmProcessing && typeof state.pcmProcessing === 'object');
   let transport = null;
   if (dsd?.route === 'dop') transport = 'DoP';
   else if (dsd && (dsd.source || dsd.route === 'asio-native')) transport = 'DSD';
   else if (source && typeof source.format === 'string' && /^(?:PCM|S\d|U\d|F\d|FLAC|IEEE_FLOAT)/iu.test(source.format)) transport = 'PCM';
-  let bitPerfect = null;
-  if (!abx && signal?.bitPerfect === false) bitPerfect = false;
-  else if (!abx && signal?.bitPerfect === true) bitPerfect = true;
-  else if (!abx && (processing || state.abLoop?.active === true || (submitted?.precisionLoss && submitted.precisionLoss !== 'none'))) bitPerfect = false;
-  else if (!abx && submitted?.precisionLoss === 'none' && !processing && state.abLoop?.active !== true &&
-      (signal?.mode === 'wasapi-exclusive' || signal?.mode === 'alsa-hw')) bitPerfect = true;
+  const verdict = evaluateSignalVerdict(state);
+  const bitPerfect = verdict.bitPerfect;
   const deemphasis = typeof state.deemphasisApplied === 'boolean' ? state.deemphasisApplied
     : typeof state.pcmProcessing?.deemphasisApplied === 'boolean' ? state.pcmProcessing.deemphasisApplied : null;
   const position = Number.isFinite(state.position) && state.position >= 0 ? state.position : null;
@@ -159,7 +154,7 @@ function escapeMarkdown(value) {
     if (char === '\r') return '&#13;';
     if (char === '\t') return '&#9;';
     return '';
-  }).replace(/[&<>`*_{}[\]()#+.!|~$=:\\-]/gu, char => `&#${char.codePointAt(0)};`);
+  }).replace(/[&<>`*_{}[\]()#!|~]/gu, char => `&#${char.codePointAt(0)};`);
 }
 function formatJournalMarkdown(entries) {
   const rows = Array.isArray(entries) ? entries : [];
@@ -187,6 +182,10 @@ function formatJournalMarkdown(entries) {
       if (snapParts.length) {
         lines.push(`- **playbackSnapshot**: ${escapeMarkdown(snapParts.join('; '))}`);
       }
+    }
+    const anchor = sanitizePublicAnchor(row?.anchor);
+    if (anchor) {
+      lines.push(`- **timeAnchor**: ${escapeMarkdown(`${anchor.sourceKind}; positionSec=${anchor.positionSec}`)}`);
     }
     lines.push('', escapeMarkdown(row?.body || ''), '');
   });
@@ -222,10 +221,12 @@ function createJournalStore({dataDir, persistUIState = true, getRestricted = () 
   function publish(row, live) {
     const assetIds = Array.isArray(row.assetIds) ? row.assetIds.filter(isAssetId) : [];
     const playback = row.playbackSnapshot == null ? null : sanitizePlaybackSnapshot(row.playbackSnapshot);
+    const anchor = row.anchor ? sanitizePublicAnchor(row.anchor) : null;
     return {entryId: row.entryId, targetKind: row.targetKind, assetIds,
       titleSnapshot: cleanText(row.titleSnapshot), artistSnapshot: cleanText(row.artistSnapshot), albumSnapshot: cleanText(row.albumSnapshot),
       editionHint: cleanText(row.editionHint, 200) || null, body: typeof row.body === 'string' ? row.body : '',
       revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt, playbackSnapshot: playback,
+      ...(anchor ? {anchor} : {}),
       orphaned: assetIds.length === 0 || assetIds.every(id => !live.has(id))};
   }
   function failPending(code) {
@@ -319,18 +320,31 @@ function createJournalStore({dataDir, persistUIState = true, getRestricted = () 
   function queued(op, value, options) {return enqueue(() => send(op, value, options));}
   function liveSet(ids) {return new Set(Array.isArray(ids) ? ids.filter(isAssetId) : []);}
   async function list(query = {}) {
-    acceptJournalFields(query, [], ['assetId', 'editionKey', 'anyAssetIds', 'orphanedOnly', 'cursor', 'limit', 'liveAssetIds', 'entryId']);
+    acceptJournalFields(query, [], ['assetId', 'editionKey', 'editionHint', 'anyAssetIds', 'orphanedOnly', 'query', 'cursor', 'limit', 'liveAssetIds', 'entryId']);
     const limit = Object.hasOwn(query, 'limit') ? query.limit : 50;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw badInput();
     if (query.cursor != null && (typeof query.cursor !== 'string' || query.cursor.length > 512)) throw badInput();
     if (query.assetId != null && !isAssetId(query.assetId)) throw badInput();
     if (query.orphanedOnly != null && typeof query.orphanedOnly !== 'boolean') throw badInput();
+    if (query.query != null && (typeof query.query !== 'string' || query.query.length > 200)) throw badInput();
     const result = await queued('list', {...query, limit});
     if (result?.corrupted) return emptyList(true);
     if (result?.missing || !result) return emptyList(false);
     const live = liveSet(query.liveAssetIds);
     return {items: result.items.map(row => publish(row, live)), nextCursor: result.nextCursor, total: result.total,
-      available: true, readOnly: !writable(), enabled: journalEnabled()};
+      available: true, readOnly: !writable(), enabled: journalEnabled(),
+      ...(result.anchorCorrupted ? {anchorCorrupted: true} : {})};
+  }
+  async function getAnchor(entryId) {
+    if (!isEntryId(entryId)) throw badInput();
+    const result = await queued('getAnchor', {entryId});
+    if (result?.corrupted) throw journalFailure('ERR_JOURNAL_UNAVAILABLE');
+    if (result?.missing || !result?.anchor) return null;
+    const raw = result.anchor;
+    return {
+      ...raw,
+      playbackSnapshot: sanitizePlaybackSnapshot(raw.playbackSnapshot)
+    };
   }
   async function collect(query = {}) {
     const result = await queued('collect', query);
@@ -358,7 +372,8 @@ function createJournalStore({dataDir, persistUIState = true, getRestricted = () 
     const created = await queued('insert', {
       targetKind: input.targetKind, assetIds, titleSnapshot: cleanText(input.titleSnapshot), artistSnapshot: cleanText(input.artistSnapshot),
       albumSnapshot: cleanText(input.albumSnapshot), editionHint: cleanText(input.editionHint, 200) || null, body, at,
-      playbackSnapshot: input.playbackSnapshot ?? null
+      playbackSnapshot: input.playbackSnapshot ?? null,
+      ...(input.anchor ? {anchor: input.anchor} : {})
     }, {write: true, allowCreate: true});
     return publish(created, liveSet(input.liveAssetIds || assetIds));
   }
@@ -369,7 +384,7 @@ function createJournalStore({dataDir, persistUIState = true, getRestricted = () 
     return queued('delete', {entryId: input.entryId, expectedRevision: input.expectedRevision}, {write: true});
   }
   async function exportJournal(input, {chooser, liveAssetIds} = {}) {
-    requireWrite();
+    if (!file || closed || corrupted || !journalEnabled()) throw journalFailure('ERR_JOURNAL_UNAVAILABLE');
     const parsed = acceptJournalFields(input, ['format', 'scope'], ['entryId']);
     if (!['md', 'json'].includes(parsed.format) || !['all', 'entry'].includes(parsed.scope)) throw badInput();
     if (parsed.scope === 'entry' ? !isEntryId(parsed.entryId) : Object.hasOwn(parsed, 'entryId')) throw badInput();
@@ -397,7 +412,7 @@ function createJournalStore({dataDir, persistUIState = true, getRestricted = () 
     timer.unref?.();
     return exited.finally(() => clearTimeout(timer));
   }
-  return {list, save, delete: remove, collect, exportJournal, close, file: () => file};
+  return {list, save, delete: remove, collect, getAnchor, exportJournal, close, file: () => file};
 }
 
 module.exports = {JOURNAL_SCHEMA_VERSION, MAX_JOURNAL_BODY_CHARS, MAX_JOURNAL_BODY_BYTES, MAX_JOURNAL_EDITION_ASSETS,

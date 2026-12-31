@@ -787,8 +787,15 @@
         if (rateA && samples.a) samples.a.sampleRate = rateA;
         if (rateB && samples.b) samples.b.sampleRate = rateB;
         if (value?.status !== 'unsupported' && Number(value?.overlapFrames) > 0 && rateA) {
+          const offsetAbs = Number.isSafeInteger(value?.offsetFrames) ? Math.abs(value.offsetFrames) : 0;
+          const commonInputFrames = value.overlapFrames + offsetAbs;
+          const minSampleFrames = Math.min(
+            Number.isSafeInteger(value?.a?.range?.frames) ? value.a.range.frames : commonInputFrames,
+            Number.isSafeInteger(value?.b?.range?.frames) ? value.b.range.frames : commonInputFrames
+          );
+          const maxInputSec = Math.min(commonInputFrames, minSampleFrames) / rateA;
           const overlapSec = value.overlapFrames / rateA;
-          abxOverlapSec = overlapSec;
+          abxOverlapSec = Math.max(overlapSec, maxInputSec);
           abxStartSec = 0;
           const capped = Math.min(MAX_ABX_SECONDS, overlapSec);
           abxEndSec = capped >= 0.1 ? Math.floor(capped * 10) / 10 : Number(capped.toFixed(3));
@@ -1437,14 +1444,35 @@
             tlCanvas.addEventListener('click', event => {
               const rect = tlCanvas.getBoundingClientRect?.();
               if (!rect || !(rect.width > 0) || !tl.sampleRate) return;
-              const idx = Math.max(0, Math.min(tl.buckets.length - 1, Math.floor(((event.clientX - rect.left) / rect.width) * tl.buckets.length)));
+              const helper = typeof window !== 'undefined' ? window.StillComparisonSelection : null;
+              const idx = helper
+                ? helper.hitTestTimelineBucket({clientX: event.clientX, rectLeft: rect.left, rectWidth: rect.width, padX: 8, bucketCount: tl.buckets.length})
+                : Math.max(0, Math.min(tl.buckets.length - 1, Math.floor(((event.clientX - rect.left - 8) / Math.max(20, rect.width - 16)) * tl.buckets.length)));
               const bucket = tl.buckets[idx];
               if (!bucket) return;
-              const startSec = Math.max(0, Math.floor((bucket.startFrameA / tl.sampleRate) * 10) / 10);
-              const endSec = Math.min(startSec + MAX_ABX_SECONDS, Math.max(startSec + MIN_ABX_SECONDS, Math.ceil(((bucket.startFrameA + bucket.frameCount) / tl.sampleRate) * 10) / 10));
-              abxStartSec = startSec;
-              abxEndSec = endSec;
-              notify(`已将候选对比选段填入 ABX（${startSec.toFixed(1)}s – ${endSec.toFixed(1)}s，开始盲测前将重新独立对齐预检）。`);
+              const sel = helper ? helper.computeOverlapSelection({
+                bucket,
+                offsetFrames: Number.isSafeInteger(row.offsetFrames) ? row.offsetFrames : 0,
+                sampleRate: tl.sampleRate,
+                totalFramesA: row.a?.range?.frames ?? null,
+                totalFramesB: row.b?.range?.frames ?? null,
+                minSeconds: MIN_ABX_SECONDS,
+                maxSeconds: MAX_ABX_SECONDS
+              }) : null;
+              if (sel && sel.ok) {
+                abxStartSec = sel.startSec;
+                abxEndSec = sel.endSec;
+                const partialNote = sel.coversSelection ? '' : '（受时长或尾部边界限制，未能完整覆盖所选桶，请手工微调）';
+                notify(`已将重叠域候选选段填入 ABX（${sel.startSec.toFixed(2)}s – ${sel.endSec.toFixed(2)}s${partialNote}，开始盲测前将重新独立对齐预检）。`);
+              } else if (sel && !sel.ok) {
+                notify('所选差异区间受偏移或曲目尾部限制无法构成有效重叠选段，请手动缩短范围。', {tone: 'error'});
+              } else {
+                const startSec = Math.max(0, Math.floor((bucket.startFrameA / tl.sampleRate) * 10) / 10);
+                const endSec = Math.min(startSec + MAX_ABX_SECONDS, Math.max(startSec + MIN_ABX_SECONDS, Math.ceil(((bucket.startFrameA + bucket.frameCount) / tl.sampleRate) * 10) / 10));
+                abxStartSec = startSec;
+                abxEndSec = endSec;
+                notify(`已将候选对比选段填入 ABX（${startSec.toFixed(1)}s – ${endSec.toFixed(1)}s，开始盲测前将重新独立对齐预检）。`);
+              }
             });
             resultCard.append(
               node('p', 'dialog-note', `对齐重叠差异时间线（共 ${tl.bucketCount} 桶 / 采样率 ${tl.sampleRate} Hz，点击仅预填 ABX 候选区间，不跳过独立预检）：`),
@@ -1886,6 +1914,17 @@
             if (isExploratory) {
               consoleWrap.append(node('p', 'dialog-note', `提前结束（已完成 ${completed}${planned ? ` / ${planned}` : ''} 轮），仅作探索性结果参考。`));
             }
+            if (abx.status === 'finished' && score.levels && typeof score.levels === 'object') {
+              const lv = score.levels;
+              const lvParts = [];
+              if (lv.mode) lvParts.push(`模式 ${lv.mode}`);
+              if (Number.isFinite(lv.commonTrimDb)) lvParts.push(`公共微调 ${lv.commonTrimDb >= 0 ? '+' : ''}${lv.commonTrimDb.toFixed(2)} dB`);
+              if (Number.isFinite(lv.trimDb?.a)) lvParts.push(`A 微调 ${lv.trimDb.a >= 0 ? '+' : ''}${lv.trimDb.a.toFixed(2)} dB`);
+              if (Number.isFinite(lv.trimDb?.b)) lvParts.push(`B 微调 ${lv.trimDb.b >= 0 ? '+' : ''}${lv.trimDb.b.toFixed(2)} dB`);
+              if (lvParts.length) {
+                consoleWrap.append(node('p', 'dialog-note', `结案电平匹配摘要（脱敏）：${lvParts.join(' · ')}`));
+              }
+            }
             const rounds = node('dl', 'detail-grid');
             (score.trials || []).forEach((r, idx) => {
               rounds.append(node('dt', '', `#${idx + 1}`), node('dd', '', `${r.answer} / ${r.x} · ${r.answer === r.x ? '✓' : '✕'}`));
@@ -2127,7 +2166,7 @@
       lifecycle?.abort();
     }
 
-    return Object.freeze({mount, unmount, sourceChanged, analyzeTrack, assignTrackSample, isMounted: () => mounted, dispose});
+    return Object.freeze({mount, unmount, sourceChanged, analyzeTrack, assignTrackSample, isMounted: () => mounted, isAbxLocked: () => isAbxLocked(), dispose});
   }
 
   if (typeof window !== 'undefined') {

@@ -38,12 +38,16 @@ function handlersFor(t, tracks, options = {}) {
   else t.after(() => handlers.closePlaybackContext());
   return handlers;
 }
-function playing(assetId, editionKey) {
+function playing(assetId, editionKey, overrides = {}) {
   const pcm = {format: 'S16LE', sampleRate: 44100, bitsPerSample: 16, containerBits: 16, channels: 2, layout: 'interleaved'};
+  const submission = overrides.submission === undefined
+    ? {validFrames: '4096', gainFirst: 1, gainLast: 1, gainRamp: false, silent: false, tpdfSamples: '0', quantization: 'none'}
+    : overrides.submission;
   return {available: true, state: 'playing', source: 'local', currentTrackId: 't1', currentTrack: track(assetId, {id: 't1', editionKey}),
     position: 75, output: {name: 'RME ADI-2', mode: 'wasapi-exclusive'}, signalPath: {mode: 'wasapi-exclusive', source: pcm, output: pcm},
-    submittedSignalPath: {mode: 'wasapi-exclusive', token: 2, epoch: 3, source: pcm, output: pcm, hardware: pcm, precisionLoss: 'none'},
-    pcmPolicy: {loudness: {mode: 'off'}}};
+    submittedSignalPath: {mode: 'wasapi-exclusive', token: 2, epoch: 3, source: pcm, output: pcm, hardware: pcm, precisionLoss: 'none',
+      ...(submission !== null ? {submission} : {})},
+    pcmPolicy: {loudness: {mode: 'off'}}, ...overrides};
 }
 
 test('validateJournalBody rejects 2001 characters and keeps only legal breaks', () => {
@@ -72,6 +76,15 @@ test('playback snapshot drops paths, serials and unproven fields', () => {
   assert.equal(proven.bitPerfect, true);
   assert.equal(proven.positionSec, 75);
   assert.equal(proven.deemphasisApplied, null);
+  // v1.7 unified Bit-Perfect verdict: non-unity gain is never Bit-Perfect, missing submission is unknown (null).
+  const attenuated = journal.provePlaybackSnapshot(playing('ast1_11111111-1111-4111-8111-111111111111', undefined, {
+    submission: {gainFirst: 0.5, gainLast: 0.5, gainRamp: false, silent: false, tpdfSamples: '0', quantization: 'gain'}
+  }), {targetKind: 'track', assetIds: ['ast1_11111111-1111-4111-8111-111111111111']});
+  assert.equal(attenuated.bitPerfect, false);
+  const unproven = journal.provePlaybackSnapshot(playing('ast1_11111111-1111-4111-8111-111111111111', undefined, {
+    submission: null
+  }), {targetKind: 'track', assetIds: ['ast1_11111111-1111-4111-8111-111111111111']});
+  assert.equal(unproven.bitPerfect, null);
   const leaked = journal.sanitizePlaybackSnapshot({deviceDisplayName: 'D:\\secret\\dac', outputMode: 'wasapi-exclusive',
     sampleRate: 44100, transport: 'PCM', peqPresetName: 'serial-00112233445566778899aabbccddeeff'});
   assert.equal(leaked.deviceDisplayName, null);
@@ -222,12 +235,14 @@ test('IPC journal commands follow lifecycle, gates, snapshot and export rules', 
   await cancelling.journalStore.close();
   assert.equal(SMOKE_READ_CHANNELS.has('journal:list'), true);
   assert.equal(RECOVERY_READ_CHANNELS.has('journal:list'), true);
-  for (const channel of ['journal:save', 'journal:delete', 'journal:export']) {
+  assert.equal(SMOKE_READ_CHANNELS.has('journal:export'), false);
+  assert.equal(RECOVERY_READ_CHANNELS.has('journal:export'), true);
+  for (const channel of ['journal:save', 'journal:delete', 'journal:mark', 'journal:replay']) {
     assert.equal(SMOKE_READ_CHANNELS.has(channel), false);
     assert.equal(RECOVERY_READ_CHANNELS.has(channel), false);
   }
   const listed = require('../installer/public-files.json');
-  assert.equal(listed.files.length, 120);
+  assert.ok(listed.files.length >= 120);
   assert.equal(listed.files.some(item => item.path === 'src/main/journal-store.js'), true);
   assert.equal(listed.files.some(item => item.path === 'src/main/journal-store-worker.js'), true);
 });

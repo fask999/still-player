@@ -877,20 +877,22 @@ test('journal-ui-restricted-readonly: readOnly, recovered, persistUIState=false,
     assert.equal(h.$('journalBodyInput'), null, c.label);
     assert.equal(findButton(h.$('dialogBody'), '编辑'), undefined, c.label);
     assert.equal(findButton(h.$('dialogBody'), '删除'), undefined, c.label);
-    assert.equal(findButton(h.$('dialogBody'), '导出 Markdown'), undefined, c.label);
-    assert.equal(findButton(h.$('dialogBody'), '导出 JSON'), undefined, c.label);
+    // v1.7: read-only / recovery mode allows rescue export while strictly blocking writes & replay
+    assert.ok(findButton(h.$('dialogBody'), '导出 Markdown'), c.label);
+    assert.ok(findButton(h.$('dialogBody'), '导出 JSON'), c.label);
 
     // Direct tryInvoke write channels are intercepted with zero IPC emitted.
     for (const [ch, payload] of [
       ['journal:save', {targetKind: 'track', assetId: ASSET_1, body: 'blocked'}],
       ['journal:delete', {entryId: 'ro1', expectedRevision: 1}],
-      ['journal:export', {format: 'md', scope: 'all'}]
+      ['journal:mark', {kind: 'playhead', trackId: 't1', generation: 1, playbackOccurrence: 'a'.repeat(64)}],
+      ['journal:replay', {entryId: 'ro1', expectedRevision: 1, mode: 'current-track', preRollMs: 0, generation: 1, playbackOccurrence: 'a'.repeat(64)}]
     ]) {
       const res = await h.runtime.app.tryInvoke(ch, payload, {quiet: true});
       assert.equal(res.ok, false, `${c.label}:${ch}`);
       assert.equal(res.code, 'JOURNAL_READ_ONLY', `${c.label}:${ch}`);
     }
-    assert.equal(h.ipcCalls.filter(([ch]) => ch === 'journal:save' || ch === 'journal:delete' || ch === 'journal:export').length, 0, c.label);
+    assert.equal(h.ipcCalls.filter(([ch]) => ch === 'journal:save' || ch === 'journal:delete' || ch === 'journal:mark' || ch === 'journal:replay').length, 0, c.label);
   }
 
   // Corrupted database returned by backend stays read-only with alert.
@@ -949,10 +951,11 @@ test('journal-ui-restricted-disabled: STILL_JOURNAL=0 hides all menus/commands a
 test('journal-ui: command palette keeps default top 10 untouched, listening room menu opens journal, themes/portrait/budgets hold', async t => {
   const h = await bootRenderer(t, {theme: 'paper-light', innerWidth: 360, innerHeight: 640});
 
-  // Default top 10 command palette items unchanged.
+  // Default top 10 command palette items remain first, and v1.7 exposes all commands on empty query.
   h.runtime.commandPalette.open();
-  const top10 = h.$('commandPaletteList').querySelectorAll('.cmd-item-title').map(n => n.textContent);
-  assert.deepEqual(top10, ['专辑', '曲目', '艺术家', '列表', '音频实验室', '成色筛查', '管理版本分组', '信号路径', '播放队列', '曲目规格']);
+  const emptyItems = h.$('commandPaletteList').querySelectorAll('.cmd-item-title').map(n => n.textContent);
+  assert.deepEqual(emptyItems.slice(0, 10), ['专辑', '曲目', '艺术家', '列表', '音频实验室', '成色筛查', '管理版本分组', '信号路径', '播放队列', '曲目规格']);
+  assert.ok(emptyItems.length > 10, 'v1.7 empty query should show all commands without slicing at 10');
 
   // Searching '手帐' reveals all 3 commands.
   h.$('commandPaletteInput').value = '手帐';

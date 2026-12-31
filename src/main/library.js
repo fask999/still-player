@@ -1686,6 +1686,10 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       folders = folders.map(folder => isWithin(entry.root, folder) ? path.join(entry.target, path.relative(entry.root, folder)) : folder);
       result = {revision: nextRevision(revision), moved: mapping.size, unresolved: entry.unresolved - mapping.size,
         bookmarkPending: bookmarkMigrations.length > 0};
+      Object.defineProperty(result, 'movedPairs', {
+        value: [...mapping.entries()].map(([fromId, toId]) => ({fromId, toId})),
+        enumerable: false
+      });
     }, {alwaysDelta: true, check, async beforeReplace() {
       try {await entry.recheck();} catch {throw proofError();}
     }});

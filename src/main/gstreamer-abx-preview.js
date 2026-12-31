@@ -174,13 +174,24 @@ function createGStreamerAbxPreview({dataDir, executable, runtimeEnvironment, rea
 
   async function analyzePair({a, b, range, maxOffsetFrames, signal}) {
     const route = Object.freeze({...await readRoute()});
-    if (!route.id || route.mode !== 'wasapi-exclusive' || !validVolume(route.volume) || route.volume <= 0) throw previewProblem();
+    if (!route.id || route.mode !== 'wasapi-exclusive') {
+      throw Object.assign(new Error('ABX 盲听仅支持 WASAPI 独占输出。'), {code: 'ABX_REQUIRES_EXCLUSIVE'});
+    }
+    if (!validVolume(route.volume) || route.volume <= 0) {
+      throw Object.assign(new Error('当前输出音量为 0，请先提高音量后再开始盲听。'), {code: 'ABX_VOLUME_ZERO'});
+    }
     const ar = await privateAnalysis.probe(a, {signal}), br = await privateAnalysis.probe(b, {signal});
     const {rate, channels} = ar.source, layout = JSON.stringify(ar.source.layout);
     const length = range.endFrame - range.startFrame;
     const validLength = n => Number.isSafeInteger(n) && n >= Math.ceil(rate * ABX_MIN_DURATION_SECONDS) && n <= Math.floor(rate * ABX_MAX_DURATION_SECONDS);
     const compatible = row => row.source.rate === rate && row.source.channels === channels && JSON.stringify(row.source.layout) === layout;
-    if (!compatible(br) || ![1, 2].includes(channels) || !validLength(length)) throw previewProblem();
+    if (![1, 2].includes(channels)) {
+      throw Object.assign(new Error('ABX 盲听仅支持单声道或立体声 PCM。'), {code: 'ABX_CHANNEL_LIMIT'});
+    }
+    if (!validLength(length)) {
+      throw Object.assign(new Error('ABX 片段时长需在 0.2 秒至 10 秒之间。'), {code: 'ABX_DURATION_OUT_OF_RANGE'});
+    }
+    if (!compatible(br)) throw previewProblem();
     const clip = (source, row, [from, to], frames) => {
       if (![from, to].every(Number.isSafeInteger) || from < 0 || to > length || to - from !== frames || range.endFrame > row.range.frames) throw previewProblem();
       const base = row.range.startFrame + range.startFrame;

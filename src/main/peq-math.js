@@ -97,14 +97,18 @@ function evaluatePeqResponse(bands, preampDb = 0, sampleRate = 48000, points = 1
   const pre = Number.isFinite(preampDb) ? preampDb : 0;
   const sections = (Array.isArray(bands) ? bands : []).map(b => designBiquadCoeffs(b, fs)).filter(Boolean);
   const count = Math.max(16, Math.min(512, Math.round(Number(points) || 160)));
+  const limit = maxAllowedFrequency(fs);
   const logMin = Math.log10(MIN_FREQUENCY_HZ);
   const logMax = Math.log10(MAX_FREQUENCY_HZ);
   const out = [];
   for (let i = 0; i < count; i++) {
     const t = i / (count - 1);
     const freq = Math.pow(10, logMin + (logMax - logMin) * t);
-    const evalFreq = Math.min(freq, fs * 0.495);
-    const w = (2 * Math.PI * evalFreq) / fs;
+    if (freq > limit) {
+      out.push({freq, db: null, outOfBand: true});
+      continue;
+    }
+    const w = (2 * Math.PI * freq) / fs;
     const cw = Math.cos(w), sw = Math.sin(w);
     const c2w = Math.cos(2 * w), s2w = Math.sin(2 * w);
     let db = pre;
@@ -117,9 +121,38 @@ function evaluatePeqResponse(bands, preampDb = 0, sampleRate = 48000, points = 1
       const den = dr * dr + di * di;
       if (den > 1e-24) db += 10 * Math.log10(Math.max(1e-24, num / den));
     }
-    out.push({freq, db});
+    out.push({freq, db, outOfBand: false});
   }
   return out;
+}
+
+const STANDARD_CHECK_RATES = Object.freeze([44100, 48000, 88200, 96000, 192000]);
+
+function summarizePeqCompatibility(bands, preampDb = 0, rates = STANDARD_CHECK_RATES) {
+  const rateMap = {};
+  let maxPeakGainWithoutPreamp = 0;
+  for (const rate of rates) {
+    const check = validateBandsForSampleRate(bands, rate);
+    rateMap[rate] = Object.freeze({
+      ok: check.ok,
+      limitHz: Math.round(check.limit * 100) / 100,
+      violationCount: check.violations.length
+    });
+    if (check.ok) {
+      const curve = evaluatePeqResponse(bands, 0, rate, 128);
+      for (const pt of curve) {
+        if (pt.db !== null && pt.db > maxPeakGainWithoutPreamp) maxPeakGainWithoutPreamp = pt.db;
+      }
+    }
+  }
+  const suggestedPreampDb = maxPeakGainWithoutPreamp > 0
+    ? Math.max(-24, Math.min(0, -Math.ceil(maxPeakGainWithoutPreamp * 10) / 10))
+    : 0;
+  return Object.freeze({
+    rates: Object.freeze(rateMap),
+    suggestedPreampDb,
+    currentPreampDb: Number.isFinite(preampDb) ? preampDb : 0
+  });
 }
 
 module.exports = {
@@ -127,9 +160,11 @@ module.exports = {
   MIN_FREQUENCY_HZ,
   MAX_FREQUENCY_HZ,
   NYQUIST_SAFETY_RATIO,
+  STANDARD_CHECK_RATES,
   maxAllowedFrequency,
   normalizePeqBandType,
   designBiquadCoeffs,
   validateBandsForSampleRate,
-  evaluatePeqResponse
+  evaluatePeqResponse,
+  summarizePeqCompatibility
 };

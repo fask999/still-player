@@ -3,6 +3,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const {randomUUID} = require('node:crypto');
+const {summarizePeqCompatibility} = require('./peq-math');
 
 const MAX_PEQ_PRESETS = 64;
 const MAX_PEQ_FILE_BYTES = 256 * 1024;
@@ -179,9 +180,13 @@ function createPeqPresets({dataDir, persist = true, writePreference, onInvalid} 
       }
       return {
         enabled: featureEnabled === true,
+        globalEnabled: saved.enabled === true,
         selectedDeviceId: typeof deviceId === 'string' ? deviceId : null,
         selectedDeviceWasapi: wasapi === true,
-        presets: snapshot().presets,
+        presets: snapshot().presets.map(preset => ({
+          ...preset,
+          compatibility: summarizePeqCompatibility(preset.bands, preset.preampDb)
+        })),
         bindings,
         activeBinding: activeBinding ? {
           presetId: activeBinding.presetId,

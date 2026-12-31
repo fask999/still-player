@@ -28,6 +28,7 @@ function trackNeedsDeemphasis(track, deemphasisPolicy = 'detect-only') {
 function classifyBoundary({
   from,
   to,
+  fromIndex = null,
   output = null,
   negotiated = null,
   pcmPreferences = null,
@@ -35,7 +36,9 @@ function classifyBoundary({
   peqActive = false,
   peqConfigured = false,
   continuousSrcEnabled = false,
-  endLatchTrackId = null
+  dspGaplessEnabled = true,
+  endLatchTrackId = null,
+  endLatchIndex = null
 } = {}) {
   if (!from || !to || from.missing === true || to.missing === true) {
     return Object.freeze({status: 'blocked', route: null, reason: 'MISSING_MEMBER'});
@@ -46,7 +49,11 @@ function classifyBoundary({
   if (from.resolveFailed === true || to.resolveFailed === true) {
     return Object.freeze({status: 'unknown', route: null, reason: 'RESOLVE_FAILED'});
   }
-  if (endLatchTrackId && from.id === endLatchTrackId) {
+  if (Number.isInteger(endLatchIndex) && Number.isInteger(fromIndex)) {
+    if (fromIndex === endLatchIndex) {
+      return Object.freeze({status: 'blocked', route: null, reason: 'END_LATCH_TERMINAL'});
+    }
+  } else if (endLatchTrackId && from.id === endLatchTrackId) {
     return Object.freeze({status: 'blocked', route: null, reason: 'END_LATCH_TERMINAL'});
   }
   const fromPath = typeof from.resolvedPath === 'string' && from.resolvedPath ? from.resolvedPath : (from.path || '');
@@ -96,8 +103,19 @@ function classifyBoundary({
     if (subsongGap || rangeGap || nsGap) {
       return Object.freeze({status: 'requires-reopen', route: null, reason: 'NON_CONTIGUOUS_CUE'});
     }
+    const pregapInPrevTail = Boolean(
+      !differentBacking &&
+      Number.isSafeInteger(from.stopNs) && Number.isSafeInteger(to.startNs) &&
+      from.stopNs === to.startNs
+    );
     const pregapNote = Number.isInteger(to.pregapFrames) && to.pregapFrames > 0
-      ? {pregapFrames: to.pregapFrames, pregapNotice: 'INDEX 00 预间隙当前不在任一轨播放区间内'}
+      ? {
+        pregapFrames: to.pregapFrames,
+        pregapLocation: pregapInPrevTail ? 'previous-track-tail' : 'before-track-start',
+        pregapNotice: pregapInPrevTail
+          ? 'INDEX 00 预间隙位于同物理文件上一轨尾部区间（本轨仍从 INDEX 01 起播）'
+          : 'INDEX 00 预间隙位于本轨 INDEX 01 起点之前（本轨从 INDEX 01 起播）'
+      }
       : null;
     if (!pcmActive) {
       if (negotiated?.contiguousCue !== true) {
@@ -107,6 +125,9 @@ function classifyBoundary({
     }
     if (!supportsPcmProcessing(output)) {
       return Object.freeze({status: 'requires-reopen', route: null, reason: 'NON_EXCLUSIVE_OUTPUT'});
+    }
+    if (dspGaplessEnabled === false) {
+      return Object.freeze({status: 'requires-reopen', route: null, reason: 'DSP_GAPLESS_DISABLED', ...(pregapNote || {})});
     }
     if ((from.resolvedPath || to.resolvedPath) && (!fromCap.analyzablePcm || !toCap.analyzablePcm)) {
       return Object.freeze({status: 'blocked', route: null, reason: 'FORMAT_NOT_ANALYZABLE'});
@@ -123,7 +144,7 @@ function classifyBoundary({
       }
       return Object.freeze({status: 'needs-measurement', route: 'cue-dsp-src', reason: 'CONTINUOUS_SRC_PEAK_REQUIRED'});
     }
-    if (negotiated?.dspGapless !== undefined && negotiated.dspGapless !== 1) {
+    if (negotiated === null || negotiated?.dspGapless !== 1 || !negotiated?.contiguousCue || (negotiated?.pcmProcessing !== undefined && negotiated.pcmProcessing !== 1)) {
       return Object.freeze({status: 'unknown', route: 'cue-dsp-album-gain', reason: 'HELPER_CAPABILITY_UNKNOWN'});
     }
     return Object.freeze({status: 'eligible', route: 'cue-dsp-album-gain', reason: 'SAME_SOURCE_ALBUM_GAIN', ...(pregapNote || {})});
@@ -172,9 +193,13 @@ function buildContinuityPreview({
   peqActive = false,
   peqConfigured = false,
   continuousSrcEnabled = false,
+  dspGaplessEnabled = true,
   endLatchTrackId = null,
+  endLatchIndex = null,
   libraryRevision = null,
-  outputRevision = null
+  outputRevision = null,
+  evidenceState = 'current',
+  retryRequired = false
 } = {}) {
   const rawList = Array.isArray(tracks) ? tracks : [];
   const totalRequested = Number.isSafeInteger(requestedCount) && requestedCount >= rawList.length
@@ -206,6 +231,7 @@ function buildContinuityPreview({
       const verdict = classifyBoundary({
         from: track,
         to: list[i + 1],
+        fromIndex: i,
         output,
         negotiated,
         pcmPreferences,
@@ -213,7 +239,9 @@ function buildContinuityPreview({
         peqActive,
         peqConfigured,
         continuousSrcEnabled,
-        endLatchTrackId
+        dspGaplessEnabled,
+        endLatchTrackId,
+        endLatchIndex
       });
       if (Object.hasOwn(statusCounts, verdict.status)) statusCounts[verdict.status] += 1;
       boundaries.push(Object.freeze({
@@ -230,6 +258,9 @@ function buildContinuityPreview({
     readOnly: true,
     hardwareMeasured: false,
     continuousSrcEnabled: Boolean(continuousSrcEnabled),
+    dspGaplessEnabled: Boolean(dspGaplessEnabled),
+    evidenceState: evidenceState === 'stale' ? 'stale' : 'current',
+    retryRequired: Boolean(retryRequired),
     libraryRevision,
     outputRevision,
     requestedCount: totalRequested,

@@ -11,7 +11,8 @@ function createPlaybackBoundary() {
   const workAvailable = (load, order) => Boolean(load?.playlist && workGroupKey(load.entry?.track) && order < 2);
   function prepare(mode, load, order) {
     if (mode !== 'track' && mode !== 'album' && mode !== 'work') throw new TypeError('播完即停模式无效。');
-    let terminal = load.entry, editionKey = null, workKey = null, work = null, workComposer = null;
+    let terminal = load.entry, terminalIndex = Number.isInteger(load.index) ? load.index : null;
+    let editionKey = null, workKey = null, work = null, workComposer = null;
     if (mode === 'album') {
       if (!albumAvailable(load, order)) throw errorWith('STILL_ALBUM_BOUNDARY_UNAVAILABLE', '当前播放顺序无法确定专辑终点。');
       editionKey = load.entry.track.editionKey;
@@ -20,6 +21,7 @@ function createPlaybackBoundary() {
         const index = order === 1 ? (load.index + step) % entries.length : load.index + step;
         if (entries[index]?.track.editionKey !== editionKey) break;
         terminal = entries[index];
+        terminalIndex = index;
       }
     } else if (mode === 'work') {
       if (!workAvailable(load, order)) throw errorWith('STILL_WORK_BOUNDARY_UNAVAILABLE', '当前播放顺序无法确定作品终点。');
@@ -34,9 +36,10 @@ function createPlaybackBoundary() {
         const index = load.index + step;
         if (index >= entries.length || workGroupKey(entries[index]?.track) !== workKey) break;
         terminal = entries[index];
+        terminalIndex = index;
       }
     }
-    return {mode, playlist: load.playlist, playbackOccurrence: load.proof, terminal, editionKey, workKey, work, workComposer};
+    return {mode, playlist: load.playlist, playbackOccurrence: load.proof, terminal, terminalIndex, editionKey, workKey, work, workComposer};
   }
   function allows(previous, next, candidate = armed() ? plan : null) {
     if (!candidate) return true;
@@ -53,11 +56,16 @@ function createPlaybackBoundary() {
     finish(released) {state = released ? 'completed' : 'error';},
     orderChanged(order) {if (armed() && (plan.mode === 'album' || plan.mode === 'work') && order >= 2) reset();},
     snapshot(load, order) {
-      return {mode: armed() ? plan.mode : 'off', state, playbackOccurrence: plan?.playbackOccurrence ?? null,
+      const snap = {mode: armed() ? plan.mode : 'off', state, playbackOccurrence: plan?.playbackOccurrence ?? null,
         editionKey: plan?.editionKey ?? null, work: plan?.work ?? null, workComposer: plan?.workComposer ?? null,
         terminalTrackId: plan?.terminal.track.id ?? null,
         canArmTrack: !!load, canArmAlbum: albumAvailable(load, order), canArmWork: workAvailable(load, order),
         error: state === 'error' ? '已停播，独占释放未确认' : null};
+      Object.defineProperty(snap, 'terminalIndex', {
+        value: Number.isInteger(plan?.terminalIndex) ? plan.terminalIndex : null,
+        enumerable: false
+      });
+      return snap;
     }
   };
 }

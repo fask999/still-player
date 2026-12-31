@@ -240,7 +240,8 @@
   async function tryInvoke(channel, payload = {}, options = {}) {
     const waveformRestricted = state.capabilities?.persistUIState === false || state.library?.status?.readOnly === true || state.library?.status?.recovered === true || state.player?.readOnly === true;
     if (waveformRestricted && (channel === 'hifi:cancelWaveform' || (channel === 'hifi:getWaveform' && payload?.requestCompute === true) || (channel === 'settings:update' && Object.hasOwn(payload?.patch?.appearance || {}, 'showWaveformSpine')))) return {ok: false, error: '当前处于受限只读状态', code: 'WAVEFORM_RESTRICTED', canceled: false};
-    if ((waveformRestricted || state.capabilities?.journalEnabled === false) && (channel === 'journal:save' || channel === 'journal:delete' || channel === 'journal:export')) return {ok: false, error: '当前处于受限只读状态，无法写入或导出听音手帐。', code: 'JOURNAL_READ_ONLY', canceled: false};
+    if ((waveformRestricted || state.capabilities?.journalEnabled === false) && (channel === 'journal:save' || channel === 'journal:delete' || channel === 'journal:mark' || channel === 'journal:replay')) return {ok: false, error: '当前处于受限只读状态，无法写入或复听听音手帐。', code: 'JOURNAL_READ_ONLY', canceled: false};
+    if ((state.capabilities?.journalEnabled === false || state.capabilities?.smokeMode === true) && channel === 'journal:export') return {ok: false, error: '当前模式不允许导出听音手帐。', code: 'JOURNAL_READ_ONLY', canceled: false};
     if ((waveformRestricted || state.capabilities?.peqEnabled === false) && (channel === 'audio:peqSave' || channel === 'audio:peqImportFile')) return {ok: false, error: '当前处于受限只读状态，无法修改均衡器预设。', code: 'PEQ_READ_ONLY', canceled: false};
     if (channel === 'library:setPreEmphasisOverride' ? !preEmphasisWritable() : (libraryWriteChannels.has(channel) && !libraryWritable())) {
       const error = '音乐库为只读状态';
@@ -2045,13 +2046,13 @@
           const sp = formatTrackSpec(tr);
           if (rankBadge[sp.kind] && (!bestBadge || rankBadge[sp.kind] > rankBadge[bestBadge.kind])) bestBadge = sp;
         }
+        const caption = node('span', 'tile-caption'), meta = node('span', 'tile-meta');
+        caption.append(node('span', 'tile-title', name), node('span', 'tile-subtitle', artist));
         if (bestBadge) {
           const badgeEl = node('span', `tile-format-badge is-${bestBadge.kind}`, bestBadge.kind === 'hires' ? 'Hi-Res' : bestBadge.kind === 'dsd' ? bestBadge.label : 'CUE');
           badgeEl.setAttribute('aria-hidden', 'true');
-          card.append(badgeEl);
+          caption.append(badgeEl);
         }
-        const caption = node('span', 'tile-caption'), meta = node('span', 'tile-meta');
-        caption.append(node('span', 'tile-title', name), node('span', 'tile-subtitle', artist));
         meta.append(node('span', 'tile-count', `${group.length} 首`), icon('chevron'));
         tile.append(art, caption, meta);
         localNodeMeta.set(tile, {kind: 'detail', detail: {type: 'album', key, title: name, subtitle: artist}});
@@ -3216,45 +3217,45 @@
   window.addEventListener('blur', () => { hideSeekReadout(); syncVolumeReadout(false); cleanupPlaylistDrag(); }, listenerOptions);
   window.addEventListener('resize', () => { cachedSeekRect = null; syncSlidingPills(); if (localVirtualList) { localVirtualList.resetRowHeightMeasure(); localVirtualList.scheduleSync(); } }, listenerOptions);
   document.fonts?.ready?.then?.(() => syncSlidingPills());
+  function stepBackOverlay(allowDialogClose = false) {
+    if (extensions.commandPalette?.handleEscape?.()) return true;
+    if (allowDialogClose || !$('dialog')?.open) {
+      if (activeContextMenu) { closeContextMenu(true); return true; }
+      if (popovers.handleEscape()) return true;
+      if (!$('dialog')?.open && extensions.drawer?.handleEscape?.()) return true;
+    }
+    return false;
+  }
+  function stepBackView() {
+    if (state.immersive && extensions.features) { extensions.features.leaveImmersive(); return true; }
+    if (state.qualityView) { backFromQuality(); return true; }
+    if (state.view === 'lab') { if (!extensions.hifiLab?.isAbxLocked?.()) leaveLab(); return true; }
+    if (state.detail) { backFromDetail(); return true; }
+    return false;
+  }
   document.addEventListener('mouseup', event => {
-    if (event.button !== 3 || $('dialog').open) return;
-    if (activeContextMenu) { event.preventDefault(); closeContextMenu(true); return; }
-    if (state.immersive && extensions.features) { event.preventDefault(); extensions.features.leaveImmersive(); return; }
-    if (state.detail) { event.preventDefault(); backFromDetail(); }
+    if (event.button !== 3) return;
+    if (stepBackOverlay(false)) { event.preventDefault(); return; }
+    if (!$('dialog')?.open && stepBackView()) event.preventDefault();
   }, listenerOptions);
   $('playbackOrder').addEventListener('pointerdown', () => { orderOwner = orderOwnerKey(); });
-  $('playbackOrder').addEventListener('keydown', event => {
-    if (event.key === 'Escape') orderOwner = null;
-    else orderOwner ??= orderOwnerKey();
-  });
+  $('playbackOrder').addEventListener('keydown', event => { if (event.key === 'Escape') orderOwner = null; else orderOwner ??= orderOwnerKey(); });
   for (const event of ['blur', 'pointercancel']) $('playbackOrder').addEventListener(event, () => { orderOwner = null; });
-  $('playbackOrder').addEventListener('change', async event => {
-    const ownerAtOpen = orderOwner;
-    orderOwner = null;
-    await commitPlaybackOrder(event.target.value, ownerAtOpen);
-  });
+  $('playbackOrder').addEventListener('change', async event => { const ownerAtOpen = orderOwner; orderOwner = null; await commitPlaybackOrder(event.target.value, ownerAtOpen); });
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && !event.defaultPrevented && extensions.commandPalette?.handleEscape?.()) { event.preventDefault(); return; }
-    if (event.key === 'Escape' && !event.defaultPrevented && popovers.handleEscape()) { event.preventDefault(); return; }
-    if (event.key === 'Escape' && !event.defaultPrevented && !$('dialog')?.open && extensions.drawer?.handleEscape?.()) { event.preventDefault(); return; }
-    if (event.key === 'Escape' && !event.defaultPrevented && !$('dialog')?.open && selectedTrackIndices.size > 0 && !event.target?.closest?.('input, textarea, select, [contenteditable="true"]')) {
-      event.preventDefault();
-      clearTrackSelection();
-      return;
+    const editable = Boolean(event.target?.closest?.('input, textarea, select, [contenteditable="true"]'));
+    if (event.key === 'Escape' && !event.defaultPrevented) {
+      if (stepBackOverlay(true)) { event.preventDefault(); return; }
+      if (!$('dialog')?.open && !editable && selectedTrackIndices.size > 0) { event.preventDefault(); clearTrackSelection(); return; }
+      if (!$('dialog')?.open && !editable && stepBackView()) { event.preventDefault(); return; }
     }
-    if (event.key === 'Escape' && !event.defaultPrevented && !$('dialog')?.open && state.immersive && !event.target?.closest?.('input, textarea, select, [contenteditable="true"]') && extensions.features) {
-      event.preventDefault();
-      extensions.features.leaveImmersive();
-      return;
+    const inHiFiLab = state.view === 'lab' && !$('hifiLabView')?.hidden;
+    const abxLocked = Boolean(inHiFiLab && extensions.hifiLab?.isAbxLocked?.());
+    if (!event.defaultPrevented && !abxLocked && !$('dialog')?.open && !popovers.hasOpen() && !extensions.commandPalette?.isOpen?.() &&
+        (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight') && !editable) {
+      event.preventDefault(); commandTransport(event.key === 'ArrowLeft' ? 'previous' : 'next'); return;
     }
-    if (!event.defaultPrevented && !$('dialog')?.open && !popovers.hasOpen() && !extensions.commandPalette?.isOpen?.() &&
-        (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight') &&
-        !event.target?.closest?.('input, textarea, select, [contenteditable="true"]')) {
-      event.preventDefault();
-      commandTransport(event.key === 'ArrowLeft' ? 'previous' : 'next');
-      return;
-    }
-    if (!event.defaultPrevented && !$('dialog')?.open && !extensions.commandPalette?.isOpen?.() && ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'f')) {
+    if (!event.defaultPrevented && !abxLocked && !$('dialog')?.open && !extensions.commandPalette?.isOpen?.() && ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'f')) {
       event.preventDefault();
       if (state.immersive && extensions.features) extensions.features.leaveImmersive();
       const target = $('search');
@@ -3263,6 +3264,7 @@
     }
     if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.target?.closest?.('input, textarea, select, button, [contenteditable="true"]')) return;
     if ($('dialog')?.open || popovers.hasOpen() || extensions.commandPalette?.isOpen?.()) return;
+    if (inHiFiLab || event.target?.closest?.('#hifiLabView')) return;
     if (event.key === '/') {
       event.preventDefault();
       if (state.immersive && extensions.features) extensions.features.leaveImmersive();
@@ -3283,7 +3285,7 @@
       else if (!$('nowTitle')?.disabled) extensions.features?.enterImmersive?.();
       return;
     }
-    if (extensions.features?.handleAbLoopKey?.(event)) return;
+    if (!inHiFiLab && extensions.features?.handleAbLoopKey?.(event)) return;
     if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && !event.shiftKey) {
       let insideRoving = false;
       for (let node = event.target; node; node = node.parentElement) {

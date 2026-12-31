@@ -18,9 +18,15 @@ const {createPeqPresets} = require('./peq-presets');
 const {createPeqImport} = require('./peq-import');
 const {validateRecoverPausedPayload, sanitizeRecoveryOptions} = require('./resume-recovery');
 const {buildContinuityPreview, continuousSrcCueEnabled} = require('./continuity-planner');
+const {captureEvidenceRevision, verifyEvidenceRevision} = require('./evidence-revision');
 const {createHifiBatchService} = require('./hifi-batch');
 const {resolveEditionWorkUnit, compareAuthoritativeTrackOrder} = require('./listening-unit');
-const RECOVERY_READ_CHANNELS = new Set(['journal:list', 'hifi:getWaveform', 'hifi:batchState', 'library:continuityPreview', 'app:bootstrap', 'app:window', 'app:openDataFolder', 'app:restoreInfo', 'app:exportDiagnostics',
+const {validateMarkPayload, validateReplayPayload, computeReplayTargetSec, isMarkRef} = require('./journal-anchor');
+const {createJournalAnchorRegistry} = require('./journal-anchor-registry');
+const {digest: hifiDigest, canonicalRangeHash} = require('./hifi-analysis');
+const {FILTER_CURVE_ID, interpretFilters} = require('./hifi-pcm-policy');
+const {CURRENT_ALGORITHM_VERSION} = require('./measurement-validity');
+const RECOVERY_READ_CHANNELS = new Set(['journal:list', 'journal:export', 'hifi:getWaveform', 'hifi:batchState', 'library:continuityPreview', 'app:bootstrap', 'app:window', 'app:openDataFolder', 'app:restoreInfo', 'app:exportDiagnostics',
   'app:safeOwnedExitStatus', 'source:status', 'library:list', 'library:quality', 'settings:get', 'player:state', 'player:context', 'player:spectrum',
   'queue:list', 'audio:outputs', 'audio:details', 'audio:peqList', 'desktop:status', 'library:watchStatus', 'edition:listOverrides']);
 const READ_ONLY_MESSAGE = '安全退出尚未完成；当前仅保留只读状态与诊断，播放和更改操作已关闭。请查看诊断后再次退出。';
@@ -317,6 +323,17 @@ function publicAbx(value) {
   if (value.result && value.status === 'finished') {
     out.result = pick(value.result, ['kind', 'plannedTrials', 'completedTrials', 'correctCount', 'pValue']);
     out.result.trials = (value.result.trials ?? []).map(t => pick(t, ['trial', 'answer', 'x', 'correct']));
+    if (value.result.levels && typeof value.result.levels === 'object') {
+      const lv = value.result.levels;
+      out.result.levels = {
+        mode: typeof lv.mode === 'string' ? lv.mode : null,
+        commonTrimDb: Number.isFinite(lv.commonTrimDb) ? lv.commonTrimDb : null,
+        trimDb: lv.gainDb && typeof lv.gainDb === 'object' ? {
+          a: Number.isFinite(lv.gainDb.a) ? lv.gainDb.a : (Number.isFinite(lv.gainDb.A) ? lv.gainDb.A : null),
+          b: Number.isFinite(lv.gainDb.b) ? lv.gainDb.b : (Number.isFinite(lv.gainDb.B) ? lv.gainDb.B : null)
+        } : null
+      };
+    }
   }
   return out;
 }
@@ -407,6 +424,7 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     dataDir, persistUIState, getRestricted: () => !journalWriteAllowed(),
     showSaveDialog: showSaveDialog ?? (options => dialog?.showSaveDialog?.(window?.(), options))
   }) : null);
+  const anchorRegistry = createJournalAnchorRegistry();
   function requireHifi() {
     if (!hifiAllowed()) throw Object.assign(new Error('当前模式已停用音频分析与盲听。'), {code: 'ERR_HIFI_UNAVAILABLE'});
   }
@@ -416,6 +434,9 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
   const hifiBatch = createHifiBatchService({
     library,
     analysis: hifiAnalysis,
+    dataDir,
+    persistReceipt: Boolean(persistUIState && dataDir && !smokeMode),
+    rejectIfBusy: true,
     isExclusiveActive: () => Boolean(
       localPlayback?.isExclusiveActive?.() ||
       (typeof playback.isAcquiringOutput === 'function' && playback.isAcquiringOutput() && mayAcquireExclusive())
@@ -426,6 +447,16 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       try {
         const hit = await analysisStore.history('track', track.id, async () => [{id: track.id, segment: await librarySegment(track.id)}]);
         return Boolean(hit && hit.stale === false && hit.historical === false);
+      } catch {
+        return false;
+      }
+    },
+    hasFreshAlbumMeasurement: async editionKey => {
+      if (!analysisStore || typeof analysisStore.editionMetrics !== 'function' || !editionKey) return false;
+      try {
+        const res = await analysisStore.editionMetrics([editionKey]);
+        const albumRow = res?.albums?.[editionKey];
+        return Boolean(albumRow && albumRow.complete === true && albumRow.stale === false && albumRow.historical === false);
       } catch {
         return false;
       }
@@ -458,12 +489,12 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
   function reportJob(caller, kind, dependent, read, slot = 'live') {
     const before = dependent ? revision() : null;
     return hifiJob(dependent, async signal => {
-      const {value, name, titles} = await read(signal);
+      const {value, name, titles, meta} = await read(signal);
       if (signal.aborted || (dependent && revision() !== before)) {
         if (value?.stft) throw Object.assign(new Error('已取消分析。'), {code: 'ERR_HIFI_CANCELLED'});
         return value;
       }
-      return reports.issue(caller, kind, value, dependent, name, titles);
+      return reports.issue(caller, kind, value, dependent, name, titles, meta);
     }, slot);
   }
   function needAnalysis() {
@@ -804,10 +835,11 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     if (!journal || !journalWriteAllowed()) throw journalStoreApi.journalFailure('ERR_JOURNAL_UNAVAILABLE');
   }
   async function journalList(p) {
-    const input = journalStoreApi.acceptJournalFields(p, [], ['assetId', 'editionKey', 'orphanedOnly', 'cursor', 'limit']);
+    const input = journalStoreApi.acceptJournalFields(p, [], ['assetId', 'editionKey', 'orphanedOnly', 'query', 'cursor', 'limit']);
     if (input.assetId != null && !isAssetId(input.assetId)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
     if (input.editionKey != null && !journalStoreApi.isEditionKey(input.editionKey)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
     if (input.orphanedOnly != null && typeof input.orphanedOnly !== 'boolean') throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    if (input.query != null && (typeof input.query !== 'string' || input.query.length > 200)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
     if (input.cursor != null && (typeof input.cursor !== 'string' || !input.cursor || input.cursor.length > 512)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
     if (input.limit != null && (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 100)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
     const tracks = await journalTracks();
@@ -817,16 +849,110 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     if (Object.hasOwn(input, 'limit')) query.limit = input.limit;
     if (input.assetId) query.assetId = input.assetId;
     if (input.editionKey) query.anyAssetIds = orderedAssets(editionMembers(tracks, input.editionKey));
+    if (typeof input.query === 'string' && input.query.trim()) query.query = input.query.trim();
     if (!journal) return {items: [], nextCursor: null, total: 0, available: true, readOnly: true, enabled: journalStoreApi.journalEnabled()};
     return journal.list(query);
   }
-  async function journalSave(p) {
+  async function journalMark(p, caller) {
     requireJournalWrite();
-    const input = journalStoreApi.acceptJournalFields(p, ['targetKind', 'body'], ['entryId', 'expectedRevision', 'assetId', 'editionKey', 'capturePlayback']);
+    if (startingAbx > 0 || !['idle', 'finished', 'failed'].includes(abxPreview?.state?.()?.status ?? 'idle')) {
+      throw journalStoreApi.journalFailure('ERR_JOURNAL_UNAVAILABLE', '盲听进行中不允许记录手帐时间锚点。');
+    }
+    const input = validateMarkPayload(p);
+    const state = await player();
+    if (!state || state.available !== true || !['playing', 'paused'].includes(state.state) ||
+        state.controlUncertain === true || state.stale === true || state.error || state.conflictingSources) {
+      throw journalStoreApi.journalFailure('ERR_JOURNAL_ANCHOR_UNVERIFIED', '当前播放状态不稳定，无法证明时间锚点。');
+    }
+    if (state.generation !== input.generation || state.playbackOccurrence !== input.playbackOccurrence) {
+      throw Object.assign(new Error('当前播放已切换，请重新选择时间点。'), {code: 'STILL_CONTEXT_CHANGED'});
+    }
+    const tracks = await journalTracks();
+    const track = tracks.find(item => item.id === input.trackId);
+    const activeTrack = state.currentTrack;
+    if (!track || !isAssetId(track.assetId) || !activeTrack || activeTrack.assetId !== track.assetId ||
+        (activeTrack.subsong ?? 0) !== (track.subsong ?? 0)) {
+      throw Object.assign(new Error('目标曲目与当前播放不一致，无法证明时间锚点。'), {code: 'STILL_CONTEXT_CHANGED'});
+    }
+    const segment = await librarySegment(track.id);
+    if (!segment || typeof segment.witness !== 'string' || !segment.witness) {
+      throw journalStoreApi.journalFailure('ERR_JOURNAL_ANCHOR_UNVERIFIED', '无法核验当前文件身份，未创建时间锚点。');
+    }
+    const identityHash = hifiDigest(segment.witness);
+    const rangeHash = canonicalRangeHash(segment);
+    let positionMs;
+    if (input.kind === 'playhead') {
+      if (!Number.isFinite(state.position) || state.position < 0) {
+        throw journalStoreApi.journalFailure('ERR_JOURNAL_ANCHOR_UNVERIFIED', '当前播放时间不可信。');
+      }
+      positionMs = Math.round(state.position * 1000);
+    } else if (input.kind === 'lyric') {
+      if (!lyrics || typeof lyrics.resolve !== 'function') {
+        throw journalStoreApi.journalFailure('ERR_JOURNAL_ANCHOR_UNVERIFIED', '歌词服务当前不可用。');
+      }
+      const doc = await lyrics.resolve({trackId: track.id, force: false});
+      if (input.lyricsRevision != null && doc?.revision != null && doc.revision !== input.lyricsRevision) {
+        throw Object.assign(new Error('歌词内容已更新，请重新选择歌词行。'), {code: 'STILL_CONTEXT_CHANGED'});
+      }
+      const line = Array.isArray(doc?.lines) ? doc.lines[input.lineIndex] : null;
+      if (!line || !Number.isFinite(line.startMs) || line.startMs < 0) {
+        throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT', '未找到对应的歌词行时间。');
+      }
+      const offsetMs = Number.isFinite(doc.offsetMs) ? doc.offsetMs : 0;
+      positionMs = Math.max(0, Math.round(line.startMs + offsetMs));
+    } else {
+      const evHit = reports.getEvent(caller, input.measurementRef, input.eventIndex);
+      if (!evHit || (evHit.trackId && evHit.trackId !== track.id)) {
+        throw journalStoreApi.journalFailure('ERR_JOURNAL_ANCHOR_UNVERIFIED', '未找到对应的 PCM 异常事件，请重新运行分析后再选点。');
+      }
+      const ev = evHit.event;
+      const evRate = evHit.sourceRate || (Number.isInteger(track.sampleRate) && track.sampleRate > 0 ? track.sampleRate : null);
+      if (Number.isFinite(ev?.timeSec) && ev.timeSec >= 0) {
+        positionMs = Math.round(ev.timeSec * 1000);
+      } else if (Number.isSafeInteger(ev?.peakFrame) && evRate) {
+        positionMs = Math.round((ev.peakFrame / evRate) * 1000);
+      } else if (Number.isSafeInteger(ev?.startFrame) && evRate) {
+        positionMs = Math.round((ev.startFrame / evRate) * 1000);
+      } else {
+        throw journalStoreApi.journalFailure('ERR_JOURNAL_ANCHOR_UNVERIFIED', 'PCM 事件缺少有效时间坐标。');
+      }
+    }
+    if (Number.isFinite(state.duration) && state.duration > 0 && positionMs > Math.ceil(state.duration * 1000) + 1000) {
+      throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT', '时间锚点超出当前曲目长度。');
+    }
+    const positionNs = positionMs * 1_000_000;
+    const sampleRate = Number.isInteger(state.signalPath?.source?.sampleRate) && state.signalPath.source.sampleRate > 0
+      ? state.signalPath.source.sampleRate
+      : (Number.isInteger(track.sampleRate) && track.sampleRate > 0 ? track.sampleRate : null);
+    const sourceFrame = sampleRate ? Math.round((positionMs / 1000) * sampleRate) : null;
+    const playbackSnapshot = journalStoreApi.provePlaybackSnapshot(state, {targetKind: 'track', assetIds: [track.assetId]});
+    return anchorRegistry.issue({
+      senderId: caller?.id ?? null,
+      assetId: track.assetId,
+      trackId: track.id,
+      subsong: track.subsong ?? 0,
+      sourceKind: input.kind,
+      positionNs,
+      sampleRate,
+      sourceFrame,
+      identityHash,
+      rangeHash,
+      playbackSnapshot,
+      libraryRevision: revision()
+    });
+  }
+  async function journalSave(p, caller) {
+    requireJournalWrite();
+    const input = journalStoreApi.acceptJournalFields(p, ['targetKind', 'body'], ['entryId', 'expectedRevision', 'assetId', 'editionKey', 'capturePlayback', 'markRef']);
     if (!['track', 'edition'].includes(input.targetKind)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
     if (input.capturePlayback != null && typeof input.capturePlayback !== 'boolean') throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
     if (input.assetId != null && !isAssetId(input.assetId)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
     if (input.editionKey != null && !journalStoreApi.isEditionKey(input.editionKey)) throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+    if (input.markRef != null) {
+      if (!isMarkRef(input.markRef) || input.capturePlayback === true || input.entryId || input.targetKind !== 'track') {
+        throw journalStoreApi.journalFailure('ERR_STILL_BAD_INPUT');
+      }
+    }
     const body = journalStoreApi.validateJournalBody(input.body);
     const tracks = await journalTracks();
     const liveAssetIds = orderedAssets(tracks);
@@ -855,12 +981,101 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       editionHint = members.map(journalHint).find(Boolean) || null;
     }
     let playbackSnapshot = null;
-    if (input.capturePlayback === true) {
+    let anchor = null;
+    let reservedMarkRef = null;
+    if (input.markRef) {
+      const marked = anchorRegistry.reserve(input.markRef, {senderId: caller?.id ?? null, assetId: assetIds[0]});
+      if (!marked) {
+        throw Object.assign(new Error('时间锚点已过期、正在使用或与当前曲目不匹配，请重新选点或保留正文后放弃时间点。'), {code: 'ERR_JOURNAL_ANCHOR_EXPIRED'});
+      }
+      reservedMarkRef = input.markRef;
+      const currentSeg = await librarySegment(marked.trackId).catch(() => null);
+      if (!currentSeg || !currentSeg.witness || hifiDigest(currentSeg.witness) !== marked.identityHash ||
+          canonicalRangeHash(currentSeg) !== marked.rangeHash) {
+        anchorRegistry.commit(reservedMarkRef);
+        throw Object.assign(new Error('目标文件或分轨范围已改变，时间锚点已失效。'), {code: 'ERR_JOURNAL_ANCHOR_CHANGED'});
+      }
+      playbackSnapshot = marked.playbackSnapshot;
+      anchor = {
+        assetId: marked.assetId,
+        subsong: marked.subsong,
+        sourceKind: marked.sourceKind,
+        positionNs: marked.positionNs,
+        sampleRate: marked.sampleRate,
+        sourceFrame: marked.sourceFrame,
+        identityHash: marked.identityHash,
+        rangeHash: marked.rangeHash,
+        createdAt: marked.createdAt
+      };
+    } else if (input.capturePlayback === true) {
       let state = null;
       try {state = await player();} catch {state = null;}
       playbackSnapshot = journalStoreApi.provePlaybackSnapshot(state, {targetKind: input.targetKind, assetIds, editionKey});
     }
-    return journal.save({targetKind: input.targetKind, assetIds, titleSnapshot, artistSnapshot, albumSnapshot, editionHint, body, playbackSnapshot, liveAssetIds});
+    try {
+      const saved = await journal.save({targetKind: input.targetKind, assetIds, titleSnapshot, artistSnapshot, albumSnapshot, editionHint, body, playbackSnapshot, anchor, liveAssetIds});
+      if (reservedMarkRef) anchorRegistry.commit(reservedMarkRef);
+      return saved;
+    } catch (error) {
+      if (reservedMarkRef) anchorRegistry.release(reservedMarkRef);
+      throw error;
+    }
+  }
+  async function journalReplay(p) {
+    requireJournalWrite();
+    if (startingAbx > 0 || !['idle', 'finished', 'failed'].includes(abxPreview?.state?.()?.status ?? 'idle')) {
+      throw journalStoreApi.journalFailure('ERR_JOURNAL_UNAVAILABLE', '盲听进行中不允许手帐复听。');
+    }
+    const input = validateReplayPayload(p);
+    const anchor = await journal.getAnchor(input.entryId);
+    if (!anchor) throw journalStoreApi.journalFailure('ERR_JOURNAL_NOT_FOUND', '未找到该手帐的时间锚点。');
+    if (anchor.revision !== input.expectedRevision) throw journalStoreApi.journalFailure('ERR_JOURNAL_REVISION');
+    const state = await player();
+    if (!state || state.available !== true || !['playing', 'paused'].includes(state.state) ||
+        state.controlUncertain === true || state.stale === true) {
+      throw Object.assign(new Error('当前未在可复听的本地播放状态。'), {code: 'STILL_CONTEXT_CHANGED'});
+    }
+    if (state.generation !== input.generation || state.playbackOccurrence !== input.playbackOccurrence) {
+      throw Object.assign(new Error('当前播放已切换，请刷新后重试复听。'), {code: 'STILL_CONTEXT_CHANGED'});
+    }
+    const tracks = await journalTracks();
+    const activeTrack = state.currentTrack;
+    const track = tracks.find(item => item.assetId === anchor.assetId && (item.subsong ?? 0) === anchor.subsong);
+    if (!track || !activeTrack || activeTrack.assetId !== anchor.assetId || (activeTrack.subsong ?? 0) !== anchor.subsong) {
+      throw Object.assign(new Error('当前播放曲目与该时间锚点不一致。'), {code: 'STILL_CONTEXT_CHANGED'});
+    }
+    const segment = await librarySegment(track.id);
+    if (!segment || !segment.witness || hifiDigest(segment.witness) !== anchor.identityHash ||
+        canonicalRangeHash(segment) !== anchor.rangeHash) {
+      throw Object.assign(new Error('目标文件或分轨范围已改变，已保留手帐文字但拒绝复听。'), {code: 'STILL_BOOKMARK_CHANGED'});
+    }
+    const targetSec = computeReplayTargetSec(anchor, input.preRollMs);
+    if (Number.isFinite(state.duration) && state.duration > 0 && targetSec > state.duration + 0.5) {
+      throw Object.assign(new Error('锚点时间超出当前曲目长度。'), {code: 'STILL_BOOKMARK_CHANGED'});
+    }
+    // Re-verify write/ABX eligibility immediately before dispatching the occurrence-bound seek.
+    requireJournalWrite();
+    if (startingAbx > 0 || !['idle', 'finished', 'failed'].includes(abxPreview?.state?.()?.status ?? 'idle')) {
+      throw journalStoreApi.journalFailure('ERR_JOURNAL_UNAVAILABLE', '盲听进行中不允许手帐复听。');
+    }
+    // Controlled seek on active occurrence: NEVER auto-switches DAC, PEQ, SRC, or volume.
+    const nextState = await playback.commandForCurrentSource(
+      'local',
+      input.generation,
+      'seek',
+      {position: targetSec, playbackOccurrence: input.playbackOccurrence}
+    ).catch(attachRecoveryGen);
+    if (nextState?.playbackOccurrence && nextState.playbackOccurrence !== input.playbackOccurrence) {
+      throw Object.assign(new Error('当前播放已在复听前切换到下一曲，请重新核对。'), {code: 'STILL_CONTEXT_CHANGED'});
+    }
+    emit('player', nextState);
+    return {
+      replayed: true,
+      targetSec,
+      preRollMs: input.preRollMs,
+      recordedSnapshot: anchor.playbackSnapshot,
+      state: nextState
+    };
   }
   async function journalDelete(p) {
     requireJournalWrite();
@@ -868,7 +1083,10 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     return journal.delete(input);
   }
   async function journalExport(p) {
-    requireJournalWrite();
+    const rt = getRuntimeState();
+    if (!journal || !journalStoreApi.journalEnabled() || smokeMode || rt.smoke || rt.smokeMode || rt.fatal || rt.shuttingDown || rt.shutdown) {
+      throw journalStoreApi.journalFailure('ERR_JOURNAL_UNAVAILABLE');
+    }
     const input = journalStoreApi.acceptJournalFields(p, ['format', 'scope'], ['entryId']);
     const tracks = await journalTracks();
     const choose = showSaveDialog ?? (options => dialog.showSaveDialog(window?.(), options));
@@ -945,21 +1163,37 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       needLibraryWrite();
       return libraryRelocate.preview(p, caller);
     },
-    'library:relocateApply': (p, caller) => {
+    'library:relocateApply': async (p, caller) => {
       needLibraryWrite();
-      return libraryRelocate.submit(p, caller);
+      const res = await libraryRelocate.submit(p, caller);
+      if (Array.isArray(res?.movedPairs) && res.movedPairs.length && typeof lyrics?.migrateRelocatedTracks === 'function') {
+        await lyrics.migrateRelocatedTracks(res.movedPairs).catch(err => {
+          const code = typeof err?.code === 'string' ? err.code : 'ERR_LYRICS_RELOCATE_MIGRATE';
+          try { runtimeLog?.record?.('lyrics-relocate-migration', {code}); } catch {}
+        });
+      }
+      return res;
     },
     'library:quality': p => {
       if (p && typeof p === 'object' && !Array.isArray(p) && p.scope === 'edition-comparison') {
-        const {leftEditionKey, rightEditionKey} = validateEditionComparisonInput(p);
+        const {leftEditionKey, rightEditionKey, cursor, limit, libraryRevision: reqRev} = validateEditionComparisonInput(p);
         return (async () => {
+          const startSnap = library.getSnapshotState?.() || {};
           const listed = await library.list?.();
+          const startLibRev = Number.isSafeInteger(startSnap.revision)
+            ? startSnap.revision
+            : (Number.isSafeInteger(listed?.revision) ? listed.revision : null);
+          const startRev = captureEvidenceRevision({libraryRevision: reqRev ?? startLibRev});
           const allTracks = Array.isArray(listed?.tracks) ? listed.tracks : [];
           const leftTracks = allTracks.filter(t => t && !t.editionOrphan && t.editionKey === leftEditionKey);
           const rightTracks = allTracks.filter(t => t && !t.editionOrphan && t.editionKey === rightEditionKey);
-          const dbData = persistUIState && analysisStore && typeof analysisStore.editionMetrics === 'function' && !library.getStatus?.().readOnly
+          const canReadDb = Boolean(persistUIState && analysisStore && typeof analysisStore.editionMetrics === 'function' && !library.getStatus?.().readOnly);
+          const dbData = canReadDb
             ? await analysisStore.editionMetrics([leftEditionKey, rightEditionKey])
-            : {tracks: {}, albums: {}};
+            : {tracks: {}, albums: {}, storageStatus: persistUIState && !library.getStatus?.().readOnly ? 'unavailable' : 'read-only'};
+          const endSnap = library.getSnapshotState?.() || {};
+          const endLibRev = Number.isSafeInteger(endSnap.revision) ? endSnap.revision : startLibRev;
+          const revCheck = verifyEvidenceRevision(startRev, {libraryRevision: endLibRev});
           return buildEditionComparison({
             leftEditionKey,
             rightEditionKey,
@@ -967,12 +1201,25 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
             rightTracks,
             leftAlbumMeasurement: dbData?.albums?.[leftEditionKey] || null,
             rightAlbumMeasurement: dbData?.albums?.[rightEditionKey] || null,
-            trackMetricsById: dbData?.tracks || {}
+            trackMetricsById: dbData?.tracks || {},
+            cursor,
+            limit,
+            storageStatus: dbData?.storageStatus || 'ready',
+            unavailableReason: dbData?.unavailableReason ?? null,
+            evidenceState: revCheck.evidenceState,
+            retryRequired: revCheck.retryRequired,
+            libraryRevision: endLibRev
           });
         })();
       }
       const params = qualityInput(p);
-      return persistUIState && analysisStore && !library.getStatus?.().readOnly ? analysisStore.quality(params) : emptyQuality();
+      if (!persistUIState || library.getStatus?.().readOnly) {
+        return {...emptyQuality(), storageStatus: 'read-only', unavailableReason: 'ERR_ANALYSIS_READ_ONLY'};
+      }
+      if (!analysisStore) {
+        return {...emptyQuality(), storageStatus: 'unavailable', unavailableReason: 'ERR_ANALYSIS_UNAVAILABLE'};
+      }
+      return analysisStore.quality(params);
     },
     'library:requestCovers': payload => {
       if (!Array.isArray(payload.trackIds) || payload.trackIds.length > 128) throw new Error('Invalid visible cover request');
@@ -1044,9 +1291,12 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     'player:state': player,
     'library:continuityPreview': async p => {
       const input = hifiInput(p ?? {}, [], ['editionKey', 'trackIds']);
-      const allTracks = Array.isArray(library.list?.()?.tracks) ? library.list().tracks : [];
+      const listResult = library.list?.();
+      const allTracks = Array.isArray(listResult?.tracks) ? listResult.tracks : [];
       const snap = library.getSnapshotState?.() || {};
-      const startLibraryRevision = Number.isSafeInteger(snap.revision) ? snap.revision : null;
+      const startLibraryRevision = Number.isSafeInteger(snap.revision)
+        ? snap.revision
+        : (Number.isSafeInteger(listResult?.revision) ? listResult.revision : null);
       let selected = [];
       let requestedCount = 0;
       if (Array.isArray(input.trackIds)) {
@@ -1062,10 +1312,29 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       } else {
         throw Object.assign(new Error('请提供 editionKey 或 trackIds 以预检连续性。'), {code: 'ERR_STILL_BAD_INPUT'});
       }
-      const details = typeof localPlayback?.audioDetails === 'function'
-        ? await localPlayback.audioDetails().catch(() => null) : null;
-      const state = typeof playback?.getState === 'function'
-        ? await playback.getState().catch(() => null) : null;
+      const peek = typeof localPlayback?.peekContinuityState === 'function'
+        ? localPlayback.peekContinuityState()
+        : null;
+      const details = peek || (typeof localPlayback?.audioDetails === 'function'
+        ? await localPlayback.audioDetails().catch(() => null) : null);
+      const state = peek
+        ? {output: peek.output, endLatch: peek.endLatch, playbackOccurrence: peek.playbackOccurrence}
+        : (typeof playback?.getState === 'function' ? await playback.getState().catch(() => null) : null);
+      const processingDigestOf = src => hifiDigest({
+        deemphasisPolicy: src?.deemphasisPolicy ?? 'detect-only',
+        peqActive: Boolean(src?.peqActive),
+        peq: src?.peq ?? null,
+        pcmPreferences: src?.pcmPreferences ?? null
+      });
+      const startProcessingDigest = processingDigestOf(details);
+      const startOutputRevision = Number.isSafeInteger(details?.outputRevision)
+        ? details.outputRevision
+        : (typeof localPlayback?.outputRevision === 'function' ? localPlayback.outputRevision() : null);
+      const startRev = captureEvidenceRevision({
+        libraryRevision: startLibraryRevision,
+        outputRevision: startOutputRevision,
+        processingDigest: startProcessingDigest
+      });
       const resolvedTracks = await Promise.all(selected.map(async track => {
         if (!track || track.missing === true) return track;
         const baseFlags = (track.valid === false || track.supported === false) ? {unplayable: true} : {};
@@ -1090,6 +1359,29 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
         }
         return Object.keys(baseFlags).length ? {...track, ...baseFlags} : track;
       }));
+      const endSnap = library.getSnapshotState?.() || {};
+      const endLibraryRevision = Number.isSafeInteger(endSnap.revision) ? endSnap.revision : startLibraryRevision;
+      const endOutputRevision = typeof localPlayback?.outputRevision === 'function'
+        ? localPlayback.outputRevision()
+        : startOutputRevision;
+      const endPeek = typeof localPlayback?.peekContinuityState === 'function' ? localPlayback.peekContinuityState() : null;
+      const endProcessingDigest = endPeek ? processingDigestOf(endPeek) : startProcessingDigest;
+      const revCheck = verifyEvidenceRevision(startRev, {
+        libraryRevision: endLibraryRevision,
+        outputRevision: endOutputRevision,
+        processingDigest: endProcessingDigest
+      });
+      const dspGaplessOn = typeof details?.dspGaplessEnabled === 'boolean'
+        ? details.dspGaplessEnabled
+        : (typeof details?.capabilities?.dspGaplessEnabled === 'boolean' ? details.capabilities.dspGaplessEnabled : true);
+      const activeEndLatch = state?.endLatch?.mode && state.endLatch.mode !== 'off' ? state.endLatch : null;
+      const endLatchTrackId = activeEndLatch?.terminalTrackId ?? null;
+      let endLatchIndex = null;
+      if (activeEndLatch && Number.isInteger(activeEndLatch.terminalIndex) &&
+          activeEndLatch.terminalIndex >= 0 && activeEndLatch.terminalIndex < resolvedTracks.length &&
+          (!endLatchTrackId || resolvedTracks[activeEndLatch.terminalIndex]?.id === endLatchTrackId)) {
+        endLatchIndex = activeEndLatch.terminalIndex;
+      }
       return buildContinuityPreview({
         tracks: resolvedTracks,
         requestedCount,
@@ -1100,9 +1392,13 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
         peqActive: Boolean(details?.peqActive),
         peqConfigured: Boolean(details?.peq),
         continuousSrcEnabled: continuousSrcCueEnabled(),
-        endLatchTrackId: state?.endLatch?.mode !== 'off' ? (state?.endLatch?.terminalTrackId ?? null) : null,
+        dspGaplessEnabled: dspGaplessOn,
+        endLatchTrackId,
+        endLatchIndex,
         libraryRevision: startLibraryRevision,
-        outputRevision: Number.isSafeInteger(details?.outputRevision) ? details.outputRevision : null
+        outputRevision: startOutputRevision,
+        evidenceState: revCheck.evidenceState,
+        retryRequired: revCheck.retryRequired
       });
     },
     'player:endLatch': mutatePlayer(p => {
@@ -1486,18 +1782,47 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       if (Reflect.ownKeys(record(p ?? {})).length) throw new TypeError('批量分析状态查询不接受参数。');
       return hifiBatch.state();
     },
-    'hifi:batchStart': p => {
+    'hifi:batchStart': async p => {
       if (!persistUIState || !unrestricted()) {
         throw Object.assign(new Error('当前模式不允许启动后台批量分析。'), {code: 'ERR_BATCH_UNAVAILABLE'});
       }
-      const input = hifiInput(p ?? {}, [], ['trackIds', 'maxItems']);
+      const input = hifiInput(p ?? {}, [], ['trackIds', 'maxItems', 'granularity', 'resumeJobId', 'replaceJobId', 'replaceRevision']);
+      const resumeJobId = input.resumeJobId !== undefined ? string(input.resumeJobId, 'resumeJobId') : null;
       const trackIds = input.trackIds !== undefined ? ids(input.trackIds) : null;
       if (trackIds !== null && trackIds.length === 0) {
         throw Object.assign(new Error('批量分析曲目列表不能为空。'), {code: 'ERR_STILL_BAD_INPUT'});
       }
       const maxItems = input.maxItems !== undefined ? numeric(input.maxItems, 1, 2000, 'maxItems') : 500;
       if (input.maxItems !== undefined && !Number.isInteger(maxItems)) throw new TypeError('批量上限必须为整数。');
-      return hifiBatch.start({trackIds, maxItems});
+      const granularity = input.granularity !== undefined ? string(input.granularity, 'granularity') : 'tracks';
+      if (!['tracks', 'editions'].includes(granularity)) {
+        throw Object.assign(new Error('批量分析粒度必须为 tracks 或 editions。'), {code: 'ERR_STILL_BAD_INPUT'});
+      }
+      const replaceJobId = input.replaceJobId !== undefined ? string(input.replaceJobId, 'replaceJobId') : null;
+      const replaceRevision = input.replaceRevision !== undefined ? numeric(input.replaceRevision, 0, Number.MAX_SAFE_INTEGER, 'replaceRevision') : null;
+      if (input.replaceRevision !== undefined && !Number.isInteger(replaceRevision)) throw new TypeError('替换修订号必须为整数。');
+      let measuredTrackIds = null;
+      if (trackIds === null && resumeJobId === null && analysisStore && typeof analysisStore.editionMetrics === 'function') {
+        try {
+          const listed = await library.list?.();
+          const allTracks = Array.isArray(listed?.tracks) ? listed.tracks : [];
+          const editionKeys = [...new Set(allTracks.map(t => t?.editionKey).filter(Boolean))];
+          if (editionKeys.length) {
+            const metrics = await analysisStore.editionMetrics(editionKeys);
+            if (metrics?.tracks && typeof metrics.tracks === 'object') {
+              measuredTrackIds = new Set();
+              for (const [tid, row] of Object.entries(metrics.tracks)) {
+                if (row && row.algorithmVersion === CURRENT_ALGORITHM_VERSION && row.stale === false && row.historical === false) {
+                  measuredTrackIds.add(tid);
+                }
+              }
+            }
+          }
+        } catch {
+          measuredTrackIds = null;
+        }
+      }
+      return hifiBatch.start({trackIds, maxItems, granularity, resumeJobId, replaceJobId, replaceRevision, measuredTrackIds});
     },
     'hifi:batchCancel': p => {
       if (!persistUIState || !unrestricted()) {
@@ -1509,13 +1834,25 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     },
     'hifi:exportReport': (p, caller) => reports.save(caller, hifiInput(p, [], ['measurementRef', 'format'])),
     'hifi:analyze': (p, caller) => {
-      const {source, includeStft = false, includeEvents = false, probeOnly = false} = hifiInput(p, ['source'], ['historyOnly', 'includeStft', 'includeEvents', 'probeOnly']);
-      if ((Object.hasOwn(p, 'probeOnly') && typeof p.probeOnly !== 'boolean') || (probeOnly && (includeStft || includeEvents || p.historyOnly)))
-        throw new TypeError('格式探测不能与频谱图、异常定位或历史测量同时请求。');
+      const {source, includeStft = false, includeEvents = false, probeOnly = false, simulateDsp = null} = hifiInput(
+        p, ['source'], ['historyOnly', 'includeStft', 'includeEvents', 'probeOnly', 'simulateDsp']
+      );
+      if ((Object.hasOwn(p, 'probeOnly') && typeof p.probeOnly !== 'boolean') || (probeOnly && (includeStft || includeEvents || p.historyOnly || simulateDsp)))
+        throw new TypeError('格式探测不能与频谱图、异常定位、滤波仿真或历史测量同时请求。');
       if ((Object.hasOwn(p, 'includeStft') && typeof p.includeStft !== 'boolean') || (includeStft && (!stftEnabled || p.historyOnly)))
         throw new TypeError('频谱图仅适用于实时单曲分析。');
       if ((Object.hasOwn(p, 'includeEvents') && typeof p.includeEvents !== 'boolean') || (includeEvents && p.historyOnly))
         throw new TypeError('PCM 异常时间定位仅适用于实时单曲分析。');
+      let validatedSim = null;
+      if (simulateDsp != null) {
+        if (p.historyOnly || includeEvents || includeStft) throw new TypeError('同率滤波仿真仅适用于实时单曲分析，且不与频谱图或源 PCM 事件定位同开。');
+        const simRaw = hifiInput(simulateDsp, [], ['peqPresetId', 'deemphasis']);
+        const simPeqId = simRaw.peqPresetId !== undefined && simRaw.peqPresetId !== null ? string(simRaw.peqPresetId, 'peqPresetId') : null;
+        const simDeemph = simRaw.deemphasis === true;
+        if (simRaw.deemphasis !== undefined && typeof simRaw.deemphasis !== 'boolean') throw new TypeError('deemphasis 必须为布尔值。');
+        if (!simPeqId && !simDeemph) throw new TypeError('请至少选择一套 PEQ 预设或 CD 去加重进行同率仿真。');
+        validatedSim = {peqPresetId: simPeqId, deemphasis: simDeemph};
+      }
       if (historyOnly(p)) {
         if (hifiInput(source, ['kind', 'id']).kind !== 'track') throw new TypeError('仅支持曲库曲目的历史测量。');
         return reportJob(caller, 'track', true, async signal => ({value: await readHistory('track', source.id, signal)}), 'track');
@@ -1537,10 +1874,85 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
       }, 'probe');
       return reportJob(caller, 'track', dependent, async signal => {
         const segment = await toolSegment(source);
+        // Same-rate offline DSP simulation NEVER persists to raw track analysis_result or trusted loudness cache.
+        if (validatedSim) {
+          await peqPresets.load();
+          let preset = null;
+          if (validatedSim.peqPresetId) {
+            preset = peqPresets.snapshot().presets.find(item => item.id === validatedSim.peqPresetId) || null;
+            if (!preset) throw Object.assign(new Error('找不到指定的 PEQ 预设。'), {code: 'ERR_PEQ_INVALID'});
+          }
+          const baseline = publicAnalysis(await analysis.analyze(segment, {
+            signal,
+            fresh: true,
+            skipFilteredCache: true,
+            includeStft: false,
+            includeEvents: false,
+            persistTrackIds: undefined
+          }));
+          const sourceRate = baseline?.source?.rate;
+          const channels = baseline?.source?.channels ?? 2;
+          const interpreted = interpretFilters({
+            deemphasis: validatedSim.deemphasis ? FILTER_CURVE_ID : 'none',
+            peq: preset ? {preampDb: preset.preampDb, bands: preset.bands} : null
+          }, sourceRate, sourceRate, channels);
+          if (interpreted.errorCode || !interpreted.hasFilter) {
+            throw Object.assign(new Error('所选滤波参数与当前源采样率或声道数不兼容，无法执行同率仿真。'), {
+              code: interpreted.errorCode || 'ERR_PEQ_INVALID'
+            });
+          }
+          const wireFilters = {
+            deemphasis: interpreted.deemphasis,
+            peqSpec: interpreted.peqSpec,
+            preampDb: interpreted.preampDb
+          };
+          const simulated = publicAnalysis(await analysis.analyze(segment, {
+            signal,
+            fresh: true,
+            skipFilteredCache: true,
+            includeStft: false,
+            includeEvents: false,
+            persistTrackIds: undefined,
+            dsp: {targetRate: null, filters: wireFilters, checkpointStrideFrames: 0}
+          }));
+          const delta = (a, b) => (Number.isFinite(a) && Number.isFinite(b) ? Math.round((b - a) * 1000) / 1000 : null);
+          const value = {
+            ...baseline,
+            dspSimulation: Object.freeze({
+              mode: 'same-rate-offline-simulation',
+              hardwareMeasured: false,
+              persisted: false,
+              peqPresetId: preset?.id ?? null,
+              peqPresetName: preset?.name ?? null,
+              deemphasisApplied: validatedSim.deemphasis,
+              before: Object.freeze({
+                truePeakDbtp: baseline.truePeakDbtp ?? null,
+                samplePeakDbfs: baseline.samplePeakDbfs ?? null,
+                integratedLufs: baseline.integratedLufs ?? null,
+                drScore: baseline.drScore ?? null,
+                spectrum: baseline.spectrum ?? null
+              }),
+              after: Object.freeze({
+                truePeakDbtp: simulated.truePeakDbtp ?? null,
+                samplePeakDbfs: simulated.samplePeakDbfs ?? null,
+                integratedLufs: simulated.integratedLufs ?? null,
+                drScore: simulated.drScore ?? null,
+                spectrum: simulated.spectrum ?? null
+              }),
+              delta: Object.freeze({
+                truePeakDbtp: delta(baseline.truePeakDbtp, simulated.truePeakDbtp),
+                samplePeakDbfs: delta(baseline.samplePeakDbfs, simulated.samplePeakDbfs),
+                integratedLufs: delta(baseline.integratedLufs, simulated.integratedLufs)
+              })
+            })
+          };
+          const name = caller && dependent ? (await library.getTrack(source.id))?.title : undefined;
+          return {value, name};
+        }
         const value = publicAnalysis(await analysis.analyze(segment, {signal, includeStft, includeEvents,
           persistTrackIds: persistUIState ? [dependent ? source.id : null] : undefined}));
         const name = caller && dependent ? (await library.getTrack(source.id))?.title : undefined;
-        return {value, name};
+        return {value, name, meta: {trackId: dependent ? source.id : null}};
       });
     },
     'hifi:album': (p, caller) => {
@@ -1619,9 +2031,21 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     'audio:peqSave': async p => {
       if (!peqEnabled || !unrestricted() || !persistUIState) throw Object.assign(new Error('当前模式不允许保存 PEQ。'), {code: 'ERR_PEQ_INVALID'});
       const action = p?.action;
-      if (!['save-preset', 'delete-preset', 'bind-device'].includes(action))
+      if (!['save-preset', 'delete-preset', 'bind-device', 'set-global-enabled'].includes(action))
         throw Object.assign(new Error('PEQ 保存动作无效。'), {code: 'ERR_PEQ_INVALID'});
       await peqPresets.load();
+      if (action === 'set-global-enabled') {
+        if (typeof p.enabled !== 'boolean') {
+          throw Object.assign(new Error('enabled 参数必须为布尔值。'), {code: 'ERR_PEQ_INVALID'});
+        }
+        if (typeof localPlayback.peqSave === 'function') {
+          const result = await localPlayback.peqSave(p);
+          emit('player', await player());
+          return result;
+        }
+        await peqPresets.setEnabled(p.enabled);
+        return {enabled: peqPresets.enabled};
+      }
       if (action === 'bind-device' && p.applyNow === true && typeof playback.peqSave === 'function') {
         if (mayAcquireExclusive() && !abxPreview?.isActive?.()) hifiBatch.yieldForExclusive('exclusive-playback');
         try {
@@ -1665,7 +2089,9 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     'lyrics:offset': p => lyrics.setOffset({trackId: string(p.trackId), offsetMs: numeric(p.offsetMs, -600000, 600000, 'lyrics offset')}),
     'lyrics:unbind': p => lyrics.unbind({trackId: string(p.trackId)}),
     'journal:list': async p => journalList(p),
-    'journal:save': async p => journalSave(p),
+    'journal:mark': async (p, caller) => journalMark(p, caller),
+    'journal:save': async (p, caller) => journalSave(p, caller),
+    'journal:replay': async p => journalReplay(p),
     'journal:delete': async p => journalDelete(p),
     'journal:export': async p => journalExport(p),
     'lyrics:import': async p => {
@@ -1699,7 +2125,7 @@ function createHandlers({library, localEngine, lyrics, settings, dialog, shell, 
     }
     return handler(payload, caller);
   };
-  Object.defineProperties(h, {closePlaybackContext: {value: () => {unsubscribeExclusive(); cancelHifi(); return Promise.all([playbackContext.close(), journal?.close(), hifiBatch.close()]);}},
+  Object.defineProperties(h, {closePlaybackContext: {value: () => {unsubscribeExclusive(); anchorRegistry.revokeAll(); cancelHifi(); return Promise.all([playbackContext.close(), journal?.close(), hifiBatch.close()]);}},
     journalStore: {value: journal},
     invalidatePlaybackContext: {value: () => playbackContext.invalidate()}, readRuntimeStatus: {value: readRuntimeStatus},
     reportService: {value: reports}, cancelHifi: {value: cancelHifi}, waveformService: {value: waveform}, hifiBatchService: {value: hifiBatch}});
@@ -1717,6 +2143,8 @@ async function invokeSafely(handler, payload, caller) {
       ...(recoveryOptions?.length ? {recoveryOptions} : {}),
       ...(code === 'PCM_SEEK_REOPEN_REQUIRED' && Number.isSafeInteger(error?.holdGeneration) && error.holdGeneration >= 1
         ? {holdGeneration: error.holdGeneration} : {}),
+      ...(code === 'ERR_BATCH_BUSY' && typeof error?.existingJobId === 'string'
+        ? {existingJobId: error.existingJobId, existingRevision: error.existingRevision} : {}),
       ...((code === 'ERR_PCM_COMBINATION_UNVERIFIED' || code === 'PCM_SEEK_REOPEN_REQUIRED') &&
           Number.isSafeInteger(error?.generation) && error.generation >= 0
         ? {generation: error.generation} : {})};

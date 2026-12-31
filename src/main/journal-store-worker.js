@@ -25,6 +25,31 @@ const ASSET_COLUMNS = [
   ['ordinal', 'INTEGER', 1, 2],
   ['asset_id', 'TEXT', 1, 0]
 ];
+const ANCHOR_COLUMNS = [
+  ['entry_id', 'TEXT', 1, 1],
+  ['asset_id', 'TEXT', 1, 0],
+  ['subsong', 'INTEGER', 1, 0],
+  ['source_kind', 'TEXT', 1, 0],
+  ['position_ns', 'INTEGER', 1, 0],
+  ['sample_rate', 'INTEGER', 0, 0],
+  ['source_frame', 'INTEGER', 0, 0],
+  ['identity_hash', 'TEXT', 1, 0],
+  ['range_hash', 'TEXT', 1, 0],
+  ['created_at', 'INTEGER', 1, 0]
+];
+const ANCHOR_SCHEMA = `
+CREATE TABLE journal_anchor_v1(
+  entry_id TEXT PRIMARY KEY NOT NULL,
+  asset_id TEXT NOT NULL,
+  subsong INTEGER NOT NULL CHECK(subsong >= 0),
+  source_kind TEXT NOT NULL CHECK(source_kind IN ('playhead','lyric','pcm-event')),
+  position_ns INTEGER NOT NULL CHECK(position_ns >= 0),
+  sample_rate INTEGER,
+  source_frame INTEGER,
+  identity_hash TEXT NOT NULL,
+  range_hash TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+) STRICT;`;
 const SCHEMA = `
 CREATE TABLE journal_entry(
   entry_id TEXT PRIMARY KEY NOT NULL,
@@ -50,9 +75,45 @@ CREATE INDEX idx_journal_asset ON journal_entry_asset(asset_id, entry_id);`;
 let db = null;
 let state = 'missing';
 let createdHere = false;
+let anchorState = 'absent';
 
 function fail(code, corrupted = false) {
   throw Object.assign(new Error(code), {code, corrupted});
+}
+function checkAnchorTable(database) {
+  const table = database.prepare("PRAGMA main.table_list('journal_anchor_v1')").get();
+  if (!table) return 'absent';
+  if (table.type !== 'table' || table.strict !== 1 || table.wr !== 0) return 'corrupted';
+  if (!columnsOk(database, 'journal_anchor_v1', ANCHOR_COLUMNS)) return 'corrupted';
+  const sql = database.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='journal_anchor_v1'").get()?.sql || '';
+  if (!/CHECK\s*\(\s*source_kind\s+IN\s*\(\s*'playhead'\s*,\s*'lyric'\s*,\s*'pcm-event'\s*\)\s*\)/iu.test(sql)) return 'corrupted';
+  return 'ready';
+}
+function ensureAnchorTableWithBackup() {
+  if (anchorState === 'ready') return;
+  if (anchorState === 'corrupted') fail('ERR_JOURNAL_ANCHOR_UNAVAILABLE');
+  if (state !== 'ready' || !workerData.write) fail('ERR_JOURNAL_UNAVAILABLE', state === 'corrupted');
+  // Consistent SQLite backup (including WAL contents) before first anchor extension table creation.
+  const backupFile = `${workerData.file}.pre-anchor-v1-${Date.now()}-${randomUUID().slice(0, 8)}.sqlite`;
+  const escaped = backupFile.replace(/'/gu, "''");
+  try {
+    db.exec(`VACUUM INTO '${escaped}'`);
+  } catch {
+    fail('ERR_JOURNAL_BACKUP_FAILED');
+  }
+  try {
+    transaction(() => {
+      db.exec(ANCHOR_SCHEMA);
+    });
+    if (checkAnchorTable(db) !== 'ready' || db.prepare('PRAGMA user_version').get().user_version !== 1) {
+      anchorState = 'corrupted';
+      fail('ERR_JOURNAL_ANCHOR_UNAVAILABLE');
+    }
+    anchorState = 'ready';
+  } catch (error) {
+    anchorState = checkAnchorTable(db);
+    throw error;
+  }
 }
 function transaction(work) {
   db.exec('BEGIN IMMEDIATE');
@@ -104,9 +165,53 @@ function metadata() {
     ...row, assetIds: assets.get(row.entryId) || [], editionHint: row.editionHint ?? null
   }));
 }
+function readAnchorForEntry(entryId) {
+  if (anchorState !== 'ready') return null;
+  const row = db.prepare(`SELECT entry_id AS entryId, asset_id AS assetId, subsong, source_kind AS sourceKind,
+    position_ns AS positionNs, sample_rate AS sampleRate, source_frame AS sourceFrame,
+    identity_hash AS identityHash, range_hash AS rangeHash, created_at AS createdAt
+    FROM journal_anchor_v1 WHERE entry_id=?`).get(entryId);
+  return row || null;
+}
 function withBody(row) {
   const extra = db.prepare('SELECT body, playback_snapshot_json AS playbackSnapshotJson FROM journal_entry WHERE entry_id=?').get(row.entryId);
-  return {...row, body: extra?.body ?? '', playbackSnapshot: parseSnapshot(extra?.playbackSnapshotJson)};
+  const anchor = readAnchorForEntry(row.entryId);
+  return {
+    ...row,
+    body: extra?.body ?? '',
+    playbackSnapshot: parseSnapshot(extra?.playbackSnapshotJson),
+    ...(anchor ? {anchor: {sourceKind: anchor.sourceKind, positionNs: anchor.positionNs, sampleRate: anchor.sampleRate, sourceFrame: anchor.sourceFrame, createdAt: anchor.createdAt}} : {})
+  };
+}
+function getAnchor(value) {
+  if (state === 'corrupted') return {corrupted: true, anchor: null};
+  if (state !== 'ready') return {missing: true, anchor: null};
+  if (anchorState !== 'ready') return {anchor: null, anchorCorrupted: anchorState === 'corrupted'};
+  // Join journal_entry so orphan rows left by older versions can never be resurrected.
+  const row = db.prepare(`SELECT e.entry_id AS entryId, e.revision, e.playback_snapshot_json AS playbackSnapshotJson,
+    a.asset_id AS assetId, a.subsong, a.source_kind AS sourceKind, a.position_ns AS positionNs,
+    a.sample_rate AS sampleRate, a.source_frame AS sourceFrame,
+    a.identity_hash AS identityHash, a.range_hash AS rangeHash, a.created_at AS createdAt
+    FROM journal_entry e
+    JOIN journal_anchor_v1 a ON a.entry_id = e.entry_id
+    WHERE e.entry_id = ?`).get(value?.entryId);
+  if (!row) return {anchor: null};
+  return {
+    anchor: {
+      entryId: row.entryId,
+      revision: row.revision,
+      assetId: row.assetId,
+      subsong: row.subsong,
+      sourceKind: row.sourceKind,
+      positionNs: row.positionNs,
+      sampleRate: row.sampleRate,
+      sourceFrame: row.sourceFrame,
+      identityHash: row.identityHash,
+      rangeHash: row.rangeHash,
+      createdAt: row.createdAt,
+      playbackSnapshot: parseSnapshot(row.playbackSnapshotJson)
+    }
+  };
 }
 function decodeCursor(cursor) {
   if (cursor == null) return null;
@@ -119,7 +224,37 @@ function decodeCursor(cursor) {
 function encodeCursor(row) {
   return Buffer.from(JSON.stringify({u: row.updatedAt, i: row.entryId})).toString('base64url');
 }
-function matches(row, query, live) {
+function escapeSqlLike(text) {
+  return String(text).replace(/[\\%_]/gu, ch => `\\${ch}`);
+}
+function matchingEntryIdsFromSql(query) {
+  const hasKeyword = typeof query.query === 'string' && query.query.trim().length > 0;
+  const hasEditionHint = typeof query.editionHint === 'string' && query.editionHint.trim().length > 0;
+  const hasAnyAssets = Array.isArray(query.anyAssetIds);
+  if (!hasKeyword && !hasEditionHint && !hasAnyAssets) return null;
+  if (hasAnyAssets && query.anyAssetIds.length === 0) return new Set();
+  const clauses = [];
+  const params = [];
+  if (hasKeyword) {
+    const pattern = `%${escapeSqlLike(query.query.trim())}%`;
+    clauses.push(`(title_snapshot LIKE ? ESCAPE '\\' COLLATE NOCASE OR artist_snapshot LIKE ? ESCAPE '\\' COLLATE NOCASE OR album_snapshot LIKE ? ESCAPE '\\' COLLATE NOCASE OR body LIKE ? ESCAPE '\\' COLLATE NOCASE)`);
+    params.push(pattern, pattern, pattern, pattern);
+  }
+  if (hasEditionHint) {
+    clauses.push('edition_hint = ?');
+    params.push(query.editionHint.trim());
+  }
+  if (hasAnyAssets) {
+    const bounded = query.anyAssetIds.slice(0, 500);
+    const placeholders = bounded.map(() => '?').join(', ');
+    clauses.push(`EXISTS (SELECT 1 FROM journal_entry_asset a WHERE a.entry_id = journal_entry.entry_id AND a.asset_id IN (${placeholders}))`);
+    params.push(...bounded);
+  }
+  const rows = db.prepare(`SELECT entry_id FROM journal_entry WHERE ${clauses.join(' AND ')}`).all(...params);
+  return new Set(rows.map(r => r.entry_id));
+}
+function matches(row, query, live, sqlMatchedIds = null) {
+  if (sqlMatchedIds && !sqlMatchedIds.has(row.entryId)) return false;
   if (query.entryId && row.entryId !== query.entryId) return false;
   if (query.assetId && !row.assetIds.includes(query.assetId)) return false;
   if (Array.isArray(query.anyAssetIds) && !row.assetIds.some(id => query.anyAssetIds.includes(id))) return false;
@@ -133,17 +268,19 @@ function list(query) {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) fail('ERR_STILL_BAD_INPUT');
   const cursor = decodeCursor(query.cursor);
   const live = new Set(Array.isArray(query.liveAssetIds) ? query.liveAssetIds : []);
-  const matched = metadata().filter(row => matches(row, query, live)).sort((a, b) =>
+  const sqlMatchedIds = matchingEntryIdsFromSql(query);
+  const matched = metadata().filter(row => matches(row, query, live, sqlMatchedIds)).sort((a, b) =>
     b.updatedAt.localeCompare(a.updatedAt) || b.entryId.localeCompare(a.entryId));
   const start = cursor ? matched.findIndex(row => row.updatedAt < cursor.u || (row.updatedAt === cursor.u && row.entryId < cursor.i)) : 0;
   const page = matched.slice(start < 0 ? matched.length : start, (start < 0 ? matched.length : start) + limit);
-  return {items: page.map(withBody), total: matched.length, nextCursor: start >= 0 && start + limit < matched.length ? encodeCursor(page.at(-1)) : null};
+  return {items: page.map(withBody), total: matched.length, nextCursor: start >= 0 && start + limit < matched.length ? encodeCursor(page.at(-1)) : null, anchorCorrupted: anchorState === 'corrupted'};
 }
 function collect(query) {
   if (state === 'corrupted') return {corrupted: true, entries: []};
   if (state !== 'ready') return {missing: true, entries: []};
   const live = new Set(Array.isArray(query.liveAssetIds) ? query.liveAssetIds : []);
-  return {entries: metadata().filter(row => matches(row, query, live)).map(withBody)};
+  const sqlMatchedIds = matchingEntryIdsFromSql(query);
+  return {entries: metadata().filter(row => matches(row, query, live, sqlMatchedIds)).map(withBody)};
 }
 function totals() {
   return db.prepare('SELECT count(*) AS n, coalesce(sum(length(CAST(body AS BLOB))), 0) AS bytes FROM journal_entry').get();
@@ -156,6 +293,11 @@ function insert(value) {
   const entryId = `jen1_${randomUUID()}`;
   const snapshot = value.playbackSnapshot == null ? null : JSON.stringify(value.playbackSnapshot);
   const bodyBytes = Buffer.byteLength(value.body, 'utf8');
+  const anchor = value.anchor && typeof value.anchor === 'object' ? value.anchor : null;
+  if (anchor) {
+    if (value.targetKind !== 'track' || anchor.assetId !== value.assetIds[0]) fail('ERR_STILL_BAD_INPUT');
+    ensureAnchorTableWithBackup();
+  }
   transaction(() => {
     const used = totals();
     if (used.n >= workerData.maxEntries || used.bytes + bodyBytes > workerData.maxTotalBytes) fail('ERR_JOURNAL_LIMIT');
@@ -165,6 +307,12 @@ function insert(value) {
       value.body, value.at, value.at, snapshot);
     const add = db.prepare('INSERT INTO journal_entry_asset(entry_id, ordinal, asset_id) VALUES(?,?,?)');
     value.assetIds.forEach((assetId, ordinal) => add.run(entryId, ordinal, assetId));
+    if (anchor) {
+      db.prepare(`INSERT INTO journal_anchor_v1(entry_id, asset_id, subsong, source_kind, position_ns, sample_rate,
+        source_frame, identity_hash, range_hash, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`).run(
+        entryId, anchor.assetId, anchor.subsong, anchor.sourceKind, anchor.positionNs,
+        anchor.sampleRate ?? null, anchor.sourceFrame ?? null, anchor.identityHash, anchor.rangeHash, anchor.createdAt);
+    }
   });
   return withBody(metadata().find(row => row.entryId === entryId));
 }
@@ -193,6 +341,7 @@ function remove(value) {
     const changed = db.prepare('DELETE FROM journal_entry WHERE entry_id=? AND revision=?').run(value.entryId, value.expectedRevision);
     if (changed.changes !== 1) fail('ERR_JOURNAL_REVISION');
     db.prepare('DELETE FROM journal_entry_asset WHERE entry_id=?').run(value.entryId);
+    if (anchorState === 'ready') db.prepare('DELETE FROM journal_anchor_v1 WHERE entry_id=?').run(value.entryId);
   });
   return {deleted: true, entryId: value.entryId};
 }
@@ -259,12 +408,14 @@ async function openDatabase() {
   if (!workerData.write) {
     db = new DatabaseSync(file, {readOnly: true, allowExtension: false});
     db.exec('PRAGMA busy_timeout=300; PRAGMA trusted_schema=OFF');
+    anchorState = checkAnchorTable(db);
     state = 'ready';
     return;
   }
   db = new DatabaseSync(file, {allowExtension: false});
   db.exec('PRAGMA busy_timeout=300; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY');
   if (db.prepare('PRAGMA journal_mode=WAL').get().journal_mode !== 'wal') fail('ERR_JOURNAL_UNAVAILABLE');
+  anchorState = checkAnchorTable(db);
   state = 'ready';
 }
 function stop() {
@@ -278,6 +429,7 @@ async function handle({id, op, value}) {
     let result;
     if (op === 'list') result = list(value || {});
     else if (op === 'collect') result = collect(value || {});
+    else if (op === 'getAnchor') result = getAnchor(value || {});
     else if (op === 'insert') result = insert(value || {});
     else if (op === 'update') result = update(value || {});
     else if (op === 'delete') result = remove(value || {});

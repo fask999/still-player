@@ -226,14 +226,22 @@ function writeStereoS16Wav(filePath, {sampleRate = 48000, seconds = 3} = {}) {
   return fs.writeFile(filePath, wav);
 }
 
-test('PR3-C channel counts and read-only whitelist stay aligned (preload 92, union 96, smoke 23, recovery 24)', async () => {
+test('PR3-C channel counts and read-only whitelist stay aligned (preload 94, union 98, smoke 23, recovery 25)', async () => {
   const preload = await fs.readFile(path.join(__dirname, '../src/main/preload.js'), 'utf8');
   const general = [...preload.split('const channels = new Set([')[1].split(']);')[0].matchAll(/'([^']+)'/gu)].map(match => match[1]);
   assert.equal(general.includes('player:abLoop'), true);
-  assert.equal(new Set(general).size, 92);
-  assert.equal(new Set([...general, 'library:importDropped', 'app:window', 'playlist:setTracks', 'playlist:removeTracks']).size, 96);
+  assert.equal(general.includes('journal:mark'), true);
+  assert.equal(general.includes('journal:replay'), true);
+  assert.equal(new Set(general).size, 94);
+  assert.equal(new Set([...general, 'library:importDropped', 'app:window', 'playlist:setTracks', 'playlist:removeTracks']).size, 98);
   assert.equal(SMOKE_READ_CHANNELS.size, 23);
-  assert.equal(RECOVERY_READ_CHANNELS.size, 24);
+  assert.equal(RECOVERY_READ_CHANNELS.size, 25);
+  assert.equal(RECOVERY_READ_CHANNELS.has('journal:export'), true);
+  assert.equal(SMOKE_READ_CHANNELS.has('journal:export'), false);
+  assert.equal(SMOKE_READ_CHANNELS.has('journal:mark'), false);
+  assert.equal(RECOVERY_READ_CHANNELS.has('journal:mark'), false);
+  assert.equal(SMOKE_READ_CHANNELS.has('journal:replay'), false);
+  assert.equal(RECOVERY_READ_CHANNELS.has('journal:replay'), false);
   assert.equal(SMOKE_READ_CHANNELS.has('player:abLoop'), false);
   assert.equal(RECOVERY_READ_CHANNELS.has('player:abLoop'), false);
   for (const state of [{readOnly: true}, {shuttingDown: true}, {fatal: true}]) {

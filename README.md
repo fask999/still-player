@@ -4,7 +4,7 @@
 
 ### 面向 Windows 与 Ubuntu 的独立本地 Hi-Fi 桌面音乐播放器
 
-![Version](https://img.shields.io/badge/version-1.6.0%20candidate-blue.svg)
+![Version](https://img.shields.io/badge/version-1.7.0%20candidate-blue.svg)
 ![Electron](https://img.shields.io/badge/Electron-45.1.0-47848F.svg?logo=electron&logoColor=white)
 ![Node](https://img.shields.io/badge/Node-%3E%3D24-339933.svg?logo=nodedotjs&logoColor=white)
 ![GStreamer](https://img.shields.io/badge/GStreamer-1.28.9-FF6600.svg)
@@ -26,7 +26,13 @@
 </p>
 
 > **当前发布概览**
-> - **当前源码为 1.6.0 候选版（Continuum · 连奏）**，在严格保持零原生 C 盲改、v1.6 既定受控 IPC 预算（相对 v1.5 新增 5 条，二期扩展零追加，维持 92/96）、核心持久化库零升版（`library.json` v3 / `journal.sqlite` v1 / `analysis.sqlite` v2 / PEQ v1 不变；续播书签向后兼容扩展 v2 `listeningContext`）与零新增运行时依赖的前提下，新增：跨率/缺检查点滤波暂停与活动态 `seek`/媒体键/托盘全入口显式恢复闭环（`player:recoverPaused`）、检查点动态步长与 2 MiB 缓存预算治理、完整 1–10 段 PEQ 编辑器与双曲线参考叠加对比、四层诚实信号路径证据与 32 条边界健康观测折叠面板、无损/可分析格式能力矩阵对齐、外置与内嵌文本 CUE 精确 `sampleRange` / `INDEX 00` 只读预间隙 / 整轨只读 RG 参考继承、权威顺序作品播放与 v2 书签、中文唱片连续性只读预检（`library:continuityPreview`）、独占让路后台分析队列（含 SQLite 落库回执与前端进度/取消）、成色跨轨削波隔离与 DR/LUFS/真峰排序、**双发行版本母带横评**、**源 PCM 客观异常时间定位（≤128 项）**、**对齐差异时间线（≤2048 桶）与对比报告安全导出**、以及歌词行手帐草稿与 Markdown 导出回放快照。详见[更新日志](CHANGELOG.md)与[v1.6 蓝图](docs/v1.6-design-blueprint.md)。原生引擎扩展已冻结于[原生里程碑 RFC](docs/v1.6-native-milestone-rfc.md)；真机 USB DAC 独占与滤波听音仍待硬件实机验收。
+> - **当前源码为 1.7.0 候选版（Reprise · 复听）**，由四主控三轮对抗研讨定案并在实现后完成四主控对抗式代码评审闭环。在严格保持零原生 `native/gstreamer/*.{c,h}` 盲改、IPC 硬预算（`preload 94 / union 98 / smoke 23 / recovery 25 / events 7`，仅新增 `journal:mark`、`journal:replay` 并放开恢复态 `journal:export`）、核心持久化库零升版（`library.json` v3 / `analysis.sqlite` v2 / `journal.sqlite` `user_version=1` / `resume-bookmark.json` v2 / PEQ v1）与零新增运行时依赖的前提下，新增与加固：
+>   - **听音手帐时间锚点与受控复听**：打点（`journal:mark`，含 `playhead` / `lyric` / `pcm-event`）与保存分离、原子 `markRef` 预留防双消费、`journal_anchor_v1` 扩展表建表前自动 `VACUUM INTO` 一致性备份、复听（`journal:replay`）绑定 `playbackOccurrence` 且绝不暗改 DAC/PEQ/SRC/音量、恢复态只读导出放开、SQL 层关键词与发行版本过滤；曲库重定位联动迁移手动歌词绑定与偏移（冲突保原件）。
+>   - **播放安全与诚实底盘**：修复独占输出 `mayOwnOutput` 回收、关机排空 `setEndLatch`/`abLoop`、定时停止取消与 EOS 释放解耦、全局统一三态 Bit-Perfect 裁决（`signal-verdict.js` 严格核验 `validFrames` 与 DSD 实提交，并接入诊断快照）、多成员整碟 `filtered-pcm-v2` 规范哈希缓存写回、只读连续性预检 `peekContinuityState()` 零书签副作用与 `evidenceRevision` / `processingDigest` 校验。
+>   - **测量透明性、批量队列与 Hi-Fi Lab 精度校准**：`analysis.sqlite` 严格区分存储不可用/只读与零测量、版本横评排除过期历史并公开指标分母、`hifi-batch` 互斥（`ERR_BATCH_BUSY`）/ 整碟分析 / 未测优先 / 2000 成员硬上限 / 跨重启非自动续跑计划 sidecar；`pcm-event-detector` 硬削波保底桶、`comparison-selection` `padX` 与重叠帧区校准、`peq-math.js` 接入与 0.45×fs 截断/全局旁路开关、`hifi:analyze` 同率离线 `simulateDsp`（原生第六字段协议对齐、绝不入库或污染 `filteredCache`）、ABX 诊断错误码透传与结案脱敏电平摘要。
+>   - **Acoustic Gallery 2.0 极简净化与桌面校准**：封面角标移出封面的元数据行（零遮挡，保持 `DSD > Hi-Res > CUE` 单徽章）、保留 `#queueButton`、空查询命令全显、信号抽屉位置刷新保 DOM 与 `CSS.escape` 焦点恢复、统一返回栈与 Lab 键盘隔离、`acoustic-stage` 浅色主题与减少动态适配、前后端全局快捷键白名单完全对齐并避免非快捷键变更重注册。
+>   详见[更新日志](CHANGELOG.md)与[v1.7 蓝图](docs/v1.7-design-blueprint.md)；真机 USB DAC 独占与原生重编保持 `hardwareVerified: false`，待对应硬件/编译环境独立验收。
+> - **历史候选版**：`v1.6.0`（Continuum · 连奏）— 新增 `player:recoverPaused` 暂停恢复闭环、检查点 2 MiB 预算、1–10 段 PEQ 编辑器、双发行版本母带横评、源 PCM 客观异常时间定位与对齐差异时间线。详见[v1.6 蓝图](docs/v1.6-design-blueprint.md)与[原生里程碑 RFC](docs/v1.6-native-milestone-rfc.md)。
 > - **历史候选版**：`v1.5.0` — 新增 CD 预加重只读检测与去加重播放、波形脊线进度条、独立 `journal.sqlite` 听音日记、共享 F64 滤波内核、`peakGuard` 与暂停即释放独占输出。
 > - **历史预发布**：`installers-1.1.3-preview.3` — STILL 1.1.3（Acoustic Gallery 2.0 + GStreamer 原生 Hi-Fi 引擎 + 真 20Hz 实时频谱），提供 Windows x64 与 Ubuntu x64 安装包。
 > - **历史稳定版（旧架构）**：`v1.1.2` — 旧版 Windows（foobar2000 + Apple Music）发布包。

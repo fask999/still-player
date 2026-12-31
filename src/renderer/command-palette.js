@@ -175,7 +175,7 @@
       const commands = buildCommands();
       const matchedCmds = q
         ? commands.filter(c => `${c.title} ${c.sub} ${c.group} ${c.hint}`.toLocaleLowerCase().includes(q))
-        : commands.slice(0, 10);
+        : commands;
       results.push(...matchedCmds);
 
       if (q) {

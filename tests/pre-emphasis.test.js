@@ -333,7 +333,7 @@ for (const manual of [false, true]) test(`relocation ${manual ? 'without proof d
 
 test('restricted contexts reject before any write and the channel is never read-only', async t => {
   assert.equal(SMOKE_READ_CHANNELS.size, 23);
-  assert.equal(RECOVERY_READ_CHANNELS.size, 24);
+  assert.equal(RECOVERY_READ_CHANNELS.size, 25);
   assert.equal(SMOKE_READ_CHANNELS.has(channel), false);
   assert.equal(RECOVERY_READ_CHANNELS.has(channel), false);
   let calls = 0;
