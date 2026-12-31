@@ -21,6 +21,11 @@ const {createPeqPresets} = require('./peq-presets');
 const {createTrustedLoudnessCache} = require('./trusted-loudness-cache');
 const {canonicalRangeHash, inspectHelperIdentity, digest: analysisDigest} = require('./hifi-analysis');
 const {createAbLoopCoordinator, mapAbLoopError, bytesPerFrame, computeLoopGeometry} = require('./ab-loop');
+const {supportsPcmProcessing, supportsPcmFilters, classifyAudioFormatCapability,
+  expectedLinearGainApplied, buildSignalPathEvidence, createBoundaryHealthRing} = require('./pcm-route-capability');
+const {planCheckpointStride} = require('./filter-checkpoint-budget');
+const {buildPausedRecoveryOptions, validateRecoverPausedPayload} = require('./resume-recovery');
+const {resolveWorkUnit, buildBookmarkListeningContext} = require('./listening-unit');
 
 const NS = 1e9;
 const MAX_SPECTRUM_AGE = 250;
@@ -52,12 +57,13 @@ function playbackTrack(value) {
   const subsong = item?.subsong === undefined ? 0 : item.subsong;
   if (typeof item?.path !== 'string' || !item.path || /[\0\r\n]/.test(item.path) || !integer(subsong)) throw new Error('曲目路径或子曲索引无效。');
   const track = {path: item.path, subsong, supported: true};
-  for (const field of ['id', 'assetId', 'title', 'artist', 'album', 'albumArtist', 'editionKey', 'codec']) {
+  for (const field of ['id', 'assetId', 'title', 'artist', 'album', 'albumArtist', 'editionKey', 'codec', 'work', 'workComposer', 'movementName']) {
     if (typeof item[field] === 'string') track[field] = item[field];
   }
-  for (const field of ['sampleRate', 'bitsPerSample', 'channels']) {
+  for (const field of ['sampleRate', 'bitsPerSample', 'channels', 'movementNumber', 'movementTotal']) {
     if (integer(item[field], 1)) track[field] = item[field];
   }
+  if (Number.isFinite(item.duration) && item.duration > 0) track.duration = item.duration;
   if (item.preEmphasis && typeof item.preEmphasis === 'object' && !Array.isArray(item.preEmphasis)) {
     track.preEmphasis = {
       status: item.preEmphasis.status ?? null,
@@ -75,6 +81,7 @@ const stoppedSnapshot = Object.freeze({token: 0, epoch: 0, state: 'stopped', pos
 
 function createGStreamerService({dataDir, executable, runtimeEnvironment, resolveLocation, resolveCueBatch, resolveAlbum, analysis, analysisStore,
   trustedLoudnessCache, trustedLoudnessCacheEnabled = true, dspGaplessEnabled = true, abLoopEnabled = true, getLibraryRevision, resolveContinuousPeakEvidence,
+  continuousSrcCueEnabled = false,
   deemphasisEnabled = process.env.STILL_DEEMPHASIS !== '0', peqEnabled = process.env.STILL_PEQ !== '0', abxActive = () => false,
   onUpdate, onDiagnostic,
   resumeBookmark, onEndLatchReleased, enabled = true, persistOutputSelection = true, persistVolume = persistOutputSelection, spawnImpl, commandTimeoutMs, exitTimeoutMs,
@@ -106,11 +113,35 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   let native = stoppedSnapshot, current = null, opening = null, frame = null, lastSequence = 0, spectrumBlocked = false, invalidatedAt = -Infinity;
   let intentController = new AbortController();
   let volumeController = new AbortController();
-  let tokenCounter = 0, entryCounter = 0, intent = 0, volumeIntent = 0, inFlight = null, explicit = null;
+  let tokenCounter = 0, entryCounter = 0, holdGenerationCounter = 0, healthSampleSeq = 0, intent = 0, volumeIntent = 0, inFlight = null, explicit = null;
+  function probedTotalFrames(probed) {
+    if (!probed || typeof probed !== 'object') return null;
+    if (Number.isSafeInteger(probed.range?.frames) && probed.range.frames > 0) return probed.range.frames;
+    if (Number.isSafeInteger(probed.source?.totalFrames) && probed.source.totalFrames > 0) return probed.source.totalFrames;
+    if (Number.isSafeInteger(probed.source?.frames) && probed.source.frames > 0) return probed.source.frames;
+    return null;
+  }
+  function recoveryOptionsForHold(hold) {
+    if (!hold) return null;
+    if (Array.isArray(hold.recoveryOptions) && hold.recoveryOptions.length) {
+      return hold.recoveryOptions;
+    }
+    if (!hold.load?.pcmPolicy?.hasFilter) return null;
+    const isCrossRate = hold.load.pcmPolicy.rate?.quality != null;
+    const missingCp = !hold.load.filterCheckpoints?.length;
+    if (!isCrossRate && !missingCp) return null;
+    return buildPausedRecoveryOptions({
+      pcmPolicy: hold.load.pcmPolicy,
+      supportedRates: supportedRatesFor(hold.load.output),
+      reason: isCrossRate ? 'cross-rate' : 'missing-checkpoint',
+      albumLoudnessBypassed: audioPreferences.pcm.loudness.mode === 'album'
+    });
+  }
   let closed = false, closing = null, order = 0, outputRevision = 1, volumeClamped = false;
   let playlist = null, cursor = null, shuffle = [], queue = [], queueRevision = 0;
   let autoAllowed = false, ended = null, autoTask = null;
   let lastSubmission = null, outputHealth = null;
+  const boundaryHealth = createBoundaryHealthRing();
   // The helper is genuinely stopped while a released, resumable occurrence is paused.
   let pausedHold = null, resumingHold = null, exclusiveTogglePauseIntent = null;
   const playbackState = () => pausedHold ? 'paused' : native.state;
@@ -289,6 +320,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
         negotiated.submittedSignalPath === 1 && selectedDevice()?.mode === 'wasapi-exclusive',
       dsdMode: audioPreferences.dsdModeFor(selection?.id), dsdTransportSupported: negotiated.dsdTransport === 1,
       verifiedDsdModes: audioPreferences.dsdModes(selectedDevice()?.id),
+      boundaryHealth: boundaryHealth.list(),
       ...publicFilterState()};
   }
   function segmentEnd({stopNs}, durationNs) {
@@ -316,7 +348,19 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     if (!bookmark || !valid || current.removed || !activeState(state)) return null;
     const {position, duration} = timeline(clock);
     if (clock.positionNs < current.segment.startNs || position >= duration) return null;
-    return {source: 'local', state, track: current.entry.track, segment: current.segment, position, duration};
+    let listeningContext = null;
+    if (current.playlist && Number.isInteger(current.index) && order < 2) {
+      const latch = boundary.snapshot(current, order);
+      const playlistTracks = current.playlist.entries.map(entry => entry.track);
+      const unit = resolveWorkUnit(playlistTracks, current.index);
+      if (unit && (latch.mode === 'work' || unit.members.length === playlistTracks.length)) {
+        listeningContext = buildBookmarkListeningContext(unit, {
+          currentIndex: unit.startIndexInUnit,
+          endMode: latch.mode === 'work' ? 'work' : 'off'
+        });
+      }
+    }
+    return {source: 'local', state, track: current.entry.track, segment: current.segment, position, duration, listeningContext};
   }
   function saveBookmark(reason, previous) {
     if (abLoop.isBookmarkFrozen(current)) return;
@@ -373,17 +417,39 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   }
   function publicFilterState(occurrence = uncommittedPlayback() ? null : current) {
     const output = selectedDevice();
-    const wasapi = output?.mode === 'wasapi-exclusive' && typeof output.id === 'string' && output.id.startsWith('wasapi:');
+    const wasapi = supportsPcmProcessing(output);
     const configured = peqEnabled && process.env.STILL_PCM_FILTERS !== '0' ? peqPresets.activeBindingFor(output?.id, wasapi) : null;
     const isPlayingOrPaused = activeState(playbackState()) && Boolean(occurrence);
     const policy = isPlayingOrPaused ? (occurrence?.pcmPolicy ?? null) : null;
     const processing = isPlayingOrPaused ? observeSignalPath('pcmProcessing') : null;
     const appliedPeq = isPlayingOrPaused && occurrence?.peqActive ? occurrence.peqActive : null;
+    const peqIgnoredReason = isPlayingOrPaused ? (occurrence?.peqIgnoredReason ?? null) : null;
+    const formatCapability = isPlayingOrPaused && occurrence?.segment
+      ? classifyAudioFormatCapability(occurrence.segment.path, {
+        codec: occurrence.entry?.track?.codec ?? null,
+        container: occurrence.probed?.source?.container ?? null
+      })
+      : null;
+    const signalEvidence = buildSignalPathEvidence({
+      output,
+      configured: {
+        deemphasisPolicy: audioPreferences.deemphasisPolicy,
+        peq: configured,
+        loudnessMode: audioPreferences.pcm?.loudness?.mode ?? 'off'
+      },
+      planned: policy,
+      processed: processing,
+      submitted: isPlayingOrPaused ? observeSignalPath('submittedSignalPath') : null,
+      dsdTransport: !pausedHold && occurrence?.token === native.token ? native.dsdTransport ?? null : null
+    });
     return {
       deemphasisPolicy: audioPreferences.deemphasisPolicy,
       deemphasisEnabled: Boolean(deemphasisEnabled) && process.env.STILL_PCM_FILTERS !== '0',
       peqEnabled: Boolean(peqEnabled) && process.env.STILL_PCM_FILTERS !== '0',
       peqActive: appliedPeq,
+      peqIgnoredReason,
+      formatCapability,
+      signalEvidence,
       deemphasisApplied: Boolean(isPlayingOrPaused && (processing?.deemphasisApplied === true ||
         (policy?.hasAppliedProcessing === true && policy?.filter?.deemphasis === FILTER_CURVE_ID))),
       deemphasisIgnoredReason: isPlayingOrPaused ? (occurrence?.deemphasisIgnoredReason ?? null) : null,
@@ -424,6 +490,10 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       controlsReady: capabilities().playback, stale: false, controlUncertain: controlsUncertain(),
       error: lastError?.message || preferenceError?.message || null,
       errorCode: lastError?.code || preferenceError?.code || null,
+      recoveryOptions: recoveryOptionsForHold(pausedHold),
+      pausedRecoveryOptions: recoveryOptionsForHold(pausedHold),
+      holdGeneration: pausedHold?.holdGeneration ?? null,
+      checkpointBudgetReason: occurrence?.checkpointBudgetReason ?? null,
       ...publicFilterState(occurrence)};
   }
   function getInfo() {
@@ -434,14 +504,19 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
 
   // Unlike the last submitted packet, these totals survive epoch changes,
   // terminal events and output release. Gapless transitions share one sink.
+  const HEALTH_SAMPLE_SEQ = Symbol.for('still.healthSampleSeq');
+  function withHealthSeq(health, seq) {
+    Object.defineProperty(health, HEALTH_SAMPLE_SEQ, {value: seq, enumerable: false});
+    return health;
+  }
   function retainOutputHealth(row, load, command) {
     if (!load || row.token !== load.token) return;
     const {id: outputId, mode} = load.output;
     if (command === 'open' || command === 'resume-bookmark') {
-      outputHealth = {playbackOccurrence: load.proof, openedOccurrence: load.proof, outputId, mode, stale: false,
-        wasapiMode: null, state: null, submittedFrames: null, unexpectedZeroFillFrames: null, xrunCount: null, driverTimeouts: null};
+      outputHealth = withHealthSeq({playbackOccurrence: load.proof, openedOccurrence: load.proof, outputId, mode, stale: false,
+        wasapiMode: null, state: null, submittedFrames: null, unexpectedZeroFillFrames: null, xrunCount: null, driverTimeouts: null}, 0);
     } else if (command === 'transition' && outputHealth) {
-      outputHealth = {...outputHealth, playbackOccurrence: load.proof};
+      outputHealth = withHealthSeq({...outputHealth, playbackOccurrence: load.proof}, outputHealth[HEALTH_SAMPLE_SEQ] ?? 0);
     }
     const sample = row.outputHealth;
     if (!sample || mode !== 'wasapi-exclusive' || load.dsd || row.dsdTransport ||
@@ -451,7 +526,8 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     for (const key of ['submittedFrames', 'unexpectedZeroFillFrames', 'xrunCount', 'driverTimeouts']) {
       if (sample[key] !== null && outputHealth[key] !== null && BigInt(sample[key]) < BigInt(outputHealth[key])) return;
     }
-    outputHealth = {...outputHealth, ...sample};
+    outputHealth = withHealthSeq({...outputHealth, ...sample}, ++healthSampleSeq);
+    boundaryHealth.observeHealth(outputHealth);
   }
   function applyNative(row, host, command) {
     if (connection !== host) throw protocolError();
@@ -669,6 +745,9 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     if (result?.sampleRange && integer(result.sampleRange.startSample) && integer(result.sampleRange.stopSample) &&
         integer(result.sampleRange.sampleRate, 1)) {
       Object.defineProperty(segment, 'sampleRange', {value: result.sampleRange, enumerable: false});
+      if (typeof result.sampleRangeOrigin === 'string') {
+        Object.defineProperty(segment, 'sampleRangeOrigin', {value: result.sampleRangeOrigin, enumerable: false});
+      }
     }
     return segment;
   }
@@ -712,31 +791,33 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       {choices: combinationChoices(output, sourceRate, preferences)});
   }
   function resolveProductFilters({track, output, sourceRate, channels, segment, container = null, filterPolicyOverride = null}) {
-    const dsd = Boolean(segment && /^\.(?:dsf|dff)$/iu.test(path.extname(segment.path)));
+    const formatCap = classifyAudioFormatCapability(segment?.path || '', {codec: track?.codec ?? null, container});
+    const dsd = formatCap.dsd;
     const abx = typeof abxActive === 'function' ? abxActive() === true : false;
-    const wasapi = output?.mode === 'wasapi-exclusive' && typeof output?.id === 'string' && output.id.startsWith('wasapi:');
+    const wasapi = supportsPcmProcessing(output);
     const confirmed = track?.preEmphasis?.override === 'apply' && track?.preEmphasis?.overrideStale !== true;
-    const lossyCodec = typeof track?.codec === 'string' && /^(?:mp3|aac|ogg|vorbis|opus|wma|mpc|mpeg)$/iu.test(track.codec.trim());
-    const lossless = !lossyCodec && (container === 'wave' || container === 'flac' ||
-      /\.(?:wav|flac|aif|aiff|wv|ape)$/iu.test(path.extname(segment?.path || '')));
     let deemphasis = 'none', ignoredReason = null;
     if (dsd) ignoredReason = 'dsd';
     else if (abx) ignoredReason = 'abx';
     else if (!deemphasisEnabled || process.env.STILL_PCM_FILTERS === '0') ignoredReason = confirmed ? 'disabled' : null;
     else if (audioPreferences.deemphasisPolicy !== 'confirmed-apply') ignoredReason = confirmed ? 'detect-only' : null;
     else if (!confirmed) ignoredReason = track?.preEmphasis ? 'not-confirmed' : null;
-    else if (filterPolicyOverride === 'bypass-once') ignoredReason = 'bypass-once';
+    else if (filterPolicyOverride === 'bypass-once' || filterPolicyOverride === 'bypass-all-filters-once') ignoredReason = 'bypass-once';
     else if (!wasapi) ignoredReason = 'not-wasapi';
-    else if (!lossless) ignoredReason = 'not-lossless';
+    else if (!formatCap.analyzablePcm) ignoredReason = formatCap.unsupportedReason || 'not-lossless';
     else if (sourceRate !== 44100) ignoredReason = 'not-44100';
     else if (channels != null && channels !== 2) ignoredReason = 'not-stereo';
     else deemphasis = FILTER_CURVE_ID;
-    const peq = (!dsd && !abx && peqEnabled && process.env.STILL_PCM_FILTERS !== '0')
+    const configuredPeq = (!dsd && !abx && peqEnabled && process.env.STILL_PCM_FILTERS !== '0')
       ? peqPresets.activeBindingFor(output?.id, wasapi) : null;
+    const peqBypassedOnce = Boolean(configuredPeq && filterPolicyOverride === 'bypass-all-filters-once');
+    const peqIgnoredReason = peqBypassedOnce ? 'bypass-once'
+      : (configuredPeq && !formatCap.analyzablePcm ? (formatCap.unsupportedReason || 'format-not-analyzable') : null);
+    const peq = configuredPeq && !peqBypassedOnce && formatCap.analyzablePcm ? configuredPeq : null;
     const filters = (deemphasis !== 'none' || peq)
       ? {deemphasis, peq: peq ? {preampDb: peq.preampDb, bands: peq.bands} : null}
       : null;
-    return {filters, deemphasis, ignoredReason, peq, confirmed, wasapi};
+    return {filters, deemphasis, ignoredReason, peqIgnoredReason, peq, confirmed, wasapi, formatCap};
   }
   function verifiedDeemphasisRoute({output, sourceRate, preferences, albumReady, filterPolicyOverride = null}) {
     const rule = preferences.rateRules.find(item => item.deviceId === output.id && item.sourceRate === sourceRate);
@@ -750,7 +831,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     return srcOk && albumOk;
   }
   async function planPcm(segment, target, output, context, {filterPolicyOverride = null} = {}) {
-    if (!analysis || output.mode !== 'wasapi-exclusive' ||
+    if (!analysis || !supportsPcmProcessing(output) ||
         /^\.(?:dsf|dff)$/iu.test(path.extname(segment.path))) return null;
     let preferences = audioPreferences.pcm;
     if (preferences.filters != null) preferences = {...preferences, filters: null};
@@ -765,21 +846,23 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       mode = preferences.loudness.mode;
     }
     const deviceRules = preferences.rateRules.filter(rule => rule.deviceId === output.id);
-    const filtersAllowed = negotiated.pcmProcessing === 1 && process.env.STILL_PCM_FILTERS !== '0' &&
-      negotiated.pcmFilterPlan === 1 && negotiated.filteredScan === 1 && negotiated.peakGuard === 1;
+    const filtersAllowed = supportsPcmFilters(output, negotiated);
     const abx = typeof abxActive === 'function' ? abxActive() === true : false;
-    const wasapi = typeof output.id === 'string' && output.id.startsWith('wasapi:');
+    const wasapi = supportsPcmProcessing(output);
     const track = target?.entry?.track;
-    const lossyCodec = typeof track?.codec === 'string' && /^(?:mp3|aac|ogg|vorbis|opus|wma|mpc|mpeg)$/iu.test(track.codec.trim());
-    const losslessPath = !lossyCodec && /\.(?:wav|flac|aif|aiff|wv|ape)$/iu.test(path.extname(segment.path));
+    const formatCap = classifyAudioFormatCapability(segment.path, {codec: track?.codec ?? null});
     const confirmedTrack = track?.preEmphasis?.override === 'apply' && track?.preEmphasis?.overrideStale !== true;
+    const bypassAllFilters = filterPolicyOverride === 'bypass-all-filters-once';
     const requestedDeemph = !abx && wasapi && deemphasisEnabled && process.env.STILL_PCM_FILTERS !== '0' &&
       audioPreferences.deemphasisPolicy === 'confirmed-apply' &&
-      confirmedTrack && filterPolicyOverride !== 'bypass-once' && losslessPath &&
+      confirmedTrack && filterPolicyOverride !== 'bypass-once' && !bypassAllFilters && formatCap.analyzablePcm &&
       (track?.sampleRate == null || track.sampleRate === 44100) &&
       (track?.channels == null || track.channels === 2);
-    const requestedPeq = !abx && wasapi && peqEnabled && process.env.STILL_PCM_FILTERS !== '0' &&
-      Boolean(peqPresets.activeBindingFor(output.id, wasapi));
+    const configuredPeq = !abx && wasapi && peqEnabled && process.env.STILL_PCM_FILTERS !== '0'
+      ? peqPresets.activeBindingFor(output.id, wasapi) : null;
+    const peqIgnoredEarly = configuredPeq && bypassAllFilters ? 'bypass-once'
+      : (configuredPeq && !formatCap.analyzablePcm ? (formatCap.unsupportedReason || 'format-not-analyzable') : null);
+    const requestedPeq = Boolean(configuredPeq && !bypassAllFilters && formatCap.analyzablePcm);
     const resolution = {preferences, deviceId: output.id, endpoint: outputWithRates(output)};
     if ((requestedDeemph || requestedPeq) && !filtersAllowed) {
       const blocked = resolvePcmPolicy({...resolution, sourceRate: null, filters: null});
@@ -787,17 +870,26 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
         probed: null, albumMembers: null, continuousPeakEvidence: null, filterCheckpoints: null};
     }
     if (negotiated.pcmProcessing !== 1) return null;
-    let product = {filters: null, ignoredReason: null, confirmed: false, peq: null};
+    let product = {filters: null, ignoredReason: null, peqIgnoredReason: peqIgnoredEarly, confirmed: false, peq: null};
     let filters = null;
     if (!deviceRules.length && mode === 'off' && !(filtersAllowed && (requestedDeemph || requestedPeq))) {
+      let earlyReason = null;
       if (!abx && wasapi && deemphasisEnabled && process.env.STILL_PCM_FILTERS !== '0' &&
           audioPreferences.deemphasisPolicy === 'confirmed-apply' && confirmedTrack && filterPolicyOverride !== 'bypass-once') {
-        const earlyReason = !losslessPath ? 'not-lossless'
+        earlyReason = !formatCap.analyzablePcm ? (formatCap.unsupportedReason || 'not-lossless')
           : (track?.sampleRate != null && track.sampleRate !== 44100 ? 'not-44100'
             : (track?.channels != null && track.channels !== 2 ? 'not-stereo' : null));
-        if (earlyReason) return {plan: null, probed: null, albumMembers: null, continuousPeakEvidence: null, deemphasisIgnoredReason: earlyReason};
+      }
+      if (earlyReason || peqIgnoredEarly) {
+        return {plan: null, probed: null, albumMembers: null, continuousPeakEvidence: null,
+          deemphasisIgnoredReason: earlyReason, peqIgnoredReason: peqIgnoredEarly};
       }
       return null;
+    }
+    if (!formatCap.analyzablePcm && mode !== 'off') {
+      return {plan: null, probed: null, albumMembers: null, continuousPeakEvidence: null,
+        deemphasisIgnoredReason: confirmedTrack ? (formatCap.unsupportedReason || 'format-not-analyzable') : null,
+        peqIgnoredReason: peqIgnoredEarly};
     }
     const rateOnly = (sourceRate, probedChannels) => resolvePcmPolicy({...resolution, sourceRate,
       filters: sourceRate ? filters : null, channels: probedChannels});
@@ -812,6 +904,14 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       context.check();
       const sourceRate = probed.source.rate;
       probedSourceRate = sourceRate;
+      if (filterPolicyOverride === 'same-rate-once') {
+        const devRates = supportedRatesFor(output);
+        if (Array.isArray(devRates) && devRates.length && !devRates.includes(sourceRate)) {
+          const base = rateOnly(sourceRate, probed.source?.channels);
+          return {plan: {...base, errorCode: 'PCM_RATE_UNSUPPORTED'}, probed, albumMembers: null,
+            continuousPeakEvidence: null, deemphasisIgnoredReason: product.ignoredReason};
+        }
+      }
       if (filtersAllowed) {
         product = resolveProductFilters({track: target?.entry?.track, output, sourceRate,
           channels: probed.source?.channels, segment, container: probed.source?.container ?? null, filterPolicyOverride});
@@ -878,7 +978,8 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
                 !verifiedDeemphasisRoute({output, sourceRate: row.source.rate, preferences, albumReady: true, filterPolicyOverride})) {
               throw combinationError(output, sourceRate);
             }
-            members.push({trackId: memberTrack.id, segment: member, sourceRate: row.source.rate, sourceLayout: row.source.layout,
+            members.push({trackId: memberTrack.id, track: memberTrack, probed: row, segment: member,
+              sourceRate: row.source.rate, sourceLayout: row.source.layout,
               profile: memberPlan.measurementProfile, targetRate: memberPlan.rate.quality !== null ? memberPlan.rate.targetRate : null,
               filter: memberPlan.hasFilter ? memberPlan.filter : null});
           }
@@ -906,13 +1007,49 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
           row.measurement?.cacheDomain === 'filtered-pcm-v2' &&
           Number.isFinite(row.effectiveTruePeak) && Number.isFinite(row.boundaryPeakBound) &&
           Number.isFinite(row.samplePeak));
+        let checkpointBudgetReason = null;
         if (!measurement) {
+          const durationSec = Number.isFinite(target?.entry?.track?.duration) && target.entry.track.duration > 0
+            ? target.entry.track.duration
+            : (segment.stopNs > segment.startNs ? (segment.stopNs - segment.startNs) / NS : null);
+          let stridePlan = planCheckpointStride({
+            sourceRate,
+            targetRate,
+            totalFrames: probedTotalFrames(probed),
+            durationSec,
+            channels: probed?.source?.channels ?? 2,
+            filter: plan.filter
+          });
+          if (mode === 'album' && albumMembers) {
+            for (const member of albumMembers) {
+              const mDur = Number.isFinite(member.track?.duration) && member.track.duration > 0
+                ? member.track.duration
+                : (member.segment.stopNs > member.segment.startNs ? (member.segment.stopNs - member.segment.startNs) / NS : null);
+              const mPlan = planCheckpointStride({
+                sourceRate: member.sourceRate || sourceRate,
+                targetRate: member.targetRate ?? targetRate,
+                totalFrames: probedTotalFrames(member.probed),
+                durationSec: mDur,
+                channels: member.probed?.source?.channels ?? probed?.source?.channels ?? 2,
+                filter: member.filter || plan.filter
+              });
+              if (!mPlan.supported) {
+                stridePlan = mPlan;
+                break;
+              }
+              if (stridePlan.supported && mPlan.strideFrames > stridePlan.strideFrames) {
+                stridePlan = mPlan;
+              }
+            }
+          }
+          if (!stridePlan.supported) checkpointBudgetReason = stridePlan.reason;
+          const strideFrames = stridePlan.supported ? stridePlan.strideFrames : 0;
           if (mode === 'album' && albumMembers) {
             const analyzedAlbum = await analysis.analyzeAlbum(albumMembers.map(member => member.segment), {
               signal: context.signal,
               dsp: {targetRates: albumMembers.map(member => member.targetRate),
                 filtersList: albumMembers.map(member => member.filter),
-                checkpointStrideFrames: targetRate ? 0 : sourceRate}
+                checkpointStrideFrames: strideFrames}
             });
             context.check();
             if (isValidFilteredRow(analyzedAlbum) && analyzedAlbum.measurement?.scope === 'album') {
@@ -932,7 +1069,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
             }
           } else {
             const selected = await analysis.analyze(segment, {signal: context.signal, dsp: {
-              targetRate, filters: plan.filter, checkpointStrideFrames: targetRate ? 0 : sourceRate}});
+              targetRate, filters: plan.filter, checkpointStrideFrames: strideFrames}});
             context.check();
             if (isValidFilteredRow(selected)) {
               filterCheckpoints = Array.isArray(selected.checkpoints) ? selected.checkpoints : null;
@@ -976,7 +1113,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
             deviceId: product.peq.deviceId, bandCount: product.peq.bandCount, preampDb: product.peq.preampDb}
           : null;
         return {plan: resolved, probed, albumMembers, continuousPeakEvidence: null, filterCheckpoints,
-          deemphasisIgnoredReason: product.ignoredReason, peqActive: appliedPeq};
+          checkpointBudgetReason, deemphasisIgnoredReason: product.ignoredReason, peqActive: appliedPeq};
       }
       const expectedRevision = typeof getLibraryRevision === 'function' ? getLibraryRevision() : null;
       const cacheActive = Boolean(trustedLoudnessCacheEnabled && loudnessCache && typeof loudnessCache.read === 'function');
@@ -1122,9 +1259,20 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     if (!Number.isFinite(plannedPeak) || fresh.effectiveTruePeak > plannedPeak + 1e-12) return null;
     return Array.isArray(fresh.checkpoints) ? fresh.checkpoints : null;
   }
-  function prepareFilterCheckpoint(segment, pcmPolicy, checkpoints, planDigest, positionNs) {
+  function prepareFilterCheckpoint(segment, pcmPolicy, checkpoints, planDigest, positionNs, output = null, holdGeneration = null) {
     if (pcmPolicy?.rate?.quality != null) {
-      throw errorWith('PCM_SEEK_REOPEN_REQUIRED', '跨采样率滤波路线暂不支持连续状态随机定位。');
+      throw Object.assign(
+        errorWith('PCM_SEEK_REOPEN_REQUIRED', '跨采样率滤波路线暂不支持连续状态随机定位。'),
+        {
+          recoveryOptions: buildPausedRecoveryOptions({
+            pcmPolicy,
+            supportedRates: supportedRatesFor(output),
+            reason: 'cross-rate',
+            albumLoudnessBypassed: audioPreferences.pcm.loudness.mode === 'album'
+          }),
+          ...(holdGeneration ? {holdGeneration} : {})
+        }
+      );
     }
     const sourceRate = pcmPolicy?.rate?.sourceRate;
     if (!Number.isInteger(sourceRate) || sourceRate <= 0 || !planDigest || !Array.isArray(checkpoints)) return null;
@@ -1162,7 +1310,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   }
   function canUseDspGapless(target, segment, output, pcmPolicy) {
     if (!dspGaplessEnabled || negotiated.dspGapless !== 1 || negotiated.pcmProcessing !== 1 || !negotiated.contiguousCue) return false;
-    if (!pcmPolicy?.active || pcmPolicy.errorCode || output?.mode !== 'wasapi-exclusive') return false;
+    if (!pcmPolicy?.active || pcmPolicy.errorCode || !supportsPcmProcessing(output)) return false;
     if (/^\.(?:dsf|dff)$/iu.test(path.extname(segment.path))) return false;
     if (boundary.terminal(target) || (queue.length && !boundary.armed()) || order >= 2 || !target.playlist || !segment.witness) return false;
     if (segment.stopNs < 0 || !isCueTrack(target.entry.track) || !target.entry.track.editionKey) return false;
@@ -1231,11 +1379,12 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
   function validateFrozenProcessing(observed, frozen, pcmPolicy) {
     const expectedLoudness = pcmPolicy.loudness?.status === 'planned' ? pcmPolicy.loudness.mode : 'off';
     const expectedOutputRate = pcmPolicy.rate?.quality !== null ? pcmPolicy.rate.targetRate : frozen.sourceRate;
+    const expectedGain = expectedLinearGainApplied(pcmPolicy);
     if ((frozen.sourceRate !== null && observed.sourceRate !== frozen.sourceRate) ||
         (expectedOutputRate !== null && observed.outputRate !== expectedOutputRate) ||
         observed.loudness !== expectedLoudness ||
         observed.srcApplied !== (pcmPolicy.rate?.quality !== null) ||
-        observed.gainApplied !== (pcmPolicy.loudness?.status === 'planned')) {
+        observed.gainApplied !== expectedGain) {
       throw protocolError();
     }
   }
@@ -1447,7 +1596,10 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     load.outputRevision = openingRevision;
     load.deemphasisIgnoredReason = dspMeta?.deemphasisIgnoredReason ?? null;
     load.peqActive = dspMeta?.peqActive ?? null;
+    load.peqIgnoredReason = dspMeta?.peqIgnoredReason ?? null;
+    load.probed = dspMeta?.probed ?? null;
     load.filterPolicyOverride = dspMeta?.filterPolicyOverride ?? null;
+    load.checkpointBudgetReason = dspMeta?.checkpointBudgetReason ?? null;
     if (dspMeta?.crossBoundaryPeakVerified === false) load.crossBoundaryPeakVerified = false;
     if (paused && (dsdWire || pcmPolicy?.active)) throw errorWith('STILL_PAUSED_RANGE_UNSUPPORTED', '请恢复播放后再定位此音频。');
     const pcmWire = encodePcmPlan(pcmPolicy);
@@ -1487,7 +1639,12 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     };
     const abortAttempt = () => {rejectVerification?.(cancelled()); void releaseAttempt();};
     if (restore) attempt.abort = abortAttempt;
+    const prevEpoch = native.epoch;
+    const prevHealth = outputHealth;
     opening = attempt; spectrumBlocked = true; clearFrame();
+    // Invalidate any prior stop receipt before submitting a new native open so a
+    // transport/protocol fault can never reuse an earlier pause receipt as released.
+    releaseEvidence = null;
     try {
       const openingWork = request(host, 'open', args, row => {
         if (!row.ok) {
@@ -1502,7 +1659,24 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
         if (restore) {attempt.observed = observed; return;}
         applyNative(observed, host, 'open');
         if (!checkStillCurrent(context)) return;
+        const prevToken = current?.token ?? null;
         commitLoad(load); opening = null; autoAllowed = true;
+        boundaryHealth.record({
+          kind: 'open',
+          fromToken: prevToken,
+          toToken: token,
+          fromEpoch: prevEpoch,
+          toEpoch: observed.epoch,
+          reusedOutput: false,
+          processing: pcmPolicy ? {
+            active: Boolean(pcmPolicy.active),
+            hasFilter: Boolean(pcmPolicy.hasFilter),
+            srcApplied: Boolean(observed.pcmProcessing?.srcApplied),
+            gainApplied: Boolean(observed.pcmProcessing?.gainApplied)
+          } : null,
+          beforeHealth: prevHealth,
+          afterHealth: outputHealth
+        });
         setError(null); spectrumBlocked = false;
         if (attempt.pendingEvent) receiveEvent(host, attempt.pendingEvent);
       });
@@ -1580,9 +1754,9 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       spectrumBlocked = false;
     }
   }
-  async function start(target, context, guard = () => true, {resume, verifyResume, hold, filterPolicyOverride = null} = {}) {
+  async function start(target, context, guard = () => true, {resume, verifyResume, hold, restartFromStart = false, allowFilterChange = false, filterPolicyOverride = null, preserveHoldOnFailure = null} = {}) {
     context.check();
-    if (!hold) pausedHold = null;
+    if (!hold && !preserveHoldOnFailure) pausedHold = null;
     if (hold) {
       await initialize({refreshOutputs: true}); context.check();
       const device = selectedDevice();
@@ -1600,7 +1774,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     }
     // The helper seeks before GST_STATE_PLAYING and passes start_ns to the DSD driver.
     // Keep segment.startNs unchanged: the UI timeline remains subsong-relative.
-    const openStartNs = hold ? Math.min(hold.positionNs, segmentEnd(segment, hold.durationNs) - 1)
+    const openStartNs = (hold && !restartFromStart) ? Math.min(hold.positionNs, segmentEnd(segment, hold.durationNs) - 1)
       : resume ? bookmarkStart(resume, target.entry.track, segment) : segment.startNs;
     context.check();
     // Native open resolves the system default sink itself. Explicit endpoints
@@ -1640,23 +1814,67 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     let next = unverifiedNextFile ? [] : await findContinuations(kind, target, segment, context, undefined, dspGaplessCandidate);
     let crossBoundaryPeakVerified = null;
     if (kind === 'cue' && pcmPolicy?.active && next.length > 0 && pcmPolicy.rate.quality !== null) {
-      const runSegments = [segment, ...next.map(row => row.segment)];
-      const sourceRate = pcmMeta?.probed?.source?.rate ?? pcmPolicy.rate.sourceRate;
-      const sourceLayout = pcmMeta?.probed?.source?.layout ?? null;
-      let peakEvidence = pcmMeta?.continuousPeakEvidence ?? null;
-      if (!peakEvidence && typeof resolveContinuousPeakEvidence === 'function') {
-        peakEvidence = await resolveContinuousPeakEvidence({segments: runSegments, pcmPolicy, sourceRate, sourceLayout, context});
-        context.check();
-      }
-      if (hasCrossBoundaryPeakEvidence({pcmPolicy, segments: runSegments, sourceRate, sourceLayout, evidence: peakEvidence})) {
-        crossBoundaryPeakVerified = true;
-      } else {
+      if (!continuousSrcCueEnabled) {
         crossBoundaryPeakVerified = false;
         kind = null;
         next = [];
+      } else {
+        const runSegments = [segment, ...next.map(row => row.segment)];
+        const sourceRate = pcmMeta?.probed?.source?.rate ?? pcmPolicy.rate.sourceRate;
+        const sourceLayout = pcmMeta?.probed?.source?.layout ?? null;
+        let peakEvidence = pcmMeta?.continuousPeakEvidence ?? null;
+        if (!peakEvidence && typeof resolveContinuousPeakEvidence === 'function') {
+          try {
+            peakEvidence = await resolveContinuousPeakEvidence({segments: runSegments, pcmPolicy, sourceRate, sourceLayout, context});
+          } catch (error) {
+            context.check();
+            if (error?.code === 'STILL_CANCELLED') throw error;
+            peakEvidence = null;
+          }
+          context.check();
+        }
+        if (hasCrossBoundaryPeakEvidence({pcmPolicy, segments: runSegments, sourceRate, sourceLayout, evidence: peakEvidence})) {
+          crossBoundaryPeakVerified = true;
+        } else {
+          crossBoundaryPeakVerified = false;
+          kind = null;
+          next = [];
+        }
       }
     }
     if (context.waitForVolume) await context.waitForVolume();
+    // Refresh missing same-rate checkpoints outside the serial write() lane so
+    // pause/stop/next remain immediately preemptable.
+    let preloadedCheckpoints = pcmMeta?.filterCheckpoints ?? null;
+    const needsStartCheckpoint = Boolean((hold && !restartFromStart) || openStartNs > segment.startNs);
+    if (pcmPolicy?.hasFilter && pcmPolicy.active && needsStartCheckpoint && pcmPolicy.rate?.quality == null) {
+      const prePlanWire = encodePcmPlan(pcmPolicy);
+      const prePlanDigest = prePlanWire ? prePlanWire.split('|')[11] : null;
+      if (!preloadedCheckpoints?.length && hold && segment.witness && hold.load.filterPlanDigest === prePlanDigest) {
+        preloadedCheckpoints = hold.load.filterCheckpoints;
+      }
+      const existingCp = prepareFilterCheckpoint(segment, pcmPolicy, preloadedCheckpoints, prePlanDigest, openStartNs, resolvedOutput);
+      if (!existingCp && analysis) {
+        const durationSec = Number.isFinite(target?.entry?.track?.duration) && target.entry.track.duration > 0
+          ? target.entry.track.duration
+          : (segment.stopNs > segment.startNs ? (segment.stopNs - segment.startNs) / NS : null);
+        const stridePlan = planCheckpointStride({
+          sourceRate: pcmPolicy.rate.sourceRate,
+          targetRate: null,
+          totalFrames: probedTotalFrames(pcmMeta?.probed),
+          durationSec,
+          channels: pcmMeta?.probed?.source?.channels ?? 2,
+          filter: pcmPolicy.filter
+        });
+        if (stridePlan.supported && stridePlan.strideFrames > 0) {
+          const fresh = await analysis.analyze(segment, {signal: context.signal, fresh: true,
+            dsp: {targetRate: null, filters: pcmPolicy.filter, checkpointStrideFrames: stridePlan.strideFrames}}).catch(() => null);
+          context.check();
+          const verifiedCheckpoints = verifyRefreshedFilterCheckpoints(fresh, pcmPolicy);
+          if (verifiedCheckpoints) preloadedCheckpoints = verifiedCheckpoints;
+        }
+      }
+    }
     return write(context, async () => {
       if (!guard() || (target.queued && queue[0] !== target.entry)) return null;
       if (status !== 'ready' || host !== connection) throw errorWith('STILL_GSTREAMER_UNAVAILABLE', '本地 GStreamer 播放进程不可用。');
@@ -1670,9 +1888,21 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
           : '所选设备无法使用此采样率配置。');
         setError(error); publish(); throw error;
       }
-      if ((pcmPolicy?.hasFilter && !pcmPolicy.active) || (hold?.load.pcmPolicy?.hasFilter && !pcmPolicy?.hasFilter)) {
+      if ((pcmPolicy?.hasFilter && !pcmPolicy.active) ||
+          (hold?.load.pcmPolicy?.hasFilter && !pcmPolicy?.hasFilter && !allowFilterChange && effectiveFilterOverride !== 'bypass-all-filters-once')) {
         const error = errorWith('PCM_PEAK_EVIDENCE_REQUIRED', '未能取得滤波后的真峰安全证据，已拒绝播放。');
         setError(error); publish(); throw error;
+      }
+      const expectedRestartPolicy = hold?.recoveryPolicy || (hold?.load.pcmPolicy?.hasFilter ? hold.load.pcmPolicy : null);
+      const expectedRestartDigest = hold?.recoveryPolicy ? (hold.recoveryPlanDigest ?? null) : (hold?.load.filterPlanDigest ?? null);
+      if (hold && restartFromStart && expectedRestartPolicy?.hasFilter) {
+        const nextPlanWire = encodePcmPlan(pcmPolicy);
+        const nextPlanDigest = nextPlanWire ? nextPlanWire.split('|')[11] : null;
+        if (nextPlanDigest !== expectedRestartDigest ||
+            pcmPolicy?.rate?.targetRate !== expectedRestartPolicy.rate?.targetRate ||
+            pcmPolicy?.rate?.quality !== expectedRestartPolicy.rate?.quality) {
+          throw CONTEXT_CHANGED();
+        }
       }
       const currentLibraryRevision = typeof getLibraryRevision === 'function' ? getLibraryRevision() : null;
       const canPlan = kind && (pcmPolicy?.active
@@ -1683,30 +1913,53 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       const dspMeta = pcmPolicy?.active
         ? {probed: pcmMeta?.probed ?? null, albumMembers: pcmMeta?.albumMembers ?? null,
           crossBoundaryPeakVerified, libraryRevision: initialLibraryRevision,
-          filterCheckpoints: pcmMeta?.filterCheckpoints ?? null, deemphasisIgnoredReason: ignoredReason,
-          peqActive: pcmMeta?.peqActive ?? null, filterPolicyOverride: effectiveFilterOverride}
-        : (ignoredReason || effectiveFilterOverride
-          ? {deemphasisIgnoredReason: ignoredReason, filterPolicyOverride: effectiveFilterOverride}
+          filterCheckpoints: preloadedCheckpoints, checkpointBudgetReason: pcmMeta?.checkpointBudgetReason ?? null,
+          deemphasisIgnoredReason: ignoredReason,
+          peqActive: pcmMeta?.peqActive ?? null, peqIgnoredReason: pcmMeta?.peqIgnoredReason ?? null,
+          filterPolicyOverride: effectiveFilterOverride}
+        : (ignoredReason || pcmMeta?.peqIgnoredReason || effectiveFilterOverride || pcmMeta?.checkpointBudgetReason
+          ? {deemphasisIgnoredReason: ignoredReason, peqIgnoredReason: pcmMeta?.peqIgnoredReason ?? null,
+            filterPolicyOverride: effectiveFilterOverride, checkpointBudgetReason: pcmMeta?.checkpointBudgetReason ?? null}
           : null);
       let effectiveOpenStartNs = openStartNs;
-      if (pcmPolicy?.hasFilter && (hold || openStartNs > segment.startNs)) {
+      if (pcmPolicy?.hasFilter && needsStartCheckpoint) {
         const planWire = encodePcmPlan(pcmPolicy);
         const planDigest = planWire ? planWire.split('|')[11] : null;
         if (!dspMeta.filterCheckpoints?.length && hold && segment.witness && hold.load.filterPlanDigest === planDigest)
           dspMeta.filterCheckpoints = hold.load.filterCheckpoints;
-        let cpInfo = prepareFilterCheckpoint(segment, pcmPolicy, dspMeta?.filterCheckpoints, planDigest, openStartNs);
-        if (!cpInfo && analysis && pcmPolicy.rate?.quality == null) {
-          const fresh = await analysis.analyze(segment, {signal: context.signal, fresh: true,
-            dsp: {targetRate: null, filters: pcmPolicy.filter, checkpointStrideFrames: pcmPolicy.rate.sourceRate}}).catch(() => null);
-          context.check();
-          const verifiedCheckpoints = verifyRefreshedFilterCheckpoints(fresh, pcmPolicy);
-          if (verifiedCheckpoints) {
-            if (dspMeta) dspMeta.filterCheckpoints = verifiedCheckpoints;
-            cpInfo = prepareFilterCheckpoint(segment, pcmPolicy, verifiedCheckpoints, planDigest, openStartNs);
+        let cpInfo = null;
+        try {
+          cpInfo = prepareFilterCheckpoint(segment, pcmPolicy, dspMeta?.filterCheckpoints, planDigest, openStartNs, output, hold?.holdGeneration ?? null);
+        } catch (cpErr) {
+          if (cpErr?.code === 'PCM_SEEK_REOPEN_REQUIRED') {
+            if (hold && pausedHold === hold && Array.isArray(cpErr.recoveryOptions)) {
+              hold.recoveryOptions = cpErr.recoveryOptions;
+              hold.recoveryPolicy = pcmPolicy;
+              hold.recoveryPlanDigest = planDigest;
+            }
+            setError(cpErr); publish();
           }
+          throw cpErr;
         }
         if (!cpInfo) {
-          const error = errorWith('PCM_SEEK_REOPEN_REQUIRED', '缺少可核验的滤波检查点，无法从书签位置安全续听。');
+          const recoveryOpts = buildPausedRecoveryOptions({
+            pcmPolicy,
+            supportedRates: supportedRatesFor(output),
+            reason: pcmPolicy.rate?.quality != null ? 'cross-rate' : 'missing-checkpoint',
+            albumLoudnessBypassed: audioPreferences.pcm.loudness.mode === 'album'
+          });
+          if (hold && pausedHold === hold) {
+            hold.recoveryOptions = recoveryOpts;
+            hold.recoveryPolicy = pcmPolicy;
+            hold.recoveryPlanDigest = planDigest;
+          }
+          const error = Object.assign(
+            errorWith('PCM_SEEK_REOPEN_REQUIRED', '缺少可核验的滤波检查点，无法从当前位置安全续听。'),
+            {
+              recoveryOptions: recoveryOpts,
+              ...(hold?.holdGeneration ? {holdGeneration: hold.holdGeneration} : {})
+            }
+          );
           setError(error); publish(); throw error;
         }
         effectiveOpenStartNs = cpInfo.cpStartNs;
@@ -1753,7 +2006,12 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       if (checkStillCurrent(context) && error.code !== 'STILL_CANCELLED') {if (ended === anchor) ended = null; setError(error); publish();}
     });
     autoTask = work;
-    work.finally(() => {if (autoTask === work) autoTask = null; kickAuto();}).catch(() => {});
+    work.finally(() => {
+      if (autoTask !== work) return;
+      autoTask = null;
+      kickAuto();
+      if (!autoTask && !hasActiveExclusive() && checkStillCurrent(context)) publish();
+    }).catch(() => {});
   }
 
   function storeSpectrum(event) {
@@ -1801,11 +2059,29 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     const transitionAbLoop = negotiated.abLoop === 1 && event.abLoop !== undefined
       ? decodeAbLoop(event.abLoop, negotiated)
       : null;
+    const prevEpoch = native.epoch;
+    const prevHealth = outputHealth;
     load.remaining.shift();
     if (committed) commitLoad(next);
     else opening.load = next;
     applyNative({...native, token, epoch, positionNs, durationNs, signalPath: null, submittedSignalPath: null,
       outputHealth: null, pcmProcessing: transitionProcessing, abLoop: transitionAbLoop}, host, 'transition');
+    boundaryHealth.record({
+      kind: isDsp ? 'dsp-transition' : 'transition',
+      fromToken: previousToken,
+      toToken: token,
+      fromEpoch: prevEpoch,
+      toEpoch: epoch,
+      reusedOutput: true,
+      processing: next.pcmPolicy ? {
+        active: Boolean(next.pcmPolicy.active),
+        hasFilter: Boolean(next.pcmPolicy.hasFilter),
+        srcApplied: Boolean(transitionProcessing?.srcApplied),
+        gainApplied: Boolean(transitionProcessing?.gainApplied)
+      } : null,
+      beforeHealth: prevHealth,
+      afterHealth: outputHealth
+    });
     if (committed) {publish(); refillFilePlan(host, next);}
   }
   function finishBoundary(host, load, released) {
@@ -1878,23 +2154,61 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     return {released: true, evidence: {...releaseEvidence}};
   }
   async function proveReleased(context, reason = 'stop') {
-    if (pausedHold && !opening && releaseEvidence) {
+    const host = connection;
+    const prevToken = current?.token ?? null;
+    const prevEpoch = native.epoch;
+    if (pausedHold && !opening && releaseEvidence && host && !host.failure() && !host.exitEvidence() &&
+        releaseEvidence.kind === 'native-output-released' &&
+        releaseEvidence.sessionId === host.sessionId &&
+        pausedHold.releaseEvidence === releaseEvidence) {
       pausedHold = null;
+      boundaryHealth.record({
+        kind: 'release',
+        fromToken: prevToken,
+        toToken: null,
+        fromEpoch: prevEpoch,
+        toEpoch: native.epoch,
+        releaseEvidence: releaseEvidence.kind
+      });
       return {released: true, evidence: {...releaseEvidence}};
     }
     pausedHold = null;
     const preStopSample = context && captureBookmark();
-    const host = connection;
-    if (!host || host.exitEvidence()) return {released: true, evidence: {...(host?.exitEvidence() || releaseEvidence)}};
-    if (host.failure()) return {released: true, evidence: await host.waitForExit(exitTimeoutMs)};
+    if (!host || host.exitEvidence()) {
+      const ev = host?.exitEvidence() || releaseEvidence;
+      return {released: true, evidence: {...ev}};
+    }
+    if (host.failure()) {
+      const ev = await host.waitForExit(exitTimeoutMs);
+      releaseEvidence = ev;
+      boundaryHealth.record({
+        kind: 'release',
+        fromToken: prevToken,
+        toToken: null,
+        fromEpoch: prevEpoch,
+        toEpoch: native.epoch,
+        releaseEvidence: ev?.kind ?? 'process-exit'
+      });
+      return {released: true, evidence: {...ev}};
+    }
     let release;
     try {release = await stopNative(host);}
     catch (error) {
       // A stopped state without the affirmative NULL acknowledgement does
       // not transfer ownership. Confirm OS exit when native teardown failed.
       host.fault(error);
-      release = {released: true, evidence: await host.waitForExit(exitTimeoutMs)};
+      const ev = await host.waitForExit(exitTimeoutMs);
+      releaseEvidence = ev;
+      release = {released: true, evidence: {...ev}};
     }
+    boundaryHealth.record({
+      kind: 'release',
+      fromToken: prevToken,
+      toToken: null,
+      fromEpoch: prevEpoch,
+      toEpoch: native.epoch,
+      releaseEvidence: release?.evidence?.kind ?? null
+    });
     if (preStopSample) await flushReleasedBookmark(reason, preStopSample);
     return release;
   }
@@ -2037,7 +2351,19 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     // that occurrence, never the earlier track's time or an EOS/error event.
     if (closed || status !== 'ready' || native.token !== current?.token || current.eventEpoch ||
         releaseEvidence?.command !== 'stop') throw CONTEXT_CHANGED();
-    pausedHold = releasedClock(current, before.token === native.token ? before : native);
+    pausedHold = {
+      ...releasedClock(current, before.token === native.token ? before : native),
+      holdGeneration: ++holdGenerationCounter,
+      releaseEvidence
+    };
+    boundaryHealth.record({
+      kind: 'pause-release',
+      fromToken: current?.token ?? null,
+      toToken: null,
+      fromEpoch: before.epoch,
+      toEpoch: native.epoch,
+      releaseEvidence: releaseEvidence?.kind ?? null
+    });
     setError(null);
     await saveBookmark('pause');
     context.check(); publish(); return snapshot();
@@ -2066,7 +2392,9 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       resumingHold = attemptHold;
       try {
         return await start({entry, playlist, index, removed}, context, undefined, {
-          hold, filterPolicyOverride: hold.load.filterPolicyOverride ?? null
+          hold,
+          allowFilterChange: Boolean(hold.allowFilterChange),
+          filterPolicyOverride: hold.load.filterPolicyOverride ?? null
         });
       } finally {
         if (resumingHold === attemptHold) resumingHold = null;
@@ -2400,9 +2728,10 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       }
     },
     refreshLibraryEditions(tracks) {
-      // Only the committed Edition snapshot invalidates the frozen album terminal.
+      // Only the committed Edition snapshot invalidates the frozen album/work terminal.
       // A track latch still refers to the same verified occurrence.
-      if (boundary.snapshot(current, order).mode === 'album') boundary.reset();
+      const currentMode = boundary.snapshot(current, order).mode;
+      if (currentMode === 'album' || currentMode === 'work') boundary.reset();
       const updates = new Map(tracks.map(track => [track.id, track]));
       let dspInvalidated = Boolean(current?.frozenDspPlan && typeof getLibraryRevision === 'function' &&
         current.frozenDspPlan.libraryRevision !== getLibraryRevision());
@@ -2445,6 +2774,99 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       return act(external, context => changePlayback('pause', context), !exclusivePause);
     },
     resume: external => act(external, context => changePlayback('resume', context), true),
+    canRecoverPaused(request) {
+      const {action, holdGeneration} = validateRecoverPausedPayload(request);
+      const hold = pausedHold;
+      if (!hold) throw CONTEXT_CHANGED();
+      if (holdGeneration !== undefined && hold.holdGeneration !== holdGeneration) throw CONTEXT_CHANGED();
+      const allowed = recoveryOptionsForHold(hold);
+      if (!allowed || !allowed.length) throw CONTEXT_CHANGED();
+      if (!allowed.some(opt => opt.id === action)) {
+        throw errorWith(
+          action === 'resume-same-rate' ? 'PCM_RATE_UNSUPPORTED' : 'ERR_STILL_BAD_INPUT',
+          action === 'resume-same-rate' ? '当前设备不支持该曲目源采样率，无法使用同率恢复路线。' : '当前暂停状态不支持所选恢复动作。'
+        );
+      }
+      return true;
+    },
+    recoverPaused(request, external) {
+      let parsed;
+      let expectedHold;
+      try {
+        parsed = validateRecoverPausedPayload(request);
+        const hold = pausedHold;
+        if (!hold) throw CONTEXT_CHANGED();
+        if (parsed.holdGeneration !== undefined && hold.holdGeneration !== parsed.holdGeneration) throw CONTEXT_CHANGED();
+        const allowed = recoveryOptionsForHold(hold);
+        if (!allowed || !allowed.length) throw CONTEXT_CHANGED();
+        if (!allowed.some(opt => opt.id === parsed.action)) {
+          throw errorWith(
+            parsed.action === 'resume-same-rate' ? 'PCM_RATE_UNSUPPORTED' : 'ERR_STILL_BAD_INPUT',
+            parsed.action === 'resume-same-rate' ? '当前设备不支持该曲目源采样率，无法使用同率恢复路线。' : '当前暂停状态不支持所选恢复动作。'
+          );
+        }
+        expectedHold = hold;
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      const {action, holdGeneration} = parsed;
+      return act(external, async context => {
+        const hold = pausedHold;
+        if (!hold || hold !== expectedHold) throw CONTEXT_CHANGED();
+        if (holdGeneration !== undefined && hold.holdGeneration !== holdGeneration) throw CONTEXT_CHANGED();
+        if (action === 'keep-paused') {
+          setError(null);
+          publish();
+          return snapshot();
+        }
+        const allowed = recoveryOptionsForHold(hold);
+        if (!allowed || !allowed.some(opt => opt.id === action)) {
+          throw errorWith(
+            action === 'resume-same-rate' ? 'PCM_RATE_UNSUPPORTED' : 'ERR_STILL_BAD_INPUT',
+            action === 'resume-same-rate' ? '当前设备不支持该曲目源采样率，无法使用同率恢复路线。' : '当前暂停状态不支持所选恢复动作。'
+          );
+        }
+        const {entry, playlist: heldPlaylist, index, removed} = hold.load;
+        const target = {entry, playlist: heldPlaylist, index, removed};
+        const attemptHold = {hold, context};
+        resumingHold = attemptHold;
+        try {
+          if (action === 'restart-filtered') {
+            return await start(target, context, undefined, {
+              hold,
+              restartFromStart: true,
+              filterPolicyOverride: hold.load.filterPolicyOverride ?? null
+            });
+          }
+          if (action === 'resume-same-rate') {
+            return await start(target, context, undefined, {
+              hold,
+              filterPolicyOverride: 'same-rate-once'
+            });
+          }
+          if (action === 'resume-bypass-filters') {
+            return await start(target, context, undefined, {
+              hold,
+              filterPolicyOverride: 'bypass-all-filters-once'
+            });
+          }
+          throw errorWith('ERR_STILL_BAD_INPUT', '恢复动作无效。');
+        } catch (error) {
+          // Only roll back if this recovery attempt is still the active user intent,
+          // transport has not faulted/exited, file/range witness is still valid, and releaseEvidence exists.
+          if (!closed && error?.code !== 'STILL_CONTEXT_CHANGED' && Boolean(releaseEvidence) &&
+              checkStillCurrent(context) && !context.signal.aborted &&
+              connection && !connection.failure() && !connection.exitEvidence() &&
+              pausedHold === null && !activeState(native.state) && current === hold.load) {
+            pausedHold = {...hold, releaseEvidence};
+            publish();
+          }
+          throw error;
+        } finally {
+          if (resumingHold === attemptHold) resumingHold = null;
+        }
+      }, true);
+    },
     discardRemovedTracks(ids, preserveBookmark = () => false) {
       if (!bookmark) return;
       const removed = new Set(ids);
@@ -2464,124 +2886,242 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     }), false, {release: true}),
     next: external => act(external, context => {pausedHold = null; boundary.reset(); return advance(1, context);}, true),
     previous: external => act(external, context => {pausedHold = null; boundary.reset(); return advance(-1, context);}, true),
-    seek(target, external) {return act(external, context => write(context, async () => {
+    seek(target, external) {return act(external, async context => {
       const {position, playbackOccurrence} = typeof target === 'number' ? {position: target} : (target || {});
-      if (!current || !activeState(playbackState()) || (playbackOccurrence !== undefined && playbackOccurrence !== current.proof)) throw CONTEXT_CHANGED();
-      const {duration} = timeline(), {segment} = current;
-      const physical = segment.startNs + Math.round(position * NS);
-      if (!Number.isFinite(position) || position < 0 || !integer(physical) || (duration > 0 && position > duration)) throw new Error('播放位置无效。');
-      const end = segmentEnd(segment, (pausedHold || native).durationNs);
-      const positionNs = Math.min(physical, end - 1);
-      if (pausedHold) {
-        pausedHold.positionNs = positionNs;
-        abLoop.afterLinearSeek();
-        await saveBookmark('pause');
-        context.check(); publish(); return snapshot();
+      // Phase 1: check if an off-lane same-rate filtered checkpoint refresh is needed
+      // BEFORE entering the serial write() lane so pause/stop/next preempt immediately.
+      let prefetched = null;
+      if (!pausedHold && current && activeState(playbackState()) &&
+          (playbackOccurrence === undefined || playbackOccurrence === current.proof) &&
+          current.pcmPolicy?.hasFilter && current.pcmPolicy.active &&
+          current.pcmPolicy.rate?.quality == null &&
+          !(current.frozenDspPlan || current.frozenDspPlanInvalidated || hasContinuations()) &&
+          analysis) {
+        const snapLoad = current, snapSegment = snapLoad.segment, snapRev = outputRevision, snapEpoch = native.epoch;
+        const {duration} = timeline();
+        const physical = snapSegment.startNs + Math.round(position * NS);
+        if (Number.isFinite(position) && position >= 0 && integer(physical) && !(duration > 0 && position > duration)) {
+          const end = segmentEnd(snapSegment, native.durationNs);
+          const posNs = Math.min(physical, end - 1);
+          const existingCp = prepareFilterCheckpoint(snapSegment, snapLoad.pcmPolicy, snapLoad.filterCheckpoints,
+            snapLoad.filterPlanDigest, posNs, snapLoad.output);
+          if (!existingCp) {
+            const durationSec = Number.isFinite(snapLoad.entry?.track?.duration) && snapLoad.entry.track.duration > 0
+              ? snapLoad.entry.track.duration
+              : (snapSegment.stopNs > snapSegment.startNs ? (snapSegment.stopNs - snapSegment.startNs) / NS : null);
+            const stridePlan = planCheckpointStride({
+              sourceRate: snapLoad.pcmPolicy.rate.sourceRate,
+              targetRate: null,
+              totalFrames: probedTotalFrames(snapLoad.probed),
+              durationSec,
+              channels: snapLoad.probed?.source?.channels ?? 2,
+              filter: snapLoad.pcmPolicy.filter
+            });
+            if (stridePlan.supported && stridePlan.strideFrames > 0) {
+              const fresh = await analysis.analyze(snapSegment, {signal: context.signal, fresh: true,
+                dsp: {targetRate: null, filters: snapLoad.pcmPolicy.filter, checkpointStrideFrames: stridePlan.strideFrames}}).catch(() => null);
+              context.check();
+              const verifiedCheckpoints = verifyRefreshedFilterCheckpoints(fresh, snapLoad.pcmPolicy);
+              if (verifiedCheckpoints) {
+                prefetched = {
+                  load: snapLoad,
+                  token: snapLoad.token,
+                  epoch: snapEpoch,
+                  outputRevision: snapRev,
+                  witness: snapSegment.witness,
+                  planDigest: snapLoad.filterPlanDigest,
+                  checkpoints: verifiedCheckpoints
+                };
+              }
+            }
+          }
+        }
       }
-      if (abLoop.isEngaged() && negotiated.abLoop === 1) {
-        const load = current;
-        await clearAbLoopOnNative(context, load, 'seek');
-        context.check();
-        if (current !== load || !activeState(native.state)) throw CONTEXT_CHANGED();
-      }
-      bookmark?.deferProgress();
-      if (current.pcmPolicy?.active || positionNs < current.openStartNs) {
-        const load = current, paused = native.state === 'paused';
-        const reopenTarget = {entry: load.entry, playlist: load.playlist, index: load.index, removed: load.removed};
-        if (load.pcmPolicy?.active && (load.frozenDspPlan || load.frozenDspPlanInvalidated || hasContinuations())) {
-          if (hasContinuations()) {
-            try {await clearContinuations(context, load);}
-            catch (error) {
-              if (error.code === 'CONTINUATION_TOO_LATE' || error.released === false) {
+      return write(context, async () => {
+        if (!current || !activeState(playbackState()) || (playbackOccurrence !== undefined && playbackOccurrence !== current.proof)) throw CONTEXT_CHANGED();
+        const {duration} = timeline(), {segment} = current;
+        const physical = segment.startNs + Math.round(position * NS);
+        if (!Number.isFinite(position) || position < 0 || !integer(physical) || (duration > 0 && position > duration)) throw new Error('播放位置无效。');
+        const end = segmentEnd(segment, (pausedHold || native).durationNs);
+        const positionNs = Math.min(physical, end - 1);
+        if (pausedHold) {
+          pausedHold.positionNs = positionNs;
+          pausedHold.holdGeneration = ++holdGenerationCounter;
+          pausedHold.recoveryOptions = null;
+          pausedHold.recoveryPolicy = null;
+          pausedHold.recoveryPlanDigest = null;
+          abLoop.afterLinearSeek();
+          await saveBookmark('pause');
+          context.check(); publish(); return snapshot();
+        }
+        if (abLoop.isEngaged() && negotiated.abLoop === 1) {
+          const load = current;
+          await clearAbLoopOnNative(context, load, 'seek');
+          context.check();
+          if (current !== load || !activeState(native.state)) throw CONTEXT_CHANGED();
+        }
+        bookmark?.deferProgress();
+        if (current.pcmPolicy?.active || positionNs < current.openStartNs) {
+          const load = current, paused = native.state === 'paused';
+          const reopenTarget = {entry: load.entry, playlist: load.playlist, index: load.index, removed: load.removed};
+          if (load.pcmPolicy?.active && (load.frozenDspPlan || load.frozenDspPlanInvalidated || hasContinuations())) {
+            if (hasContinuations()) {
+              try {await clearContinuations(context, load);}
+              catch (error) {
+                if (error.code === 'CONTINUATION_TOO_LATE' || error.released === false) {
+                  disableAuto(); boundary.reset();
+                  await proveReleased(context).catch(() => {});
+                  publish();
+                }
+                throw error;
+              }
+              context.check();
+              if (current !== load || !activeState(native.state)) throw CONTEXT_CHANGED();
+            }
+            let freshSegment, freshMeta;
+            try {
+              freshSegment = await resolveSegment(load.entry.track);
+              context.check();
+              freshMeta = await planPcm(freshSegment, reopenTarget, load.output, context, {
+                filterPolicyOverride: load.filterPolicyOverride ?? null
+              });
+              context.check();
+            } catch (error) {
+              if (error.code !== 'STILL_CANCELLED') {
                 disableAuto(); boundary.reset();
                 await proveReleased(context).catch(() => {});
                 publish();
               }
               throw error;
             }
-            context.check();
-            if (current !== load || !activeState(native.state)) throw CONTEXT_CHANGED();
-          }
-          let freshSegment, freshMeta;
-          try {
-            freshSegment = await resolveSegment(load.entry.track);
-            context.check();
-            freshMeta = await planPcm(freshSegment, reopenTarget, load.output, context, {
-              filterPolicyOverride: load.filterPolicyOverride ?? null
-            });
-            context.check();
-          } catch (error) {
-            if (error.code !== 'STILL_CANCELLED') {
+            const freshPlan = freshMeta?.plan;
+            const requiresLoudness = audioPreferences.pcm.loudness.mode !== 'off';
+            const segmentUnchanged = freshSegment.uri === segment.uri && freshSegment.witness === segment.witness &&
+              (freshSegment.rangeWitness ?? null) === (segment.rangeWitness ?? null);
+            if (!segmentUnchanged || !freshPlan || freshPlan.errorCode || !freshPlan.active ||
+                (requiresLoudness && freshPlan.loudness.status !== 'planned')) {
               disableAuto(); boundary.reset();
               await proveReleased(context).catch(() => {});
               publish();
+              throw errorWith(freshPlan?.errorCode || 'PCM_PLAN_UNAVAILABLE', '无法重新核验 DSP 播放计划，已停止播放。');
             }
-            throw error;
+            await openNative(connection, load.output, reopenTarget, freshSegment, null, [], context, freshPlan, paused, positionNs, undefined, {
+              deemphasisIgnoredReason: freshMeta?.deemphasisIgnoredReason ?? load.deemphasisIgnoredReason ?? null,
+              peqActive: freshMeta?.peqActive ?? load.peqActive ?? null,
+              filterPolicyOverride: load.filterPolicyOverride ?? null
+            });
+            abLoop.afterLinearSeek();
+            return snapshot();
           }
-          const freshPlan = freshMeta?.plan;
-          const requiresLoudness = audioPreferences.pcm.loudness.mode !== 'off';
-          const segmentUnchanged = freshSegment.uri === segment.uri && freshSegment.witness === segment.witness &&
-            (freshSegment.rangeWitness ?? null) === (segment.rangeWitness ?? null);
-          if (!segmentUnchanged || !freshPlan || freshPlan.errorCode || !freshPlan.active ||
-              (requiresLoudness && freshPlan.loudness.status !== 'planned')) {
+          if (load.pcmPolicy?.active && (load.pcmPolicy.errorCode || load.outputRevision !== outputRevision ||
+              selectedDevice()?.id !== load.output.id)) {
             disableAuto(); boundary.reset();
             await proveReleased(context).catch(() => {});
             publish();
-            throw errorWith(freshPlan?.errorCode || 'PCM_PLAN_UNAVAILABLE', '无法重新核验 DSP 播放计划，已停止播放。');
+            throw errorWith('PCM_DEVICE_CHANGED', '输出设备已改变，已停止播放。');
           }
-          await openNative(connection, load.output, reopenTarget, freshSegment, null, [], context, freshPlan, paused, positionNs, undefined, {
-            deemphasisIgnoredReason: freshMeta?.deemphasisIgnoredReason ?? load.deemphasisIgnoredReason ?? null,
-            peqActive: freshMeta?.peqActive ?? load.peqActive ?? null,
-            filterPolicyOverride: load.filterPolicyOverride ?? null
-          });
-          abLoop.afterLinearSeek();
-          return snapshot();
-        }
-        if (load.pcmPolicy?.active && (load.pcmPolicy.errorCode || load.outputRevision !== outputRevision ||
-            selectedDevice()?.id !== load.output.id)) {
-          disableAuto(); boundary.reset();
-          await proveReleased(context).catch(() => {});
-          publish();
-          throw errorWith('PCM_DEVICE_CHANGED', '输出设备已改变，已停止播放。');
-        }
-        if (load.pcmPolicy?.hasFilter) {
-          let checkpoints = load.filterCheckpoints;
-          let cpInfo = prepareFilterCheckpoint(segment, load.pcmPolicy, checkpoints, load.filterPlanDigest, positionNs);
-          if (!cpInfo && analysis && load.pcmPolicy.rate?.quality == null) {
-            const fresh = await analysis.analyze(segment, {signal: context.signal, fresh: true,
-              dsp: {targetRate: null, filters: load.pcmPolicy.filter, checkpointStrideFrames: load.pcmPolicy.rate.sourceRate}}).catch(() => null);
-            context.check();
-            const verifiedCheckpoints = verifyRefreshedFilterCheckpoints(fresh, load.pcmPolicy);
-            if (verifiedCheckpoints) {
-              checkpoints = verifiedCheckpoints;
+          if (load.pcmPolicy?.hasFilter) {
+            let checkpoints = load.filterCheckpoints;
+            if (prefetched && prefetched.load === load && prefetched.token === native.token &&
+                prefetched.epoch === native.epoch &&
+                prefetched.outputRevision === outputRevision &&
+                prefetched.witness === segment.witness &&
+                prefetched.planDigest === load.filterPlanDigest) {
+              checkpoints = prefetched.checkpoints;
               load.filterCheckpoints = checkpoints;
-              cpInfo = prepareFilterCheckpoint(segment, load.pcmPolicy, checkpoints, load.filterPlanDigest, positionNs);
             }
+            let cpInfo = null;
+            let cpThrown = null;
+            try {
+              cpInfo = prepareFilterCheckpoint(segment, load.pcmPolicy, checkpoints, load.filterPlanDigest, positionNs, load.output);
+            } catch (err) {
+              if (err?.code === 'PCM_SEEK_REOPEN_REQUIRED') cpThrown = err;
+              else throw err;
+            }
+            if (!cpInfo) {
+              // Cross-rate active filtered seek cannot succeed in-place (resampler has no checkpoint),
+              // so stop + verify OS release and establish a real pausedHold bound to positionNs before exposing recoveryOptions.
+              if (load.pcmPolicy.rate?.quality != null) {
+                const host = connection, before = native;
+                disableAuto();
+                abLoop.invalidate({reason: 'seek-reopen', keepBookmarkFreeze: true});
+                let held = null;
+                try {
+                  await stopNative(host, 'stop');
+                  context.check();
+                  if (!closed && status === 'ready' && connection === host && current === load &&
+                      native.token === load.token && !load.eventEpoch &&
+                      releaseEvidence?.command === 'stop') {
+                    const baseHold = releasedClock(load, before.token === native.token ? before : native);
+                    const candidateHold = {
+                      ...baseHold,
+                      positionNs,
+                      holdGeneration: ++holdGenerationCounter,
+                      releaseEvidence
+                    };
+                    pausedHold = candidateHold;
+                    boundaryHealth.record({
+                      kind: 'seek-hold-release',
+                      fromToken: load.token ?? null,
+                      toToken: null,
+                      fromEpoch: before.epoch,
+                      toEpoch: native.epoch,
+                      releaseEvidence: releaseEvidence?.kind ?? null
+                    });
+                    await saveBookmark('pause');
+                    if (context.signal?.aborted) {
+                      if (pausedHold === candidateHold) pausedHold = null;
+                      context.check();
+                    }
+                    if (pausedHold === candidateHold && current === load && connection === host) {
+                      held = candidateHold;
+                      publish();
+                    }
+                  }
+                } catch (stopErr) {
+                  if (!releaseEvidence && stopErr?.code !== 'STILL_CANCELLED') host.fault(stopErr);
+                  throw stopErr;
+                }
+                context.check();
+                const err = errorWith(
+                  'PCM_SEEK_REOPEN_REQUIRED',
+                  cpThrown?.message || '跨采样率滤波链路无法直接跳转，已暂停并释放输出，请选择恢复方式。'
+                );
+                if (held) {
+                  const opts = buildPausedRecoveryOptions({
+                    pcmPolicy: load.pcmPolicy,
+                    supportedRates: supportedRatesFor(load.output),
+                    reason: 'cross-rate',
+                    albumLoudnessBypassed: audioPreferences.pcm.loudness.mode === 'album'
+                  });
+                  throw Object.assign(err, {recoveryOptions: opts, holdGeneration: held.holdGeneration});
+                }
+                throw err;
+              }
+              throw cpThrown || errorWith('PCM_SEEK_REOPEN_REQUIRED', '缺少可核验的滤波检查点，无法直接跳转。');
+            }
+            await openNative(connection, load.output, reopenTarget, segment, null, [], context, load.pcmPolicy, paused, cpInfo.cpStartNs, undefined, {
+              filterCheckpoints: checkpoints, pcmCheckpoint: cpInfo.pcmCheckpoint,
+              deemphasisIgnoredReason: load.deemphasisIgnoredReason ?? null,
+              peqActive: load.peqActive ?? null,
+              filterPolicyOverride: load.filterPolicyOverride ?? null
+            });
+            abLoop.afterLinearSeek();
+            return snapshot();
           }
-          if (!cpInfo) {
-            throw errorWith('PCM_SEEK_REOPEN_REQUIRED', '缺少可核验的滤波检查点，无法安全定位。');
-          }
-          await openNative(connection, load.output, reopenTarget, segment, null, [], context, load.pcmPolicy, paused, cpInfo.cpStartNs, undefined, {
-            filterCheckpoints: checkpoints, pcmCheckpoint: cpInfo.pcmCheckpoint,
-            deemphasisIgnoredReason: load.deemphasisIgnoredReason ?? null,
-            peqActive: load.peqActive ?? null,
-            filterPolicyOverride: load.filterPolicyOverride ?? null
-          });
+          await openNative(connection, load.output, reopenTarget, segment, null, [], context, load.pcmPolicy, paused, positionNs, undefined,
+            load.deemphasisIgnoredReason || load.filterPolicyOverride
+              ? {deemphasisIgnoredReason: load.deemphasisIgnoredReason ?? null, filterPolicyOverride: load.filterPolicyOverride ?? null}
+              : null);
           abLoop.afterLinearSeek();
           return snapshot();
         }
-        await openNative(connection, load.output, reopenTarget, segment, null, [], context, load.pcmPolicy, paused, positionNs, undefined,
-          load.deemphasisIgnoredReason || load.filterPolicyOverride
-            ? {deemphasisIgnoredReason: load.deemphasisIgnoredReason ?? null, filterPolicyOverride: load.filterPolicyOverride ?? null}
-            : null);
+        const seekResult = await controlNative('seek', supportsContinuations() ? [positionNs, current.token] : [positionNs], context, native.state);
         abLoop.afterLinearSeek();
-        return snapshot();
-      }
-      const seekResult = await controlNative('seek', supportsContinuations() ? [positionNs, current.token] : [positionNs], context, native.state);
-      abLoop.afterLinearSeek();
-      publish();
-      return seekResult;
-    }), true);},
+        publish();
+        return seekResult;
+      });
+    }, true);},
     outputRevision: () => outputRevision,
     setVolume(input, external) {
       const {volume: value, outputRevision: revision = outputRevision} = typeof input === 'number' ? {volume: input} : input || {};
@@ -2658,18 +3198,106 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
     async peqList() {
       await peqPresets.load();
       const output = selectedDevice() || selection;
-      const wasapi = output?.mode === 'wasapi-exclusive' && typeof output?.id === 'string' && output.id.startsWith('wasapi:');
+      const wasapi = supportsPcmProcessing(output);
       return peqPresets.list({deviceId: output?.id ?? null, wasapi, featureEnabled: peqEnabled});
     },
-    async peqSave(payload = {}) {
+    async peqSave(payload = {}, external) {
       await peqPresets.load();
-      if (payload.action === 'save-preset') return peqPresets.savePreset(payload.preset || payload);
-      if (payload.action === 'delete-preset') return peqPresets.deletePreset(payload.presetId);
+      const markPausedHoldFilterChanged = () => {
+        if (!pausedHold) return false;
+        pausedHold = {...pausedHold, allowFilterChange: true};
+        return true;
+      };
+      if (payload.action === 'save-preset') {
+        const saved = await peqPresets.savePreset(payload.preset || payload);
+        if (markPausedHoldFilterChanged()) publish();
+        return saved;
+      }
+      if (payload.action === 'delete-preset') {
+        const saved = await peqPresets.deletePreset(payload.presetId);
+        if (markPausedHoldFilterChanged()) publish();
+        return saved;
+      }
       if (payload.action === 'bind-device') {
+        if (payload.applyNow !== undefined && typeof payload.applyNow !== 'boolean') {
+          throw Object.assign(new Error('applyNow 参数必须为布尔值。'), {code: 'ERR_PEQ_INVALID'});
+        }
         const output = selectedDevice() || selection;
         if (payload.deviceId && output?.id && payload.deviceId !== output.id)
           throw Object.assign(new Error('所选设备已改变，请刷新后重试。'), {code: 'ERR_PEQ_INVALID'});
-        return peqPresets.bindDevice(payload);
+        const saved = await peqPresets.bindDevice(payload);
+        const holdUpdated = markPausedHoldFilterChanged();
+        if (payload.applyNow !== true) {
+          if (holdUpdated) publish();
+          return saved;
+        }
+        if (external?.abxBlocked === true || (typeof abxActive === 'function' && abxActive() === true)) {
+          if (holdUpdated) publish();
+          return {...saved, applied: false, reason: 'abx-active'};
+        }
+        if (controlsUncertain() || !activeState(playbackState()) || !current) {
+          if (holdUpdated) publish();
+          return {...saved, applied: false, reason: 'not-playing'};
+        }
+        if (!supportsPcmProcessing(current.output)) {
+          if (holdUpdated) publish();
+          return {...saved, applied: false, reason: 'not-wasapi'};
+        }
+        if (current.dsd || native.dsdTransport) {
+          if (holdUpdated) publish();
+          return {...saved, applied: false, reason: 'dsd-bypassed'};
+        }
+        if (payload.deviceId && current.output?.id !== payload.deviceId) {
+          if (holdUpdated) publish();
+          return {...saved, applied: false, reason: 'device-mismatch'};
+        }
+        if (pausedHold) {
+          publish();
+          return {...saved, applied: false, reason: 'paused-next-resume'};
+        }
+        const activeLoad = current;
+        try {
+          let reopenReason = 'reopened-from-start';
+          await act(external, async context => {
+            let clock, reopenLoad;
+            await write(context, async () => {
+              if (!activeState(native.state) || current !== activeLoad) throw CONTEXT_CHANGED();
+              const before = native;
+              abLoop.invalidate({reason: 'peq-apply', keepBookmarkFreeze: true});
+              await proveReleased(context);
+              context.check();
+              if (!current || current.token !== native.token || current.eventEpoch) throw CONTEXT_CHANGED();
+              reopenLoad = current;
+              clock = releasedClock(reopenLoad, before.token === native.token ? before : native);
+            });
+            const target = {entry: reopenLoad.entry, playlist: reopenLoad.playlist, index: reopenLoad.index, removed: reopenLoad.removed};
+            const syntheticHold = {
+              ...clock,
+              holdGeneration: ++holdGenerationCounter,
+              releaseEvidence
+            };
+            try {
+              const res = await start(target, context, undefined, {
+                hold: syntheticHold,
+                allowFilterChange: true,
+                filterPolicyOverride: reopenLoad.filterPolicyOverride ?? null
+              });
+              reopenReason = 'reopened-at-position';
+              return res;
+            } catch (posErr) {
+              if (posErr?.code !== 'PCM_SEEK_REOPEN_REQUIRED') throw posErr;
+              return start(target, context, undefined, {
+                filterPolicyOverride: reopenLoad.filterPolicyOverride ?? null
+              });
+            }
+          }, true);
+          return {...saved, applied: true, reason: reopenReason};
+        } catch (error) {
+          if (error?.code === 'STILL_CANCELLED') {
+            return {...saved, applied: false, stopped: !activeState(playbackState()), reason: 'STILL_CANCELLED', applyError: error.message || null};
+          }
+          return {...saved, applied: false, stopped: true, reason: error?.code || 'reopen-failed', applyError: error?.message || null};
+        }
       }
       throw Object.assign(new Error('PEQ 保存动作无效。'), {code: 'ERR_PEQ_INVALID'});
     },
@@ -2679,6 +3307,7 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
       return write(context, async () => {
         if (deemphasisPolicy !== undefined) {
           await audioPreferences.setDeemphasisPolicy(deemphasisPolicy, context.check);
+          if (pausedHold) pausedHold = {...pausedHold, allowFilterChange: true};
           publish(); return outputSnapshot();
         }
         if (volumeLimit !== undefined) return changeLimit(volumeLimit, context);
@@ -2769,14 +3398,22 @@ function createGStreamerService({dataDir, executable, runtimeEnvironment, resolv
         ...(loudnessSource ? {loudnessSource} : {}),
         ...(crossBoundaryPeakVerified !== undefined ? {crossBoundaryPeakVerified} : {}),
         outputHealth: state.outputHealth,
+        boundaryHealth: boundaryHealth.list(),
         abLoop: state.abLoop,
         pcmProcessing: state.pcmProcessing, pcmPolicy: state.pcmPolicy, dsdTransport: state.dsdTransport,
+        pcmPreferences: audioPreferences.pcm,
+        recoveryOptions: state.recoveryOptions,
+        holdGeneration: state.holdGeneration,
+        checkpointBudgetReason: state.checkpointBudgetReason,
         ...publicFilterState(),
         position: state.position, duration: state.duration, state: state.state, released: !!releaseEvidence,
         releaseEvidence: releaseEvidence && {...releaseEvidence}, capabilities: capabilities(), actualDacRate: null,
         measured: {exclusive: null, sampleRate: hardware?.sampleRate ?? null, bitsPerSample: hardware?.bitsPerSample ?? null, channels: hardware?.channels ?? null},
         unknowns: ['DAC 实际接收的采样率、位深与声道数未独立测量。'], error: state.error};
     },
+    isExclusiveActive: () => hasActiveExclusive(),
+    isExclusiveSelected: () => Boolean(selectedDevice() && selectedDevice().mode !== 'default'),
+    boundaryHealthList: () => boundaryHealth.list(),
     close() {
       if (closing) return closing;
       const preQuitSample = captureBookmark(), held = Boolean(pausedHold);

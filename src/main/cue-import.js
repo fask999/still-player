@@ -133,7 +133,12 @@ function cueTracks(parsed, resolveReference) {
     if (stopFrame !== undefined && stopFrame <= startFrame) throw invalid('CUE INDEX 01 must increase between tracks in the same audio file.');
     const track = parsed.tracks[index];
     nextStarts.set(key, track);
-    tracks.push({number, path: file, startNs: frameTime(startFrame), stopNs: stopFrame === undefined ? -1 : frameTime(stopFrame), metadata,
+    const pregapFrames = Number.isInteger(track.pregapFrame) && track.pregapFrame >= 0 && track.pregapFrame < startFrame
+      ? startFrame - track.pregapFrame
+      : null;
+    tracks.push({number, path: file, startNs: frameTime(startFrame), stopNs: stopFrame === undefined ? -1 : frameTime(stopFrame),
+      startFrame, stopFrame: stopFrame === undefined ? null : stopFrame, metadata,
+      ...(pregapFrames !== null ? {pregapFrame: track.pregapFrame, pregapFrames} : {}),
       preEmphasis: track.preEmphasis, preEmphasisBoundaryAmbiguous: Boolean(next && mixedPregap(track, next)),
       ...(track.flagsWarning ? {flagsWarning: track.flagsWarning} : {})});
   }

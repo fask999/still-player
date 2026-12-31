@@ -383,6 +383,7 @@
     let compareMaxOffsetFrames = DEFAULT_COMPARE_MAX_OFFSET;
     let compareOffsetError = '';
     let includeStft = false;
+    let includeEvents = false;
     const expiredReportRefs = new Set();
     const reportFeedback = new Map();
     let activeCharts = [];
@@ -456,10 +457,21 @@
     }
 
     function redrawActiveCharts() {
-      if (!mounted || activeTab !== 'analyzer' || analysisBusy) return;
+      if (!mounted || (activeTab !== 'analyzer' && activeTab !== 'compare') || analysisBusy) return;
       activeCharts = activeCharts.filter(entry => entry.canvas && entry.canvas.isConnected !== false);
       if (!activeCharts.length) return;
       for (const entry of activeCharts) entry.redraw();
+    }
+
+    function scheduleChartRedraw() {
+      if (!activeCharts.length) return;
+      cancelPendingChartFrame();
+      const paintAll = () => {
+        pendingChartFrame = null;
+        redrawActiveCharts();
+      };
+      if (typeof requestAnimationFrame === 'function') pendingChartFrame = requestAnimationFrame(paintAll);
+      else paintAll();
     }
 
     function watchDpr() {
@@ -882,7 +894,7 @@
       const currentRoot = host();
       const slotSelector = slotKind === 'track' || slotKind === 'album'
         ? `[data-history-slot="${slotKind}"]`
-        : '[data-result-slot="active"]';
+        : (slotKind === 'compare' ? '[data-result-slot="compare"]' : '[data-result-slot="active"]');
       const slotEl = currentRoot?.querySelector?.(slotSelector) || null;
       const actionsEl = slotEl?.querySelector?.('[data-report-actions="true"]') || null;
       const matchesCurrentRef = actionsEl?.dataset?.measurementRef === measurementRef;
@@ -1086,6 +1098,7 @@
         if (!selectedTrackId) { notify('请选择曲目'); return; }
         const req = {source: {kind: 'track', id: selectedTrackId}};
         if (includeStft && isStftSupported()) req.includeStft = true;
+        if (includeEvents) req.includeEvents = true;
         void runAnalysis('hifi:analyze', req, 'analyzer');
       });
       const analyzeAlbumBtn = button('测专辑', 'button', () => {
@@ -1099,6 +1112,7 @@
         if (file) {
           const req = {source: {kind: file.kind, id: file.id}};
           if (includeStft && isStftSupported()) req.includeStft = true;
+          if (includeEvents) req.includeEvents = true;
           void runAnalysis('hifi:analyze', req, 'analyzer');
         }
       }, 'folder');
@@ -1127,7 +1141,15 @@
         includeStft = Boolean(stftAllowed && stftCheck.checked);
       });
       stftLabel.append(stftCheck, node('span', '', '包含 STFT 频谱图'));
-      stftRow.append(stftLabel, node('span', 'dialog-note', stftAllowed ? '仅实时单曲分析按需生成，与历史只读模式互斥；专辑分析不包含频谱图。' : '当前模式已禁用 STFT 频谱图，常规响度与动态分析仍可用。'));
+      const eventsLabel = node('label', 'switch-row');
+      const eventsCheck = node('input');
+      eventsCheck.type = 'checkbox';
+      eventsCheck.checked = Boolean(includeEvents);
+      eventsCheck.disabled = analysisBusy;
+      eventsCheck.setAttribute('aria-label', '记录源 PCM 异常时间点');
+      eventsCheck.addEventListener('change', () => { includeEvents = Boolean(eventsCheck.checked); });
+      eventsLabel.append(eventsCheck, node('span', '', '记录源 PCM 异常时间点（≤128 项）'));
+      stftRow.append(stftLabel, eventsLabel, node('span', 'dialog-note', stftAllowed ? '仅实时源率单曲分析按需生成，与历史只读模式互斥。' : '当前模式已禁用 STFT，常规分析与异常时间定位仍可用。'));
       card.append(stftRow);
 
       if (analysisBusy) {
@@ -1144,6 +1166,58 @@
           activeBox.append(measurementMeters(row));
           appendObjectiveMetrics(activeBox, row, Boolean(row.historical));
           appendReportActions(activeBox, row, 'active');
+
+          if (row.events && typeof row.events === 'object' && Array.isArray(row.events.items)) {
+            const evBox = node('details', 'diagnostics');
+            evBox.dataset.pcmEvents = 'true';
+            evBox.append(node('summary', '', `源 PCM 客观事件定位（保留 ${row.events.retained ?? row.events.items.length} / 总计 ${row.events.total ?? row.events.items.length}${row.events.truncated ? '，已截断' : ''}）`));
+            if (row.events.disclaimer) evBox.append(node('p', 'dialog-note', row.events.disclaimer));
+            if (!row.events.items.length) {
+              evBox.append(node('p', 'dialog-note', '未检测到连续满幅、浮点超满幅或 8x 采样间超峰事件。'));
+            } else {
+              const kindLabels = {
+                'full-scale-run': '连续满幅段',
+                'over-full-scale': '浮点超满幅',
+                'intersample-over': '8x 采样间超峰估计'
+              };
+              const list = node('div', 'menu-list');
+              list.style.maxHeight = '240px';
+              list.style.overflowY = 'auto';
+              const analyzedTrackId = activeResultScope?.kind === 'track' ? activeResultScope.trackId : null;
+              const canJump = Boolean(
+                !isAbxLocked() &&
+                analyzedTrackId &&
+                analyzedTrackId === selectedTrackId &&
+                app.state.player?.source === 'local' &&
+                app.state.player?.currentTrackId === analyzedTrackId
+              );
+              for (const ev of row.events.items) {
+                const rowEl = node('div', 'dialog-row');
+                rowEl.style.justifyContent = 'space-between';
+                const mm = Math.floor(ev.timeSec / 60);
+                const ss = (ev.timeSec % 60).toFixed(3).padStart(6, '0');
+                const edgeTag = ev.edgeAffected ? ' · 边界 FIR 补零区' : '';
+                const dbText = Number.isFinite(ev.peakDb) ? `${ev.peakDb >= 0 ? '+' : ''}${ev.peakDb.toFixed(2)} dB` : '';
+                rowEl.append(node('span', 'dialog-note', `${mm}:${ss} · 声道 ${ev.channel + 1} · ${kindLabels[ev.kind] || ev.kind} · ${dbText} (${ev.sampleCount} 样本)${edgeTag}`));
+                if (canJump) {
+                  const targetSec = Math.max(0, ev.timeSec - 2);
+                  rowEl.append(button('跳至前 2 秒复查', 'button subtle', async () => {
+                    const p = app.state.player;
+                    if (isAbxLocked() || activeResultScope?.kind !== 'track' || activeResultScope.trackId !== analyzedTrackId ||
+                        p?.source !== 'local' || p?.currentTrackId !== analyzedTrackId) {
+                      notify('当前播放曲目已切换或测量结果不属于当前曲目，请先播放该曲目再定位复查。');
+                      return;
+                    }
+                    const res = await app.seekPlayer?.(targetSec, p);
+                    if (res) app.updatePlayer?.(res);
+                  }));
+                }
+                list.append(rowEl);
+              }
+              evBox.append(list);
+            }
+            activeBox.append(evBox);
+          }
 
           if (Array.isArray(row.spectrum?.bands) && row.spectrum.bands.length) {
             const canvas = document.createElement('canvas');
@@ -1163,14 +1237,7 @@
             activeBox.append(stftCanvas, summary);
             activeCharts.push({canvas: stftCanvas, redraw: makeStftRedraw(stftCanvas, row.stft)});
           }
-          if (activeCharts.length) {
-            const paintAll = () => {
-              pendingChartFrame = null;
-              redrawActiveCharts();
-            };
-            if (typeof requestAnimationFrame === 'function') pendingChartFrame = requestAnimationFrame(paintAll);
-            else paintAll();
-          }
+          if (activeCharts.length) scheduleChartRedraw();
           appendTrackMeasurements(activeBox, row.tracks);
           card.append(activeBox);
         }
@@ -1251,6 +1318,7 @@
       container.append(pair);
 
       const resultCard = node('div', 'lab-card');
+      resultCard.dataset.resultSlot = 'compare';
       const offsetRow = node('div', 'dialog-row');
       offsetRow.style.flexWrap = 'wrap';
       const offsetInput = node('input');
@@ -1331,6 +1399,61 @@
             buildMeter('Peak / RMS', Number.isFinite(peak) && Number.isFinite(rms) ? `${peak.toExponential(2)} / ${rms.toExponential(2)}` : '—', NaN)
           );
           resultCard.append(meters);
+          if (row.measurementRef) appendReportActions(resultCard, row, 'compare');
+          if (row.diffTimeline && Array.isArray(row.diffTimeline.buckets) && row.diffTimeline.buckets.length) {
+            const tl = row.diffTimeline;
+            const tlCanvas = document.createElement('canvas');
+            tlCanvas.className = 'lab-chart-canvas';
+            tlCanvas.dataset.chart = 'diff-timeline';
+            tlCanvas.setAttribute('aria-label', '对齐区间差异时间线');
+            tlCanvas.style.cursor = 'pointer';
+            tlCanvas.title = '点击时间桶仅填入 ABX 候选区间（启动 ABX 仍会重新独立对齐与等响预检）';
+            const drawTimeline = () => {
+              const rect = tlCanvas.getBoundingClientRect?.();
+              const cssW = Number(rect?.width) || tlCanvas.clientWidth || 560;
+              const cssH = Number(rect?.height) || tlCanvas.clientHeight || 120;
+              const dpr = Math.max(1, Math.min(3, Number(window.devicePixelRatio) || 1));
+              tlCanvas.width = Math.round(cssW * dpr);
+              tlCanvas.height = Math.round(cssH * dpr);
+              const ctx = tlCanvas.getContext?.('2d');
+              if (!ctx) return;
+              const palette = readChartPalette();
+              ctx.save();
+              ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+              ctx.fillStyle = palette.surfaceCanvas;
+              ctx.fillRect(0, 0, cssW, cssH);
+              const maxPeak = Math.max(1e-9, ...tl.buckets.map(b => Number(b.peakDifference) || 0));
+              const padX = 8, padY = 12, plotW = Math.max(20, cssW - padX * 2), plotH = Math.max(20, cssH - padY * 2);
+              const stepW = plotW / tl.buckets.length;
+              ctx.fillStyle = palette.accent;
+              tl.buckets.forEach((b, i) => {
+                const diffFrac = b.frameCount > 0 ? (b.differingFrames / b.frameCount) : 0;
+                const peakFrac = (Number(b.peakDifference) || 0) / maxPeak;
+                const h = Math.max(diffFrac > 0 ? 2 : 0, Math.max(diffFrac, peakFrac) * plotH);
+                if (h > 0) ctx.fillRect(padX + i * stepW, padY + plotH - h, Math.max(1, stepW * 0.9), h);
+              });
+              ctx.restore();
+            };
+            tlCanvas.addEventListener('click', event => {
+              const rect = tlCanvas.getBoundingClientRect?.();
+              if (!rect || !(rect.width > 0) || !tl.sampleRate) return;
+              const idx = Math.max(0, Math.min(tl.buckets.length - 1, Math.floor(((event.clientX - rect.left) / rect.width) * tl.buckets.length)));
+              const bucket = tl.buckets[idx];
+              if (!bucket) return;
+              const startSec = Math.max(0, Math.floor((bucket.startFrameA / tl.sampleRate) * 10) / 10);
+              const endSec = Math.min(startSec + MAX_ABX_SECONDS, Math.max(startSec + MIN_ABX_SECONDS, Math.ceil(((bucket.startFrameA + bucket.frameCount) / tl.sampleRate) * 10) / 10));
+              abxStartSec = startSec;
+              abxEndSec = endSec;
+              notify(`已将候选对比选段填入 ABX（${startSec.toFixed(1)}s – ${endSec.toFixed(1)}s，开始盲测前将重新独立对齐预检）。`);
+            });
+            resultCard.append(
+              node('p', 'dialog-note', `对齐重叠差异时间线（共 ${tl.bucketCount} 桶 / 采样率 ${tl.sampleRate} Hz，点击仅预填 ABX 候选区间，不跳过独立预检）：`),
+              tlCanvas
+            );
+            activeCharts.push({canvas: tlCanvas, redraw: drawTimeline});
+            scheduleChartRedraw();
+            syncChartObservers();
+          }
         }
       }
       container.append(resultCard);
@@ -1780,6 +1903,76 @@
       container.append(bench);
     }
 
+    let batchState = null;
+    let batchPollTimer = null;
+    let batchStripHost = null;
+    function stopBatchPolling() {
+      if (batchPollTimer !== null) {
+        clearTimeout(batchPollTimer);
+        batchPollTimer = null;
+      }
+    }
+    function scheduleBatchPoll(delayMs = 1000) {
+      stopBatchPolling();
+      if (batchState && (batchState.status === 'running' || batchState.status === 'yielded')) {
+        batchPollTimer = setTimeout(() => { batchPollTimer = null; void refreshBatchState(); }, delayMs);
+      }
+    }
+    async function refreshBatchState() {
+      if (!mounted || app.state.capabilities?.persistUIState === false) { stopBatchPolling(); return; }
+      const gen = mountGeneration;
+      const next = await invoke('hifi:batchState', {}, {quiet: true});
+      if (!mounted || gen !== mountGeneration) return;
+      if (next && typeof next === 'object') {
+        const normalized = typeof next.status === 'string' && next.status !== 'idle' ? next : null;
+        const prevSig = JSON.stringify(batchState);
+        batchState = normalized;
+        if (JSON.stringify(batchState) !== prevSig && !isAbxLocked()) updateBatchStrip();
+      }
+      scheduleBatchPoll(1000);
+    }
+    function updateBatchStrip() {
+      if (!batchStripHost || !batchStripHost.isConnected) return;
+      batchStripHost.replaceChildren();
+      if (!mounted || isAbxLocked() || !batchState || batchState.status === 'idle') return;
+      const strip = node('div', 'lab-batch-strip');
+      strip.style.display = 'flex';
+      strip.style.alignItems = 'center';
+      strip.style.justifyContent = 'space-between';
+      strip.style.gap = '12px';
+      strip.style.margin = '0 0 12px 0';
+      strip.style.padding = '8px 12px';
+      strip.style.borderRadius = '8px';
+      strip.style.border = '1px solid var(--line-subtle, rgba(255,255,255,0.12))';
+      const stLabels = {running: '后台批量分析中', yielded: '后台批量已让路', completed: '后台批量已完成', cancelled: '后台批量已取消', failed: '后台批量已中止'};
+      const yrLabels = {'exclusive-playback': '独占播放中', 'abx-active': 'ABX 盲听中', 'restricted-mode': '只读受限模式', shutdown: '正在退出'};
+      const yieldPart = batchState.yieldReason ? `（${yrLabels[batchState.yieldReason] || batchState.yieldReason}）` : '';
+      const text = `${stLabels[batchState.status] || batchState.status}${yieldPart}：已保存 ${batchState.completed ?? 0} / 总计 ${batchState.total ?? 0} · 跳过 ${batchState.skipped ?? 0} · 失败 ${batchState.failed ?? 0} · 剩余 ${batchState.remaining ?? 0}`;
+      strip.append(node('span', 'dialog-note', text));
+      const batchCancelAllowed = app.state.capabilities?.persistUIState === true &&
+        app.state.library?.status?.readOnly !== true &&
+        app.state.library?.status?.recovered !== true &&
+        app.state.player?.readOnly !== true;
+      if ((batchState.status === 'running' || batchState.status === 'yielded') && batchCancelAllowed) {
+        const jobId = batchState.jobId;
+        strip.append(button('取消批量', 'button subtle', async () => {
+          const gen = mountGeneration;
+          const res = await invoke('hifi:batchCancel', jobId ? {jobId} : {});
+          if (!mounted || gen !== mountGeneration) return;
+          if (res?.state) {
+            batchState = typeof res.state.status === 'string' && res.state.status !== 'idle' ? res.state : null;
+            updateBatchStrip();
+            if (!batchState || (batchState.status !== 'running' && batchState.status !== 'yielded')) {
+              stopBatchPolling();
+            } else {
+              scheduleBatchPoll(250);
+            }
+          }
+        }));
+      }
+      batchStripHost.append(strip);
+    }
+
     function render() {
       const root = host();
       if (!root || !mounted) return;
@@ -1810,6 +2003,9 @@
       }
       header.append(titleBox, tabs);
       root.append(header);
+      batchStripHost = node('div', 'lab-batch-strip-host');
+      root.append(batchStripHost);
+      if (!locked) updateBatchStrip();
 
       invalidateChangedHistory(historyKeys(selectedTrackId));
       invalidateStaleLibraryAnalysis();
@@ -1836,11 +2032,13 @@
       render();
       void refreshOutputs();
       void syncAbxState();
+      void refreshBatchState();
     }
 
     function unmount() {
       mounted = false;
       mountGeneration++;
+      stopBatchPolling();
       const hadInFlightAnalysis = analysisBusy;
       analysisRevision++;
       analysisBusy = false;
@@ -1881,12 +2079,13 @@
       if (selectedTrackId !== prev) resetHistoryState();
       invalidateStaleLibraryAnalysis({cancelRemote: !mounted});
       activeTab = 'analyzer';
+      const buildReq = () => ({source: {kind: 'track', id: track.id}, ...(includeEvents ? {includeEvents: true} : {})});
       if (mounted) {
         render();
-        void runAnalysis('hifi:analyze', {source: {kind: 'track', id: track.id}}, 'analyzer');
+        void runAnalysis('hifi:analyze', buildReq(), 'analyzer');
       } else {
         setTimeout(() => {
-          if (mounted && selectedTrackId === track.id) void runAnalysis('hifi:analyze', {source: {kind: 'track', id: track.id}}, 'analyzer');
+          if (mounted && selectedTrackId === track.id) void runAnalysis('hifi:analyze', buildReq(), 'analyzer');
         }, 0);
       }
     }

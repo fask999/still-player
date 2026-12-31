@@ -5,16 +5,16 @@ const channels = new Set([
   'app:safeOwnedExitStatus', 'app:safeOwnedExit',
   'desktop:status', 'desktop:sleepTimer:set', 'desktop:sleepTimer:cancel',
   'source:status', 'backend:retry',
-  'library:list', 'library:quality', 'library:requestCovers', 'library:import', 'library:refresh', 'library:remove', 'library:reveal',
+  'library:list', 'library:quality', 'library:continuityPreview', 'library:requestCovers', 'library:import', 'library:refresh', 'library:remove', 'library:reveal',
   'library:watchStatus', 'library:relocatePreview', 'library:relocateApply', 'edition:listOverrides', 'edition:updateOverride', 'library:setPreEmphasisOverride',
   'journal:list', 'journal:save', 'journal:delete', 'journal:export',
   'playlist:importM3U8', 'playlist:exportM3U8', 'playlist:create', 'playlist:rename', 'playlist:delete', 'playlist:addTracks', 'playlist:removeItem', 'playlist:moveItem',
-  'player:resumeBookmark', 'player:endLatch', 'player:abLoop',
+  'player:resumeBookmark', 'player:endLatch', 'player:abLoop', 'player:recoverPaused',
   'player:state', 'player:context', 'player:spectrum', 'player:play', 'player:toggle', 'player:pause', 'player:stop', 'player:next', 'player:previous', 'player:seek', 'player:volume', 'player:order',
   'queue:list', 'queue:add', 'queue:remove', 'queue:clear', 'audio:outputs', 'audio:select', 'audio:details', 'audio:precisionPolicy',
   'audio:preferences', 'audio:peqList', 'audio:peqSave', 'audio:peqImportFile',
   'hifi:choose', 'hifi:analyze', 'hifi:album', 'hifi:compare', 'hifi:cancelAnalysis', 'hifi:exportReport',
-  'hifi:getWaveform', 'hifi:cancelWaveform',
+  'hifi:getWaveform', 'hifi:cancelWaveform', 'hifi:batchStart', 'hifi:batchState', 'hifi:batchCancel',
   'hifi:abxState', 'hifi:abxStart', 'hifi:abxPreview', 'hifi:abxAnswer', 'hifi:abxPause', 'hifi:abxFinish', 'hifi:abxCancel',
   'settings:get', 'settings:update', 'lyrics:resolve', 'lyrics:search', 'lyrics:preview', 'lyrics:bind', 'lyrics:import', 'lyrics:offset', 'lyrics:unbind'
 ]);
@@ -33,6 +33,26 @@ function unwrapIpcResponse(response) {
               ...(typeof item.detail === 'string' ? {detail: item.detail} : {})
             }))
           : [],
+        ...(Number.isSafeInteger(response.generation) && response.generation >= 0
+          ? {generation: response.generation}
+          : {})
+      };
+    }
+    if (response?.code === 'PCM_SEEK_REOPEN_REQUIRED' && Array.isArray(response?.recoveryOptions) && response.recoveryOptions.length) {
+      return {
+        ok: false,
+        code: response.code,
+        error: response.error || 'Application command failed',
+        recoveryOptions: response.recoveryOptions
+          .filter(item => item && typeof item.id === 'string' && typeof item.label === 'string')
+          .map(item => ({
+            id: item.id,
+            label: item.label,
+            ...(typeof item.detail === 'string' ? {detail: item.detail} : {})
+          })),
+        ...(Number.isSafeInteger(response.holdGeneration) && response.holdGeneration >= 1
+          ? {holdGeneration: response.holdGeneration}
+          : {}),
         ...(Number.isSafeInteger(response.generation) && response.generation >= 0
           ? {generation: response.generation}
           : {})

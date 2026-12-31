@@ -1189,3 +1189,156 @@ for (const choice of [
     assert.equal(ipcCalls.filter(([ch]) => ch === 'audio:preferences' || ch === 'settings:update').length, 0);
   });
 }
+
+test('F-10: signal drawer boundary health avoids 600ms IPC flood, prevents toggle double-fire, and resets open flags on close', async t => {
+  const track = makeTrack('t1');
+  const activePlayer = makeExclusivePlayer(track, {position: 10, revision: 1});
+  const boundaryRows = [
+    {seq: 1, kind: 'pause-release', reusedOutput: false, observationState: 'observed', healthDelta: {submittedFrames: 1024, unexpectedZeroFillFrames: 0, xrunCount: 0, driverTimeouts: 0}, releaseEvidence: 'native-output-released'}
+  ];
+  const {doc, runtime, ipcCalls, MiniEvent} = await bootRenderer(t, {
+    tracks: [track],
+    player: activePlayer,
+    ipcOverrides: {
+      'audio:details': () => ({boundaryHealth: boundaryRows})
+    }
+  });
+
+  runtime.drawer.open('signal');
+  await flush(10);
+  assert.equal(ipcCalls.filter(([ch]) => ch === 'audio:details').length, 0, 'closed boundary health details should not fetch audio:details');
+
+  const bh = doc.querySelector('details[data-boundary-health="true"]');
+  assert.ok(bh);
+  bh.open = true;
+  bh.dispatchEvent(new MiniEvent('toggle'));
+  await flush(10);
+  assert.equal(ipcCalls.filter(([ch]) => ch === 'audio:details').length, 1, 'opening boundary health should fetch audio:details exactly once');
+  assert.match(bh.textContent, /pause-release/);
+
+  // Simulate repeated 600ms playback position polls (same track, occurrence, state, outputRevision, generation)
+  for (let sec = 11; sec <= 15; sec++) {
+    runtime.app.updatePlayer({...activePlayer, position: sec, revision: sec});
+    const rebuilt = doc.querySelector('details[data-boundary-health="true"]');
+    rebuilt.dispatchEvent(new MiniEvent('toggle'));
+    await flush(6);
+  }
+  assert.equal(ipcCalls.filter(([ch]) => ch === 'audio:details').length, 1, '600ms position polls must reuse cached boundaryHealth without extra audio:details IPC');
+  assert.match(doc.querySelector('details[data-boundary-health="true"]').textContent, /pause-release/);
+
+  runtime.drawer.close();
+  runtime.drawer.open('signal');
+  await flush(10);
+  const afterReopen = doc.querySelector('details[data-boundary-health="true"]');
+  assert.equal(afterReopen.open, false, 'closing drawer must reset boundaryDetailsOpen');
+  assert.equal(ipcCalls.filter(([ch]) => ch === 'audio:details').length, 1, 'reopening drawer must not auto-fetch boundary health');
+});
+
+test('F-11: PEQ editor preserves unsaved draft on save failure, never coerces empty input to 0, and validates ranges before IPC', async t => {
+  const peqState = makePeqList();
+  const {$, doc, runtime, ipcCalls, MiniEvent} = await bootRenderer(t, {
+    peqList: peqState,
+    ipcOverrides: {
+      'audio:peqList': () => structuredClone(peqState),
+      'audio:peqSave': p => {
+        if (p.action === 'save-preset') {
+          throw Object.assign(new Error('模拟保存失败'), {code: 'ERR_PEQ_INVALID'});
+        }
+        return {ok: true, list: structuredClone(peqState)};
+      }
+    }
+  });
+
+  await runtime.features.showAudioSettings('audio');
+  await flush(10);
+
+  const peqSection = doc.querySelector('[data-peq-section="true"]');
+  assert.ok(peqSection);
+  const nameIn = $('peqPresetNameInput');
+  const preIn = $('peqPresetPreampInput');
+  nameIn.value = 'Unsaved Custom Name';
+  nameIn.dispatchEvent(new MiniEvent('input', {bubbles: true}));
+  preIn.value = '-4.5';
+  preIn.dispatchEvent(new MiniEvent('input', {bubbles: true}));
+
+  const table = peqSection.querySelector('table[data-peq-table="true"]');
+  const firstRowInputs = table.querySelectorAll('tbody tr')[0].querySelectorAll('input');
+  firstRowInputs[0].value = '';
+  firstRowInputs[0].dispatchEvent(new MiniEvent('input', {bubbles: true}));
+  const savesBeforeEmpty = ipcCalls.filter(([ch]) => ch === 'audio:peqSave').length;
+  findButton(peqSection, '保存预设').click();
+  await flush(8);
+  assert.equal(ipcCalls.filter(([ch]) => ch === 'audio:peqSave').length, savesBeforeEmpty, 'empty Fc input must fail client validation without calling audio:peqSave');
+
+  firstRowInputs[0].value = '250';
+  firstRowInputs[0].dispatchEvent(new MiniEvent('input', {bubbles: true}));
+  findButton(peqSection, '保存预设').click();
+  await flush(12);
+  assert.equal(ipcCalls.filter(([ch]) => ch === 'audio:peqSave').length, savesBeforeEmpty + 1);
+  assert.equal($('peqPresetNameInput').value, 'Unsaved Custom Name', 'unsaved preset name must survive failed save render');
+  assert.equal($('peqPresetPreampInput').value, '-4.5', 'unsaved preamp must survive failed save render');
+  const afterTable = doc.querySelector('[data-peq-section="true"] table[data-peq-table="true"]');
+  const afterFirstFc = afterTable.querySelectorAll('tbody tr')[0].querySelectorAll('input')[0].value;
+  assert.equal(afterFirstFc, '250', 'unsaved band Fc must survive failed save render');
+});
+
+test('F-12 & F-13: Hi-Fi Lab batch progress updates only the strip without full re-render and keeps polling after running cancel until cancelled', async t => {
+  const track = makeTrack('t1');
+  let batchSnapshot = {
+    jobId: 'job-1',
+    status: 'running',
+    total: 5,
+    completed: 1,
+    skipped: 0,
+    failed: 0,
+    remaining: 4,
+    yieldReason: null
+  };
+  let batchStateCalls = 0;
+  let cancelCalls = 0;
+  const {doc, runtime} = await bootRenderer(t, {
+    tracks: [track],
+    player: makeExclusivePlayer(track),
+    ipcOverrides: {
+      'hifi:batchState': () => {
+        batchStateCalls += 1;
+        return structuredClone(batchSnapshot);
+      },
+      'hifi:batchCancel': () => {
+        cancelCalls += 1;
+        return {cancelled: true, state: structuredClone(batchSnapshot)};
+      },
+      'hifi:history': () => null
+    }
+  });
+
+  const labHost = doc.getElementById('hifiLabView');
+  assert.ok(labHost);
+  runtime.app.setView('lab');
+  await flush(12);
+
+  const headerNodeBefore = labHost.querySelector('.lab-header');
+  assert.ok(headerNodeBefore);
+  assert.ok(labHost.querySelector('.lab-batch-strip'));
+  assert.match(labHost.querySelector('.lab-batch-strip').textContent, /已保存 1 \/ 总计 5/);
+
+  batchSnapshot = {...batchSnapshot, completed: 2, remaining: 3};
+  await new Promise(r => setTimeout(r, 1080));
+  await flush(10);
+  assert.equal(labHost.querySelector('.lab-header'), headerNodeBefore, 'F-13: batch progress poll must NOT destroy/rebuild lab header & DOM');
+  assert.match(labHost.querySelector('.lab-batch-strip').textContent, /已保存 2 \/ 总计 5/);
+
+  const cancelBtn = findButton(labHost, '取消批量');
+  assert.ok(cancelBtn);
+  const callsBeforeCancel = batchStateCalls;
+  cancelBtn.click();
+  await flush(10);
+  assert.equal(cancelCalls, 1);
+  batchSnapshot = {...batchSnapshot, status: 'cancelled'};
+  await new Promise(r => setTimeout(r, 320));
+  await flush(10);
+  assert.ok(batchStateCalls > callsBeforeCancel, 'F-12: cancel returning running must keep polling until terminal cancelled state');
+  assert.match(labHost.querySelector('.lab-batch-strip').textContent, /后台批量已取消/);
+  assert.equal(findButton(labHost, '取消批量'), undefined, 'cancel button must disappear once cancelled');
+  runtime.app.leaveLab();
+});

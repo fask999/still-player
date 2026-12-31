@@ -10,6 +10,7 @@ const MAX_IMPORT_LINES = 256;
 const MAX_LINE_BYTES = 512;
 const PREVIEW_TTL_MS = 5 * 60 * 1000;
 const FILTER_LINE = /^Filter\s+(\d+)\s*:\s*(ON|OFF)\s+(PK|LS|LSC|HS|HSC)\s+Fc\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*Hz\s+Gain\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*dB\s+Q\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*$/i;
+const SLOPE_SHELF_LINE = /^Filter\s+\d+\s*:\s*(?:ON|OFF)\s+(?:LS|LSC|HS|HSC)\b/i;
 const PREAMP_LINE = /^Preamp\s*:\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*dB\s*$/i;
 const REJECT_LINE = /^(Include|Device|Channel|Convolution|GraphicEQ)\s*:/i;
 const URL_OR_PATH = /(?:https?:\/\/|file:\/\/|[a-zA-Z]:[\\/]|\\\\|\/(?:usr|home|tmp|var|opt)\/)/i;
@@ -53,7 +54,12 @@ function parseAutoEqText(text, options = {}) {
       continue;
     }
     const filter = FILTER_LINE.exec(line);
-    if (!filter) throw importError('ERR_PEQ_IMPORT', 'AutoEQ 文本包含无法识别的行。');
+    if (!filter) {
+      if (SLOPE_SHELF_LINE.test(line)) {
+        throw importError('ERR_PEQ_IMPORT', '搁架滤波（LS/LSC/HS/HSC）必须使用显式 Q 值语法（不支持斜率 S 或 dB/oct 写法）。');
+      }
+      throw importError('ERR_PEQ_IMPORT', 'AutoEQ 文本包含无法识别的行。');
+    }
     const index = Number(filter[1]);
     if (!Number.isInteger(index) || index < 1) throw importError('ERR_PEQ_IMPORT', 'AutoEQ 滤波序号无效。');
     if (seen.has(index)) throw importError('ERR_PEQ_IMPORT', 'AutoEQ 文本包含重复的滤波序号。');

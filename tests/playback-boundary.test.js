@@ -27,7 +27,7 @@ test('album plans freeze only the contiguous edition run, by entry rather than d
   assert.equal(boundary.allows(rows[0], rows[1]), false);
   boundary.finish(true);
   assert.deepEqual(boundary.snapshot(null, 1), {mode: 'off', state: 'completed', playbackOccurrence: '2',
-    terminalTrackId: '0', editionKey: 'a', canArmTrack: false, canArmAlbum: false, error: null});
+    terminalTrackId: '0', editionKey: 'a', work: null, workComposer: null, canArmTrack: false, canArmAlbum: false, canArmWork: false, error: null});
 });
 
 test('repeat-one and shuffle drop album but keep a track boundary; queue entries cannot arm albums', () => {

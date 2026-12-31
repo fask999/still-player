@@ -59,6 +59,9 @@
       "path": "src/main/bounded-serial-fetch.js"
     },
     {
+      "path": "src/main/continuity-planner.js"
+    },
+    {
       "path": "src/main/cue-import.js"
     },
     {
@@ -86,6 +89,9 @@
       "path": "src/main/diagnostics.js"
     },
     {
+      "path": "src/main/edition-comparison.js"
+    },
+    {
       "path": "src/main/edition-overrides.js"
     },
     {
@@ -99,6 +105,9 @@
     },
     {
       "path": "src/main/entry.js"
+    },
+    {
+      "path": "src/main/filter-checkpoint-budget.js"
     },
     {
       "path": "src/main/flac-cuesheet.js"
@@ -129,6 +138,9 @@
     },
     {
       "path": "src/main/hifi-analysis.js"
+    },
+    {
+      "path": "src/main/hifi-batch.js"
     },
     {
       "path": "src/main/hifi-pcm-policy.js"
@@ -164,6 +176,9 @@
       "path": "src/main/library.js"
     },
     {
+      "path": "src/main/listening-unit.js"
+    },
+    {
       "path": "src/main/local-covers.js"
     },
     {
@@ -194,7 +209,16 @@
       "path": "src/main/output-volume-store.js"
     },
     {
+      "path": "src/main/pcm-event-detector.js"
+    },
+    {
+      "path": "src/main/pcm-route-capability.js"
+    },
+    {
       "path": "src/main/peq-import.js"
+    },
+    {
+      "path": "src/main/peq-math.js"
     },
     {
       "path": "src/main/peq-presets.js"
@@ -230,7 +254,13 @@
       "path": "src/main/quality-query.js"
     },
     {
+      "path": "src/main/replaygain-tags.js"
+    },
+    {
       "path": "src/main/resume-bookmark.js"
+    },
+    {
+      "path": "src/main/resume-recovery.js"
     },
     {
       "path": "src/main/runtime-assets.json"

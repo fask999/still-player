@@ -24,9 +24,12 @@ Main channels:
 
 - `app:bootstrap` → `{ library, player, settings, capabilities, version }`.
 - `library:list` → `{ tracks, playlists, folders }`; `library:import` `{kind:'files'|'folder'}` opens native picker and indexes accepted music; `library:refresh`; `library:remove` `{ids}`; `library:reveal` `{id}`.
-- `library:quality` queries the local SQLite projection by edition or track. It does not start analysis.
+- `library:quality` queries the local SQLite projection by edition or track, or executes a strictly validated read-only `scope:'edition-comparison'` pair check. It does not start analysis.
+- `library:continuityPreview` performs a read-only continuity precheck for up to 100 tracks/edition members (preserving missing slots, reporting truncation and `hardwareMeasured:false`) without opening hardware or scanning audio.
 - `playlist:importM3U8` and `playlist:exportM3U8` use native file dialogs. Playlists preserve missing entries and duplicates. Editing channels are `playlist:create`, `playlist:rename`, `playlist:delete`, `playlist:addTracks`, `playlist:removeItem` and `playlist:moveItem`.
-- `player:resumeBookmark` requests explicit resume. `player:endLatch` controls stopping at a track or album boundary and releasing output.
+- `player:resumeBookmark` requests explicit resume (supporting v1 and v2 work context). `player:endLatch` controls stopping at a track, album, or work boundary and releasing output. `player:recoverPaused` performs explicit four-route recovery (`restart-filtered`, `resume-same-rate`, `resume-bypass-filters`, `keep-paused`) for a released `pausedHold` with `holdGeneration` validation.
+- `hifi:batchStart`, `hifi:batchState`, and `hifi:batchCancel` control the explicit, single-concurrency, exclusive-yielding background offline analysis queue (in-memory per run, awaiting SQLite persistence receipts).
+- `hifi:analyze` supports optional raw-source `includeEvents` (bounded `<=128` objective PCM event timestamps) alongside `includeStft`; `hifi:compare` issues sender/revision-bound `measurementRef` for `hifi:exportReport` and emits a bounded `<=2048`-bucket `diffTimeline` for aligned overlaps.
 - `player:state`; `player:play` `{trackId,trackIds?,playlistId?}`; `player:toggle`; `player:pause`; `player:stop`; `player:next`; `player:previous`; `player:seek` `{position}` seconds; `player:volume` `{volume}` normalized 0..1. Main resolves track IDs to paths via library before calling bridge.
 - `player:play` accepts an omitted source or `source:'local'`. Other sources are rejected before dispatch. Main resolves library IDs, not arbitrary file paths supplied by the renderer.
 - `queue:list`; `queue:add` `{trackIds}`; `queue:remove` `{index}`; `queue:clear`. Returns `{items:[{index,trackId?,title,artist,path?}],...}`. Queue is separate from saved playlists.

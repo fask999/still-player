@@ -4,7 +4,7 @@
 
 ### 面向 Windows 与 Ubuntu 的独立本地 Hi-Fi 桌面音乐播放器
 
-![Version](https://img.shields.io/badge/version-1.5.0%20candidate-blue.svg)
+![Version](https://img.shields.io/badge/version-1.6.0%20candidate-blue.svg)
 ![Electron](https://img.shields.io/badge/Electron-45.1.0-47848F.svg?logo=electron&logoColor=white)
 ![Node](https://img.shields.io/badge/Node-%3E%3D24-339933.svg?logo=nodedotjs&logoColor=white)
 ![GStreamer](https://img.shields.io/badge/GStreamer-1.28.9-FF6600.svg)
@@ -26,7 +26,8 @@
 </p>
 
 > **当前发布概览**
-> - **当前源码为 1.5.0 候选版**，新增 CD 预加重只读检测与逐曲确认、听音室高密度波形脊线进度条、独立 `journal.sqlite` 听音日记与脱敏导出、共享 F64 滤波内核（Plan v2 / `filtered-pcm-v2` / 8x 真峰保护 / 稀疏定位检查点）、独占输出暂停即释放设备、已确认去加重播放（含 `44.1→96 kHz` q10 SRC 与混合专辑统一响度增益）以及按设备绑定的条件 PEQ 与 AutoEQ 安全导入。详见[更新日志](CHANGELOG.md)。真机 USB DAC 独占与滤波听音仍待硬件实机验收。
+> - **当前源码为 1.6.0 候选版（Continuum · 连奏）**，在严格保持零原生 C 盲改、v1.6 既定受控 IPC 预算（相对 v1.5 新增 5 条，二期扩展零追加，维持 92/96）、核心持久化库零升版（`library.json` v3 / `journal.sqlite` v1 / `analysis.sqlite` v2 / PEQ v1 不变；续播书签向后兼容扩展 v2 `listeningContext`）与零新增运行时依赖的前提下，新增：跨率/缺检查点滤波暂停与活动态 `seek`/媒体键/托盘全入口显式恢复闭环（`player:recoverPaused`）、检查点动态步长与 2 MiB 缓存预算治理、完整 1–10 段 PEQ 编辑器与双曲线参考叠加对比、四层诚实信号路径证据与 32 条边界健康观测折叠面板、无损/可分析格式能力矩阵对齐、外置与内嵌文本 CUE 精确 `sampleRange` / `INDEX 00` 只读预间隙 / 整轨只读 RG 参考继承、权威顺序作品播放与 v2 书签、中文唱片连续性只读预检（`library:continuityPreview`）、独占让路后台分析队列（含 SQLite 落库回执与前端进度/取消）、成色跨轨削波隔离与 DR/LUFS/真峰排序、**双发行版本母带横评**、**源 PCM 客观异常时间定位（≤128 项）**、**对齐差异时间线（≤2048 桶）与对比报告安全导出**、以及歌词行手帐草稿与 Markdown 导出回放快照。详见[更新日志](CHANGELOG.md)与[v1.6 蓝图](docs/v1.6-design-blueprint.md)。原生引擎扩展已冻结于[原生里程碑 RFC](docs/v1.6-native-milestone-rfc.md)；真机 USB DAC 独占与滤波听音仍待硬件实机验收。
+> - **历史候选版**：`v1.5.0` — 新增 CD 预加重只读检测与去加重播放、波形脊线进度条、独立 `journal.sqlite` 听音日记、共享 F64 滤波内核、`peakGuard` 与暂停即释放独占输出。
 > - **历史预发布**：`installers-1.1.3-preview.3` — STILL 1.1.3（Acoustic Gallery 2.0 + GStreamer 原生 Hi-Fi 引擎 + 真 20Hz 实时频谱），提供 Windows x64 与 Ubuntu x64 安装包。
 > - **历史稳定版（旧架构）**：`v1.1.2` — 旧版 Windows（foobar2000 + Apple Music）发布包。
 

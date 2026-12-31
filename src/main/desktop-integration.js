@@ -7,6 +7,7 @@ const {createDesktopTray} = require('./desktop-tray');
 const {createSleepTimer} = require('./sleep-timer');
 const {createDesktopShortcuts} = require('./desktop-shortcuts');
 const {mediaCapabilities, createMediaControlsController} = require('./media-controls');
+const {sanitizeRecoveryOptions} = require('./resume-recovery');
 
 const changed = () => Object.assign(new Error('当前播放来源或状态已改变。'), {code: 'STILL_CONTEXT_CHANGED'});
 function emptyPayload(value) {
@@ -27,7 +28,28 @@ function createDesktopIntegration({window, screen, settings, powerSaveBlocker, g
   let shuttingDown = false, shutdownWork = null, player = null, sources = null, lastStatus = '';
   let preferences = readDesktopPreferences(settings.get());
   let power, sleepTimer, shortcuts, media, placement;
-  const tray = createDesktopTray({...trayOptions, action, onError: report});
+  function handleActionFailure(code, error) {
+    if (error?.code === 'PCM_SEEK_REOPEN_REQUIRED') {
+      const recoveryOptions = sanitizeRecoveryOptions(error.recoveryOptions);
+      if (recoveryOptions?.length) {
+        try {
+          emit('error', {
+            channel: 'desktop:recovery',
+            code: 'PCM_SEEK_REOPEN_REQUIRED',
+            message: typeof error.message === 'string' && error.message.trim()
+              ? error.message.trim()
+              : '当前滤波路线无法直接从暂停位置恢复，请在窗口中选择恢复方式。',
+            recoveryOptions,
+            ...(Number.isSafeInteger(error.holdGeneration) && error.holdGeneration >= 1 ? {holdGeneration: error.holdGeneration} : {}),
+            ...(Number.isSafeInteger(error.generation) && error.generation >= 0 ? {generation: error.generation} : {})
+          });
+        } catch {}
+        return;
+      }
+    }
+    report(code);
+  }
+  const tray = createDesktopTray({...trayOptions, action, onError: (code, error) => handleActionFailure(code, error)});
   const publicPreferences = () => Object.fromEntries(Object.entries(preferences).filter(([key]) => key !== 'windowPlacement'));
   function status() {
     return {available: active(), readOnly: readOnly || !enabled || shuttingDown, preferences: publicPreferences(),
@@ -107,10 +129,10 @@ function createDesktopIntegration({window, screen, settings, powerSaveBlocker, g
     if (result?.state && typeof result.state === 'object') observePlayer(result.state);
     return result;
   }});
-  shortcuts = createDesktopShortcuts({globalShortcut, onChange: publish, onAction: name => action(name).catch(() => report('STILL_DESKTOP_SHORTCUT'))});
+  shortcuts = createDesktopShortcuts({globalShortcut, onChange: publish, onAction: name => action(name).catch(error => handleActionFailure('STILL_DESKTOP_SHORTCUT', error))});
   media = createMediaControlsController({runtimeRoot, expectedManifestSha256: mediaManifestSha256, getArtwork, enabled: active() && preferences.systemMediaControls, onChange: publish, onError, clock,
     createClient: createMediaClient || (options => require('./media-controls-native').createNativeMediaControls(options)),
-    onCommand: command => action(command.action, command).catch(() => report('STILL_DESKTOP_MEDIA_COMMAND'))});
+    onCommand: command => action(command.action, command).catch(error => handleActionFailure('STILL_DESKTOP_MEDIA_COMMAND', error))});
   if (window && screen) placement = createWindowPlacementController({window, screen, getSaved: () => preferences.windowPlacement,
     persist: value => enabled && !readOnly && typeof settings.update === 'function' ? settings.update({desktop: {windowPlacement: value}}) : Promise.resolve(),
     onError: () => report('STILL_DESKTOP_WINDOW'), clock: {setTimeout, clearTimeout, ...clock}});

@@ -21,7 +21,65 @@ function metrics(row) {
   drAlgorithmVersion: row.drAlgorithmVersion === 'still-dr-3s-p95-p10-v1' ? row.drAlgorithmVersion : null,
   drStandard: row.drStandard === 'still-app-custom' ? row.drStandard : null};
 }
+function compareSnapshot(row, name, titles = []) {
+  const safeSide = (side, fallback) => ({
+    label: text(fallback) || '样本',
+    sampleRate: finite(side?.source?.rate ?? side?.measurement?.rate),
+    validBits: finite(side?.source?.validBits),
+    channels: finite(side?.source?.channels),
+    channelLayout: Array.isArray(side?.source?.layout) ? side.source.layout.slice(0, 8).map(s =>
+      typeof s === 'string' && /^(MONO|UNKNOWN|FL|FR|FC|LFE[12]|RL|RR|RC|SL|SR|FLC|FRC|T[A-Z]{1,3})$/u.test(s) ? s : null) : null,
+    frames: finite(side?.range?.frames ?? side?.measurement?.frames)
+  });
+  const timeline = row.diffTimeline && Array.isArray(row.diffTimeline.buckets) ? {
+    version: row.diffTimeline.version === 'still-diff-timeline-v1' ? row.diffTimeline.version : null,
+    sampleRate: finite(row.diffTimeline.sampleRate),
+    bucketCount: finite(row.diffTimeline.bucketCount),
+    nonZeroBuckets: row.diffTimeline.buckets.filter(b => Number(b?.differingFrames) > 0).length,
+    peakBuckets: row.diffTimeline.buckets
+      .filter(b => Number(b?.differingFrames) > 0)
+      .sort((x, y) => (Number(y.peakDifference) || 0) - (Number(x.peakDifference) || 0))
+      .slice(0, 16)
+      .map(b => ({
+        startFrameA: finite(b.startFrameA),
+        startFrameB: finite(b.startFrameB),
+        frameCount: finite(b.frameCount),
+        differingFrames: finite(b.differingFrames),
+        peakDifference: finite(b.peakDifference),
+        rmsDifference: finite(b.rmsDifference)
+      }))
+  } : null;
+  const algorithmVersion = version(row.algorithmVersion ?? row.a?.measurement?.version);
+  return {
+    kind: 'compare',
+    targetName: text(name) || 'A/B 样本对比',
+    algorithmVersion,
+    status: typeof row.status === 'string' && ['equal', 'different', 'offset', 'unaligned', 'unsupported'].includes(row.status) ? row.status : 'unknown',
+    reason: typeof row.reason === 'string' && row.reason.length <= 80 ? text(row.reason) : null,
+    precision: typeof row.precision === 'string' && ['canonical-s32', 'decoded-f64'].includes(row.precision) ? row.precision : null,
+    offsetFrames: finite(row.offsetFrames),
+    overlapFrames: finite(row.overlapFrames),
+    differingFrames: finite(row.differingFrames),
+    differingSamples: finite(row.differingSamples),
+    differingFrameRate: finite(row.differingFrameRate),
+    differingSampleRate: finite(row.differingSampleRate),
+    peakDifference: finite(row.peakDifference),
+    rmsDifference: finite(row.rmsDifference),
+    alignmentMethod: typeof row.alignment?.method === 'string' ? text(row.alignment.method) : null,
+    alignmentReason: typeof row.alignment?.reason === 'string' ? text(row.alignment.reason) : null,
+    sampleA: safeSide(row.a, titles[0] || '样本 A'),
+    sampleB: safeSide(row.b, titles[1] || '样本 B'),
+    diffTimelineSummary: timeline,
+    tracks: [],
+    historical: row.historical === true || row.stale === true || (algorithmVersion !== null && algorithmVersion !== 'still-pcm-analysis-v2'),
+    stale: row.stale === true,
+    fromPersistedCache: row.fromPersistedCache === true,
+    limitations: '仅陈述两段脱敏 PCM 样本的客观对齐与数值差异，不含绝对路径或盲听映射，不作主观音质优劣判定。'
+  };
+}
+
 function snapshot(kind, row, name, titles = []) {
+  if (kind === 'compare') return compareSnapshot(row || {}, name, titles);
   const algorithmVersion = version(row.algorithmVersion ?? row.measurement?.version);
   return {kind, targetName: text(name) || (kind === 'album' ? '专辑' : '曲目'),
     algorithmVersion, ...metrics(row),

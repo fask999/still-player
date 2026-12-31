@@ -24,6 +24,10 @@ module.exports = [
     }
   },
   {
+    files: ['**/*.mjs'],
+    languageOptions: {ecmaVersion: 'latest', sourceType: 'module'}
+  },
+  {
     // Only these CLI entry points may print results and diagnostic messages.
     files: [
       'scripts/apple-build-host.js', 'scripts/apple-drm-probe.js',
@@ -31,7 +35,8 @@ module.exports = [
       'scripts/build.js', 'scripts/dev.js', 'scripts/foobar-audio-acceptance.js',
       'scripts/foobar-create-probes.js', 'scripts/foobar-integration.js',
       'scripts/install-spectrum-component.js', 'scripts/package.js',
-      'scripts/promote-backend-baseline.js', 'scripts/seed-library.js'
+      'scripts/promote-backend-baseline.js', 'scripts/seed-library.js',
+      'scripts/v16-cli-acceptance.mjs'
     ],
     rules: {'no-console': 'off'}
   },

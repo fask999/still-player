@@ -219,10 +219,10 @@ test('kill switch and settings default, strict cancel, channel counts and read w
   assert.throws(() => mergeSettings(DEFAULTS, {appearance: {showWaveformSpine: 1}}));
   const preload = await fs.readFile(path.join(__dirname, '../src/main/preload.js'), 'utf8');
   const general = [...preload.split('const channels = new Set([')[1].split(']);')[0].matchAll(/'([^']+)'/gu)].map(match => match[1]);
-  assert.equal(new Set(general).size, 87);
-  assert.equal(new Set([...general, 'library:importDropped', 'app:window', 'playlist:setTracks', 'playlist:removeTracks']).size, 91);
+  assert.equal(new Set(general).size, 92);
+  assert.equal(new Set([...general, 'library:importDropped', 'app:window', 'playlist:setTracks', 'playlist:removeTracks']).size, 96);
   assert.ok(general.includes('hifi:getWaveform') && general.includes('hifi:cancelWaveform'));
-  assert.equal(SMOKE_READ_CHANNELS.size, 21); assert.equal(RECOVERY_READ_CHANNELS.size, 22);
+  assert.equal(SMOKE_READ_CHANNELS.size, 23); assert.equal(RECOVERY_READ_CHANNELS.size, 24);
   for (const channels of [SMOKE_READ_CHANNELS, RECOVERY_READ_CHANNELS]) {
     assert.ok(channels.has('hifi:getWaveform')); assert.ok(!channels.has('hifi:cancelWaveform'));
   }

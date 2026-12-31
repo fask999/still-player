@@ -5,15 +5,22 @@
   const integer = value => Number.isSafeInteger(value) && value >= 0;
   const validId = value => typeof value === 'string' && value.length > 0;
   const record = value => value && typeof value === 'object' && !Array.isArray(value);
-  const visibleFields = ['title', 'artist', 'album', 'albumArtist', 'duration', 'discNumber', 'trackNumber', 'year', 'valid', 'supported', 'path', 'subsong', 'assetId', 'autoEditionKey', 'editionKey', 'editionShortLabel', 'editionOrphan', 'editionAmbiguous', 'work', 'movementName', 'movementNumber', 'movementTotal', 'workComposer', 'coverWidth', 'coverHeight', 'preEmphasis'];
+  const visibleFields = ['title', 'artist', 'album', 'albumArtist', 'duration', 'discNumber', 'trackNumber', 'year', 'valid', 'supported', 'path', 'subsong', 'assetId', 'autoEditionKey', 'editionKey', 'editionShortLabel', 'editionOrphan', 'editionAmbiguous', 'work', 'movementName', 'movementNumber', 'movementTotal', 'workComposer', 'coverWidth', 'coverHeight', 'preEmphasis', 'replayGain', 'pregapFrames'];
   function clonePreEmphasis(value) {
     if (!record(value)) return value;
     return {...value, ...(record(value.sources) ? {sources: {...value.sources}} : {})};
   }
   function cloneTrack(rawTrack) {
-    return Object.hasOwn(rawTrack, 'preEmphasis') && record(rawTrack.preEmphasis)
+    const out = Object.hasOwn(rawTrack, 'preEmphasis') && record(rawTrack.preEmphasis)
       ? {...rawTrack, preEmphasis: clonePreEmphasis(rawTrack.preEmphasis)}
       : {...rawTrack};
+    if (Object.hasOwn(rawTrack, 'replayGain') && record(rawTrack.replayGain)) out.replayGain = {...rawTrack.replayGain};
+    return out;
+  }
+  function replayGainChanged(before, after) {
+    if (before === after) return false;
+    if (!record(before) || !record(after)) return true;
+    return ['trackGainDb', 'trackPeak', 'albumGainDb', 'albumPeak', 'source', 'scope', 'readOnly'].some(key => before[key] !== after[key]);
   }
   function preEmphasisChanged(before, after) {
     if (before === after) return false;
@@ -137,7 +144,7 @@
       for (const track of upserts) {
         const before = byId.get(track.id); changedTrackIds.push(track.id);
         if (!before || ['coverUrl', 'coverThumbnailUrl', 'coverLargeUrl', 'coverMetadataStatus'].some(field => before[field] !== track[field])) coverTrackIds.push(track.id);
-        if (!before || visibleFields.some(field => field === 'preEmphasis' ? preEmphasisChanged(before[field], track[field]) : before[field] !== track[field])) structural = true;
+        if (!before || visibleFields.some(field => field === 'preEmphasis' ? preEmphasisChanged(before[field], track[field]) : field === 'replayGain' ? replayGainChanged(before[field], track[field]) : before[field] !== track[field])) structural = true;
       }
       let nextTracks = value.tracks;
       if (ordered) { byId = nextMap; positions = new Map(ordered.map((track, index) => [track.id, index])); nextTracks = ordered; }

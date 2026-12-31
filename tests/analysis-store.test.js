@@ -188,7 +188,7 @@ test('quality uses original embedded and sidecar pixels, not variants; scopes, i
   const query = handlers['library:quality'];
   const page = await query({scope: 'tracks', limit: 1, sort: 'album'});
   assert.equal(page.total, 3); assert.equal(page.nextCursor, 1);
-  assert.deepEqual(page.summary, {missingCover: 1, smallCover: 1, missingYear: 2, measured: 0});
+  assert.deepEqual(page.summary, {missingCover: 1, smallCover: 1, missingYear: 2, measured: 0, clippingRisk: 0, preEmphasisPending: 0});
   assert.equal(page.items[0].coverWidth, 1200); assert.equal(page.items[0].coverHeight, 600);
   assert.notEqual(page.items[0].coverUrl, page.items[0].coverThumbnailUrl);
   assert.deepEqual(page.items[0].issues, []);

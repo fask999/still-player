@@ -11,6 +11,45 @@ const {workTags} = require('./edition');
 const CUE_REVALIDATION = 'STILL_CUE_PLAYBACK_REVALIDATION_REQUIRED';
 const ALLOCATION_LIMIT = 16 * 1024 * 1024;
 const NS_PER_SECOND = 1e9;
+const NS_PER_SECOND_BIG = 1_000_000_000n;
+const HALF_SECOND_NS_BIG = 500_000_000n;
+
+function roundedFrameFromNs(ns, sampleRate) {
+  return Number((BigInt(ns) * BigInt(sampleRate) + HALF_SECOND_NS_BIG) / NS_PER_SECOND_BIG);
+}
+
+function deriveCueSampleRange({startFrame, stopFrame = null, startNs, stopNs = -1, sampleRate, totalFrames = null} = {}) {
+  if (!Number.isSafeInteger(sampleRate) || sampleRate <= 0) return null;
+  if (!Number.isSafeInteger(startFrame) || startFrame < 0) return null;
+  const srBig = BigInt(sampleRate);
+  const startBig = BigInt(startFrame);
+  if ((startBig * srBig) % 75n !== 0n) return null;
+  const startSampleBig = (startBig * srBig) / 75n;
+  let stopSampleBig;
+  if (stopFrame !== null && stopFrame !== undefined) {
+    if (!Number.isSafeInteger(stopFrame) || stopFrame <= startFrame) return null;
+    const stopBig = BigInt(stopFrame);
+    if ((stopBig * srBig) % 75n !== 0n) return null;
+    stopSampleBig = (stopBig * srBig) / 75n;
+    if (Number.isSafeInteger(totalFrames) && totalFrames > 0 && stopSampleBig > BigInt(totalFrames)) {
+      return null;
+    }
+  } else {
+    if (!Number.isSafeInteger(totalFrames) || totalFrames <= 0) return null;
+    stopSampleBig = BigInt(totalFrames);
+  }
+  if (stopSampleBig <= startSampleBig) return null;
+  const startSample = Number(startSampleBig);
+  const stopSample = Number(stopSampleBig);
+  if (!Number.isSafeInteger(startSample) || !Number.isSafeInteger(stopSample)) return null;
+  if (Number.isSafeInteger(startNs) && startNs >= 0 && roundedFrameFromNs(startNs, sampleRate) !== startSample) {
+    return null;
+  }
+  if (Number.isSafeInteger(stopNs) && stopNs >= 0 && roundedFrameFromNs(stopNs, sampleRate) !== stopSample) {
+    return null;
+  }
+  return Object.freeze({startSample, stopSample, sampleRate});
+}
 
 function cueFailure(reason, cause) {
   return Object.assign(new Error('无法核验 CUE 分轨信息，请刷新或重新导入所选曲目。', {cause}), {code: CUE_REVALIDATION, reason});
@@ -48,13 +87,20 @@ function matchCueTrack(prepared, record) {
   return candidates.find(track => track.number === record.subsong) || null;
 }
 
-function toSegment({path, startNs, stopNs, startSample, stopSample, sampleRate}, witness) {
+function toSegment({path, startNs, stopNs, startSample, stopSample, sampleRate, startFrame, stopFrame, totalFrames}, witness) {
   const segment = {path, startNs, stopNs, witness};
   if (Number.isSafeInteger(startSample) && Number.isSafeInteger(stopSample) && Number.isSafeInteger(sampleRate) && sampleRate > 0) {
     Object.defineProperty(segment, 'sampleRange', {
       value: Object.freeze({startSample, stopSample, sampleRate}),
       enumerable: false
     });
+    Object.defineProperty(segment, 'sampleRangeOrigin', {value: 'binary-cuesheet', enumerable: false});
+  } else if (Number.isSafeInteger(startFrame) && Number.isSafeInteger(sampleRate) && sampleRate > 0) {
+    const derived = deriveCueSampleRange({startFrame, stopFrame, startNs, stopNs, sampleRate, totalFrames});
+    if (derived) {
+      Object.defineProperty(segment, 'sampleRange', {value: derived, enumerable: false});
+      Object.defineProperty(segment, 'sampleRangeOrigin', {value: 'text-cue', enumerable: false});
+    }
   }
   return segment;
 }
@@ -156,7 +202,16 @@ function createGStreamerCueResolver({fileSystem = fs, inspectCue = createCueRead
   async function readTextTracks(witness) {
     const {tracks, error} = await mediaCache(textCache, witness, async current => {
       const {metadata} = await readAudioMetadata(current.path, {skipCovers: true}, current);
-      try { return {tracks: cueTracks(textCueMetadata(metadata), () => current.path)}; }
+      try {
+        const sr = Number.isInteger(metadata?.format?.sampleRate) ? metadata.format.sampleRate : null;
+        const totalFrames = Number.isSafeInteger(metadata?.format?.numberOfSamples) ? metadata.format.numberOfSamples : null;
+        const parsedTracks = cueTracks(textCueMetadata(metadata), () => current.path).map(item => ({
+          ...item,
+          ...(sr ? {sampleRate: sr} : {}),
+          ...(totalFrames ? {totalFrames} : {})
+        }));
+        return {tracks: parsedTracks};
+      }
       catch (error) { return {error}; }
     });
     await recheck(witness);
@@ -238,7 +293,10 @@ function createGStreamerCueResolver({fileSystem = fs, inspectCue = createCueRead
     if (!track) throw cueFailure('selection-not-in-cue');
     const witness = prepared.referenceIdentity(track.path);
     if (!witness) throw cueFailure('cue-references-changed');
-    return toSegment(track, witness);
+    const sampleRate = Number.isSafeInteger(record?.sampleRate) && record.sampleRate > 0 ? record.sampleRate : undefined;
+    const totalFrames = Number.isSafeInteger(record?._sourceTotalFrames) && record._sourceTotalFrames > 0
+      ? record._sourceTotalFrames : undefined;
+    return toSegment({...track, ...(sampleRate ? {sampleRate} : {}), ...(totalFrames ? {totalFrames} : {})}, witness);
   }
 
   async function resolveExternal(cuePath, record, folders) {
@@ -298,4 +356,4 @@ function createGStreamerCueResolver({fileSystem = fs, inspectCue = createCueRead
   return {resolve, resolveExternalBatch, readAudioMetadata, inspectEmbeddedFlac};
 }
 
-module.exports = {createGStreamerCueResolver, matchCueTrack, cueMetadata, validateCueAuthorization, describeEmbeddedFlac, embeddedFlacTrackNumber};
+module.exports = {createGStreamerCueResolver, matchCueTrack, cueMetadata, validateCueAuthorization, describeEmbeddedFlac, embeddedFlacTrackNumber, deriveCueSampleRange};

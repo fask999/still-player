@@ -211,12 +211,12 @@ async function initialize(file, options = {}) {
   // Descriptive text and URLs only come from this process's library, never
   // from persisted JSON. The current projection lives solely in memory.
   db.exec(`CREATE TEMP TABLE current_track(track_id TEXT PRIMARY KEY, position INTEGER, title TEXT, artist TEXT, album TEXT,
-    coverUrl TEXT, coverThumbnailUrl TEXT, isDsd INTEGER, range_hash TEXT, disc INTEGER, number INTEGER, playable INTEGER) STRICT;`);
+    coverUrl TEXT, coverThumbnailUrl TEXT, isDsd INTEGER, range_hash TEXT, disc INTEGER, number INTEGER, playable INTEGER, pre_pending INTEGER) STRICT;`);
 }
 
 function project({tracks, removed, replace, revision}) {
   transaction(() => {
-    const current = db.prepare('INSERT OR REPLACE INTO current_track VALUES(?,?,?,?,?,?,?,?,?,?,?,?)');
+    const current = db.prepare('INSERT OR REPLACE INTO current_track VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)');
     const quality = db.prepare(`INSERT INTO quality_track(track_id, edition_key, identity_hash, cover_width, cover_height, has_cover, year, updated_at)
       VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(track_id) DO UPDATE SET edition_key=excluded.edition_key, identity_hash=excluded.identity_hash,
       cover_width=excluded.cover_width, cover_height=excluded.cover_height, has_cover=excluded.has_cover, year=excluded.year, updated_at=excluded.updated_at`);
@@ -225,7 +225,7 @@ function project({tracks, removed, replace, revision}) {
     const drop = db.prepare('DELETE FROM current_track WHERE track_id=?');
     for (const id of removed) drop.run(id);
     for (const t of tracks) {
-      current.run(t.id, t.position, t.title, t.artist, t.album, t.coverUrl, t.coverThumbnailUrl, t.isDsd, t.rangeHash, t.disc, t.number, t.playable);
+      current.run(t.id, t.position, t.title, t.artist, t.album, t.coverUrl, t.coverThumbnailUrl, t.isDsd, t.rangeHash, t.disc, t.number, t.playable, Number(Boolean(t.prePending)));
       quality.run(t.id, t.editionKey, t.identityHash, t.coverWidth, t.coverHeight, Number(Boolean(t.coverUrl)), t.year, now);
     }
     if (replace || removed.length) db.exec('DELETE FROM quality_track WHERE track_id NOT IN (SELECT track_id FROM current_track)');
@@ -356,6 +356,97 @@ function history({kind, id}) {
   return {...view, members: membersFor(kind, row.request_key), measuredAt: /^\d{4}-\d\d-\d\dT[\d:.]+Z$/u.test(row.measured_at) ? row.measured_at : null};
 }
 
+function editionMetrics({editionKeys}) {
+  if (!Array.isArray(editionKeys) || !editionKeys.length || editionKeys.length > 4) return {tracks: {}, albums: {}};
+  const tracksOut = {};
+  const albumsOut = {};
+  for (const rawKey of editionKeys) {
+    if (typeof rawKey !== 'string' || !rawKey) continue;
+    const rows = db.prepare(`
+      SELECT q.track_id AS trackId, q.lufs, q.true_peak AS truePeak, q.dr_score AS drScore, q.plr,
+        q.analysis_kind AS analysisKind, q.analysis_key AS analysisKey,
+        r.algorithm_version AS algorithmVersion, r.result_json AS resultJson
+      FROM quality_track q
+      JOIN current_track c USING(track_id)
+      LEFT JOIN analysis_result r ON r.kind = q.analysis_kind AND r.request_key = q.analysis_key
+      WHERE q.edition_key = ?
+      ORDER BY c.disc, c.number, q.track_id
+      LIMIT 2000
+    `).all(rawKey);
+    for (const row of rows) {
+      let clippedSamples = null;
+      if (row.resultJson && row.analysisKind === 'track') {
+        try {
+          const parsed = JSON.parse(row.resultJson);
+          if (Number.isSafeInteger(parsed?.clippedSamples) && parsed.clippedSamples >= 0) clippedSamples = parsed.clippedSamples;
+        } catch {}
+      } else if (row.resultJson && row.analysisKind === 'album') {
+        const matches = db.prepare(
+          'SELECT ordinal FROM analysis_member WHERE kind=? AND request_key=? AND track_id=?'
+        ).all('album', row.analysisKey, row.trackId);
+        if (matches.length === 1) {
+          try {
+            const parsed = JSON.parse(row.resultJson);
+            const tClip = parsed?.tracks?.[matches[0].ordinal]?.clippedSamples;
+            if (Number.isSafeInteger(tClip) && tClip >= 0) clippedSamples = tClip;
+          } catch {}
+        }
+      }
+      const hasRow = Boolean(row.analysisKind && row.analysisKey && row.algorithmVersion);
+      const hasAnyScalar = row.lufs !== null || row.truePeak !== null || row.drScore !== null || row.plr !== null;
+      const isStale = hasRow ? stale(row.analysisKind, row.analysisKey, row.trackId) : hasAnyScalar;
+      const isHistorical = hasRow ? (row.algorithmVersion !== VERSION || isStale) : hasAnyScalar;
+      tracksOut[row.trackId] = {
+        lufs: hasRow ? row.lufs : null,
+        truePeak: hasRow ? row.truePeak : null,
+        drScore: hasRow ? row.drScore : null,
+        plr: hasRow ? row.plr : null,
+        clippedSamples: hasRow ? clippedSamples : null,
+        algorithmVersion: hasRow ? row.algorithmVersion : null,
+        stale: isStale,
+        historical: isHistorical
+      };
+    }
+    // Discover whole-album candidates independently from analysis_member + analysis_result
+    // so subsequent individual track scans never erase a still-valid whole-album LUFS.
+    const editionTotal = db.prepare(
+      'SELECT count(*) AS n FROM quality_track q JOIN current_track c USING(track_id) WHERE q.edition_key = ?'
+    ).get(rawKey)?.n ?? 0;
+    const firstTrackId = rows[0]?.trackId || null;
+    let albumInfo = null;
+    if (firstTrackId && editionTotal > 0 && editionTotal < 101) {
+      const candidates = db.prepare(`
+        SELECT r.request_key AS requestKey, r.algorithm_version AS algorithmVersion, r.result_json AS resultJson
+        FROM analysis_member m
+        JOIN analysis_result r ON r.kind = m.kind AND r.request_key = m.request_key
+        WHERE m.kind = 'album' AND m.track_id = ?
+        ORDER BY r.measured_at DESC
+        LIMIT 16
+      `).all(firstTrackId);
+      for (const cand of candidates) {
+        const isStale = stale('album', cand.requestKey, firstTrackId);
+        const memberCount = db.prepare(
+          'SELECT count(*) AS n FROM analysis_member WHERE kind=? AND request_key=?'
+        ).get('album', cand.requestKey)?.n ?? 0;
+        let parsed = null;
+        try { parsed = JSON.parse(cand.resultJson); } catch {}
+        const integratedLufs = typeof parsed?.integratedLufs === 'number' && Number.isFinite(parsed.integratedLufs) ? parsed.integratedLufs : null;
+        const complete = Boolean(memberCount === editionTotal && !isStale && cand.algorithmVersion === VERSION && integratedLufs !== null);
+        const info = {
+          complete,
+          stale: isStale,
+          historical: cand.algorithmVersion !== VERSION || isStale,
+          integratedLufs
+        };
+        if (complete) { albumInfo = info; break; }
+        if (!albumInfo) albumInfo = info;
+      }
+    }
+    albumsOut[rawKey] = albumInfo;
+  }
+  return {tracks: tracksOut, albums: albumsOut};
+}
+
 function stop(error) {
   try {db?.close();} catch {}
   if (error) parentPort.postMessage({error: error.code || 'ERR_ANALYSIS_STORE'});
@@ -372,6 +463,7 @@ async function handleMessage({id, op, value}) {
     switch (op) {
       case 'close': stopping = true; return stop();
       case 'quality': result = queryQuality(db, value, stale); break;
+      case 'editionMetrics': result = editionMetrics(value); break;
       case 'history': result = history(value); break;
       case 'project': result = project(value); break;
       case 'save': result = await save(value); break;

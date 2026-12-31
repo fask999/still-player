@@ -244,9 +244,9 @@ async function setupEnv(t, {native = ownedChild(), sourceRate = 48000, editionKe
     setLibraryRevision: rev => {libraryRevision = rev;}};
 }
 
-test('IPC channel counts stay aligned after PR3 (SMOKE 21 / RECOVERY 22)', () => {
-  assert.equal(SMOKE_READ_CHANNELS.size, 21);
-  assert.equal(RECOVERY_READ_CHANNELS.size, 22);
+test('IPC channel counts stay aligned after v1.6 (SMOKE 23 / RECOVERY 24)', () => {
+  assert.equal(SMOKE_READ_CHANNELS.size, 23);
+  assert.equal(RECOVERY_READ_CHANNELS.size, 24);
 });
 
 test('bootstrap exposes trustedLoudnessCacheEnabled and dspGaplessEnabled switches independently', async t => {
@@ -364,6 +364,7 @@ test('continuous SRC cross-boundary peak gate allows verified whole-span/upper-b
   const verifiedCtx = await setupEnv(t, {
     sourceRate: 48000, sampleRate: 48000,
     serviceOptions: {
+      continuousSrcCueEnabled: true,
       resolveContinuousPeakEvidence: ({segments}) => ({...wholeSpanEvidence, uri: segments[0].uri, witness: segments[0].witness})
     }
   });

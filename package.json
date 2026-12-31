@@ -1,7 +1,7 @@
 {
   "name": "still-desktop",
   "productName": "STILL · 静室",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "private": true,
   "description": "STILL desktop music player with GStreamer local playback",
   "main": "src/main/entry.js",

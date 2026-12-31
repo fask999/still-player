@@ -5,16 +5,23 @@ const {Worker} = require('node:worker_threads');
 const {digest, canonicalRangeHash, canonicalProfileHash} = require('./hifi-analysis');
 const {validateWaveformPayload} = require('./waveform-spine');
 const {qualityInput, emptyQuality} = require('./quality-query');
+const pre = require('./pre-emphasis');
 
 const DEFAULT_TRUSTED_READ_TIMEOUT_MS = 500;
 const hash = digest;
 const rangeHash = canonicalRangeHash;
-function projection(track, position) {
+function projection(track, position, preOverrides = null) {
   const {id, title, artist, album, editionKey, coverUrl, coverThumbnailUrl, coverWidth, coverHeight, year} = track;
+  const projectedPre = track.preEmphasis || (pre.enabled() && (track._preEvidence !== undefined || preOverrides?.has(track.assetId))
+    ? pre.projectPreEmphasis(track, preOverrides?.get(track.assetId))
+    : null);
+  const prePending = Number(Boolean(projectedPre && (projectedPre.status === 'conflict' || projectedPre.overrideStale === true ||
+    ((projectedPre.status === 'detected' || projectedPre.status === 'tag-hint') && !projectedPre.override))));
   return {id, position, title, artist, album, editionKey, coverUrl, coverThumbnailUrl, coverWidth: coverWidth ?? null, coverHeight: coverHeight ?? null,
     year: Number.isSafeInteger(year) && year > 0 ? year : null, isDsd: Number(/\.(dsf|dff)$/iu.test(track.path) || /dsd|dst/iu.test(track.codec)),
     disc: Number.isSafeInteger(track.discNumber) && track.discNumber > 0 ? track.discNumber : 1,
     number: Number.isSafeInteger(track.trackNumber) ? track.trackNumber : 0, playable: Number(Boolean(track.valid && track.supported)),
+    prePending,
     identityHash: track._sourceIdentity ? hash(track._sourceIdentity) : '', rangeHash: rangeHash(track._analysisRange || {})};
 }
 
@@ -66,7 +73,7 @@ function createAnalysisStore({dataDir, persistUIState = true, sealEnabled = true
   // cannot leave a partially updated index available for subsequent queries.
   async function send(op, value, {timeoutMs} = {}) {
     if (disabled || closed || (!worker && op !== 'project')) return null;
-    if (pending.size >= 64 && (op === 'quality' || op === 'history' || op === 'trustedRead')) return null;
+    if (pending.size >= 64 && (op === 'quality' || op === 'history' || op === 'trustedRead' || op === 'editionMetrics')) return null;
     try {
       if (pending.size >= 72) throw Object.assign(new Error(), {code: 'ERR_ANALYSIS_QUEUE_FULL'});
       if (!worker) start();
@@ -89,14 +96,14 @@ function createAnalysisStore({dataDir, persistUIState = true, sealEnabled = true
     }
   }
   return {
-    project(records, changes, revision) {
+    project(records, changes, revision, preOverrides = null) {
       if (disabled || closed) return;
       const tracks = [], removed = [];
       let position = 0;
       for (const [id, track] of records) {
         if (!changes || changes.orderChanged || changes.recordUndo.has(id)) {
           if (track.editionOrphan) removed.push(id);
-          else tracks.push(projection(track, position));
+          else tracks.push(projection(track, position, preOverrides));
         }
         position++;
       }
@@ -117,6 +124,10 @@ function createAnalysisStore({dataDir, persistUIState = true, sealEnabled = true
         request: canonicalRequest, value, members, measuredAt});
     },
     async quality(input) {return await send('quality', qualityInput(input)) || emptyQuality();},
+    async editionMetrics(editionKeys) {
+      if (!Array.isArray(editionKeys) || !editionKeys.length) return {tracks: {}, albums: {}};
+      return await send('editionMetrics', {editionKeys}) || {tracks: {}, albums: {}};
+    },
     async trustedRead({kind, requestKey, trackId, expectedRevision, timeoutMs} = {}) {
       if (!sealing || disabled || closed || !worker) return null;
       try {

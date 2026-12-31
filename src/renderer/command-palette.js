@@ -27,7 +27,7 @@
         {id: 'cmd:artists', group: '导航', icon: 'artist', title: '艺术家', sub: '', hint: '', run: () => app.setView('artists', {persist: true})},
         {id: 'cmd:playlists', group: '导航', icon: 'playlist', title: '列表', sub: '', hint: '', run: () => app.setView('playlists', {persist: true})},
         {id: 'cmd:lab', group: '导航', icon: 'lab', title: '音频实验室', sub: '', hint: '', run: () => app.setView('lab')},
-        {id: 'cmd:quality', group: '曲库', icon: 'status', title: '成色筛查', sub: '封面、年份与已有测量', hint: '', run: () => app.openQualityView?.('issues')},
+        {id: 'cmd:quality', group: '曲库', icon: 'status', title: '成色筛查', sub: '封面、年份、削波风险、预加重与自定义 DR', hint: '', run: () => app.openQualityView?.('issues')},
         {id: 'cmd:editions', group: '曲库', icon: 'album', title: '管理版本分组', sub: '', hint: '', run: () => extensions.features?.openEditionManagerDialog?.({})},
         {id: 'cmd:signal', group: '音频', icon: 'signal', title: '信号路径', sub: '', hint: '', run: () => extensions.drawer?.open('signal')},
         {id: 'cmd:queue', group: '音频', icon: 'queue', title: '播放队列', sub: '', hint: '', run: () => extensions.drawer?.open('queue')},
@@ -43,8 +43,19 @@
           const out = [];
           if (latch.canArmTrack) out.push({id: 'cmd:latch-track', group: '播放', icon: 'pause', title: '播完这首后停止', sub: '', hint: armed && latch.mode === 'track' ? '当前' : '', run: () => extensions.features?.setEndLatch?.('track')});
           if (latch.canArmAlbum) out.push({id: 'cmd:latch-album', group: '播放', icon: 'album', title: '播完这张专辑后停止', sub: '', hint: armed && latch.mode === 'album' ? '当前' : '', run: () => extensions.features?.setEndLatch?.('album')});
+          if (latch.canArmWork) out.push({id: 'cmd:latch-work', group: '播放', icon: 'music', title: '播完这部作品后停止', sub: '', hint: armed && latch.mode === 'work' ? '当前' : '', run: () => extensions.features?.setEndLatch?.('work')});
           if (armed) out.push({id: 'cmd:latch-off', group: '播放', icon: 'close', title: '取消播完即停', sub: '', hint: '', run: () => extensions.features?.setEndLatch?.('off')});
           return out;
+        })(),
+        ...(() => {
+          const cur = app.getTrack?.(app.state.player?.currentTrackId) || app.state.player?.currentTrack || null;
+          if (!cur?.id || !cur?.work || app.localAvailable?.() === false) return [];
+          const orderId = app.state.player?.playbackOrder?.id ?? 0;
+          if (orderId >= 2) return [];
+          return [
+            {id: 'cmd:play-work', group: '播放', icon: 'music', title: '播放整部作品', sub: clean(cur.work, ''), hint: '', run: () => app.playRequest?.(null, {source: 'local', trackId: cur.id, workMode: 'work', endLatch: 'work'})},
+            {id: 'cmd:play-work-current', group: '播放', icon: 'play', title: '从当前乐章继续整部作品', sub: clean(cur.work, ''), hint: '', run: () => app.playRequest?.(null, {source: 'local', trackId: cur.id, workMode: 'from-current', endLatch: 'work'})}
+          ];
         })(),
         ...(() => {
           if (!app.state.immersive) return [];
@@ -88,6 +99,7 @@
           return out;
         })(),
         {id: 'cmd:settings', group: '音频', icon: 'settings', title: '音频与设置', sub: '', hint: '', run: () => extensions.features?.showAudioSettings?.('audio')},
+        {id: 'cmd:batch-state', group: '曲库', icon: 'lab', title: '查看后台批量分析状态', sub: '进度、独占让路原因与取消控制', hint: '', run: () => extensions.features?.openBatchDialog?.()},
         ...(() => {
           if (app.state.capabilities?.journalEnabled === false) return [];
           const restricted = app.state.capabilities?.persistUIState === false ||

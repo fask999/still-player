@@ -171,6 +171,23 @@ function formatJournalMarkdown(entries) {
       ['createdAt', row?.createdAt], ['updatedAt', row?.updatedAt], ['assetIds', (row?.assetIds || []).join(', ')]]) {
       lines.push(`- **${key}**: ${escapeMarkdown(value ?? '')}`);
     }
+    const snap = row?.playbackSnapshot && typeof row.playbackSnapshot === 'object' ? fromPublic(row.playbackSnapshot) : null;
+    if (snap && SNAPSHOT_KEYS.some(k => snap[k] !== null)) {
+      const snapParts = [];
+      if (snap.deviceDisplayName !== null) snapParts.push(`device=${snap.deviceDisplayName}`);
+      if (snap.outputMode !== null) snapParts.push(`outputMode=${snap.outputMode}`);
+      if (snap.sampleRate !== null) snapParts.push(`sampleRate=${snap.sampleRate}`);
+      if (snap.bitsPerSample !== null) snapParts.push(`bitsPerSample=${snap.bitsPerSample}`);
+      if (snap.transport !== null) snapParts.push(`transport=${snap.transport}`);
+      if (snap.bitPerfect !== null) snapParts.push(`bitPerfect=${snap.bitPerfect}`);
+      if (snap.deemphasisApplied !== null) snapParts.push(`deemphasisApplied=${snap.deemphasisApplied}`);
+      if (snap.peqPresetName !== null) snapParts.push(`peqPresetName=${snap.peqPresetName}`);
+      if (snap.loudnessMode !== null) snapParts.push(`loudnessMode=${snap.loudnessMode}`);
+      if (snap.positionSec !== null) snapParts.push(`positionSec=${snap.positionSec}`);
+      if (snapParts.length) {
+        lines.push(`- **playbackSnapshot**: ${escapeMarkdown(snapParts.join('; '))}`);
+      }
+    }
     lines.push('', escapeMarkdown(row?.body || ''), '');
   });
   return lines.join('\n');

@@ -227,7 +227,7 @@ test('IPC journal commands follow lifecycle, gates, snapshot and export rules', 
     assert.equal(RECOVERY_READ_CHANNELS.has(channel), false);
   }
   const listed = require('../installer/public-files.json');
-  assert.equal(listed.files.length, 110);
+  assert.equal(listed.files.length, 120);
   assert.equal(listed.files.some(item => item.path === 'src/main/journal-store.js'), true);
   assert.equal(listed.files.some(item => item.path === 'src/main/journal-store-worker.js'), true);
 });

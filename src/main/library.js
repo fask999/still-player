@@ -12,6 +12,7 @@ const {createContentReader, conflictError, label, proofError, sameProvenSelectio
 const {bookmarkStart} = require('./resume-bookmark');
 const {readM3U8, writeM3U8, missingEntry} = require('./playlist-m3u8');
 const pre = require('./pre-emphasis');
+const {extractReplayGainTags, filterAlbumOnlyReplayGain, sanitizeStoredReplayGain} = require('./replaygain-tags');
 const METADATA_VERSION = 4;
 const LIBRARY_VERSION = 3;
 const BOOKMARK_MIGRATION_LIMIT = 16;
@@ -35,7 +36,7 @@ const TEXT_FIELDS = ['title', 'artist', 'album', 'albumArtist', 'genre', 'codec'
 const NUMBER_FIELDS = ['duration', 'trackNumber', 'discNumber', 'year', 'sampleRate', 'bitsPerSample', 'channels'];
 const CUE_TAG_FIELDS = ['title', 'artist', 'album', 'albumArtist', 'duration', 'trackNumber', 'discNumber', 'year', 'genre'];
 const CUE_RECORD_FIELDS = ['_cueVerified', '_cuePath', '_cueAuthorizationRoot', '_cueContentHash', '_cueSafetyHash',
-  '_cueTrackCount', '_cueTrackNumber', '_cueOrder', '_cueValidationError', '_embeddedCueWitness', '_sampleRange'];
+  '_cueTrackCount', '_cueTrackNumber', '_cueOrder', '_cueValidationError', '_embeddedCueWitness', '_sampleRange', '_sourceTotalFrames'];
 const CUE_PLAYBACK_FIELDS = ['path', 'subsong', 'source', 'sourceScope', 'valid', 'supported', 'assetId',
   '_fileValid', '_foobarSupported', '_sourceIdentity', '_physicalPath', ...CUE_RECORD_FIELDS];
 const CUE_SNAPSHOT_FIELDS = ['_cueVerified', '_cuePath', '_cueAuthorizationRoot', '_cueContentHash', '_cueSafetyHash',
@@ -336,7 +337,9 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     publishedPreOverrides = preEmphasisOverrides;
     publishedMigrations = bookmarkMigrations;
     publishedSnapshot = undefined;
-    if (persistUIState && !status.readOnly && (!changes || changes.recordUndo.size || editionOverrides !== changes.editionOverrides)) analysisStore?.project(publishedRecords, changes, revision);
+    if (persistUIState && !status.readOnly && (!changes || changes.recordUndo.size || editionOverrides !== changes.editionOverrides)) {
+      analysisStore?.project(publishedRecords, changes, revision, publishedPreOverrides);
+    }
     queueProofs(changes);
   }
 
@@ -482,6 +485,12 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       if (item._preEvidence) restored._preEvidence = pre.evidence(item._preEvidence);
       if (restored._preEvidence?.unverified) restored._metadataVersion = 3;
       if (item._preStale === true) restored._preStale = true;
+      const storedRg = sanitizeStoredReplayGain(item.replayGain);
+      if (storedRg) restored.replayGain = storedRg;
+      if (item._rgSourceChecked === true) restored._rgSourceChecked = true;
+      if (Number.isSafeInteger(item.pregapFrames) && item.pregapFrames > 0 && item.pregapFrames <= 450000) {
+        restored.pregapFrames = item.pregapFrames;
+      }
       if (restoredRecords.has(base.id) || (typeof item.id === 'string' && aliases.has(item.id))) {skipped++; continue;}
       if (typeof item.id === 'string') aliases.set(item.id, base.id);
       for (const key of ['error', 'metadataError', 'metadataSource', 'source', 'sourceScope', '_sourceSize', '_sourceMtime',
@@ -1053,7 +1062,8 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
     catch (error) { return unavailable(error); }
     if (!staging) transaction.refreshReads?.set(base.id, base.path);
     const identity = audioFileIdentity(stat);
-    if (!force && identity && previous?._fileValid && previous._metadataVersion === METADATA_VERSION && previous._sourceIdentity === identity) {
+    if (!force && identity && previous?._fileValid && previous._metadataVersion === METADATA_VERSION &&
+        previous._sourceIdentity === identity && previous._rgSourceChecked === true) {
       const reused = {...previous};
       if (cueMetadata) {
         Object.assign(reused, localCueWork);
@@ -1078,6 +1088,9 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       const embedded = previous._embeddedCoverUrl || (previous.coverSource !== 'sidecar' ? previous.coverUrl : '');
       return localCovers.decorate(applySupport(reused), embedded);
     }
+    if (!identity || previous?._sourceIdentity !== identity) {
+      delete cueFields._sourceTotalFrames;
+    }
     let record = { ...base, ...cueFields, ...(sourceMetadata || {}), ...sourceFields, _metadataVersion: METADATA_VERSION };
     if (localCueWork?.work) Object.assign(record, localCueWork, {_cueWork: localCueWork});
     let embeddedUrl = '';
@@ -1091,14 +1104,25 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
         sampleRate: format.sampleRate, bitsPerSample: format.bitsPerSample, channels: format.numberOfChannels,
       });
       // File/container metadata is not an individual subsong's title or duration.
-      const container = base.subsong > 0 || cueMetadata || previous?._cueVerified || ['.cue', '.iso'].includes(path.extname(base.path).toLowerCase());
+      const extLower = path.extname(base.path).toLowerCase();
+      const container = base.subsong > 0 || cueMetadata || previous?._cueVerified || ['.cue', '.iso'].includes(extLower);
       if (container) {
         for (const key of CUE_TAG_FIELDS) delete extracted[key];
       }
+      const rawRg = extractReplayGainTags(metadata);
+      const cueBacked = container && extLower !== '.iso' && !foobarSource && Boolean(backingFile || cueMetadata || previous?._cueVerified || extLower === '.cue');
+      const replayGain = !container ? rawRg : (cueBacked ? filterAlbumOnlyReplayGain(rawRg) : null);
+      const sourceTotalFrames = Number.isSafeInteger(format.numberOfSamples) && format.numberOfSamples > 0
+        ? format.numberOfSamples : null;
       record = { ...record, ...extracted, ...releaseTags(metadata), ...(!container ? workTags(metadata.native) : {}),
+        ...(replayGain ? {replayGain} : {}),
+        ...(sourceTotalFrames ? {_sourceTotalFrames: sourceTotalFrames} : {}),
+        _rgSourceChecked: true,
         _preEvidence: {tag: pre.extractPreEmphasisTag(metadata.native)},
         metadataSource: sourceMetadata && (base.subsong > 0 || cueMetadata) ? foobarSource ? 'foobar2000' : 'cue' : 'file',
         _fileValid: true, valid: true, error: '', metadataError: '' };
+      if (!replayGain) delete record.replayGain;
+      if (!sourceTotalFrames && (!identity || previous?._sourceIdentity !== identity)) delete record._sourceTotalFrames;
       if (identity) record._sourceIdentity = identity;
       embeddedUrl = metadata.coverUrl;
     } catch (error) {
@@ -1421,6 +1445,7 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
           await add(applySupport({...row, _cueVerified: true, _cuePath: file, _cueAuthorizationRoot: root,
             _cueContentHash: prepared.request.contentHash, _cueSafetyHash: prepared.safetyHash, _cueTrackCount: prepared.request.trackCount,
             _cueTrackNumber: item.cueTrackNumber, _cueOrder: item.cueOrder, _cueValidationError: '', _preEvidence: item._preEvidence,
+            ...(Number.isSafeInteger(item.pregapFrames) && item.pregapFrames > 0 ? {pregapFrames: item.pregapFrames} : {}),
             _analysisRange: {startNs: item.startNs, stopNs: item.stopNs}}));
         }
         return;
@@ -1756,7 +1781,9 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
       const _preEvidence = await externalEvidence(prepared, track, primary);
       for (const {record, saved} of entries) {
         items.push({...metadata, ...saved, _preEvidence, path: record.path, subsong: record.subsong, supported: true,
-          backingFile: track.path, startNs: track.startNs, stopNs: track.stopNs, cueOrder: order, cueTrackNumber: track.number, cueAlias: Boolean(primary && record !== primary)});
+          backingFile: track.path, startNs: track.startNs, stopNs: track.stopNs,
+          ...(Number.isSafeInteger(track.pregapFrames) && track.pregapFrames > 0 ? {pregapFrames: track.pregapFrames} : {}),
+          cueOrder: order, cueTrackNumber: track.number, cueAlias: Boolean(primary && record !== primary)});
       }
     }
     return items;
@@ -1867,6 +1894,10 @@ function createLibraryService({ dataDir, analysisStore, persistUIState = true, o
             _analysisRange: {startNs: item.startNs, stopNs: item.stopNs}} : {}),
           _preEvidence: nativeCue ? item._preEvidence : await externalEvidence(prepared, prepared.tracks[item._cueOrder ?? order], records.get(id)),
           _cueOrder: nativeCue ? item.cueOrder : order, _cueValidationError: ''});
+        if (nativeCue) {
+          if (Number.isSafeInteger(item.pregapFrames) && item.pregapFrames > 0) final.pregapFrames = item.pregapFrames;
+          else delete final.pregapFrames;
+        }
         if (nativeCue) {
           if (!final._fileValid || !final._sourceIdentity || prepared.referenceIdentity(final._physicalPath) !== final._sourceIdentity) throw proofError();
           await identifyAsset(records.get(id), final);

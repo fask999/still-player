@@ -28,7 +28,14 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
   const operations = new Set();
   let generation = 0, epoch = 0, revision = 0, intent = null, volumeIntent = null, closed = false, shutdown = null;
   let transition = Promise.resolve(), lastSource = null;
-  let navigation = null, normalOperations = 0, previewLease = null, timedStop = null;
+  let navigation = null, normalOperations = 0, previewLease = null, timedStop = null, pendingPlayCount = 0, pendingCommandAcquireCount = 0;
+  const exclusiveListeners = new Set();
+  const EXCLUSIVE_ACQUIRE_METHODS = new Set(['resume', 'toggle', 'next', 'previous', 'recoverPaused', 'selectPlaybackContext']);
+  function notifyExclusive(phase) {
+    for (const listener of exclusiveListeners) {
+      try { listener(phase); } catch {}
+    }
+  }
 
   function withNormalOutput(action, context) {
     if (closed) return Promise.reject(cancelled());
@@ -223,6 +230,7 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
     async getEngineState(source) {requireLocal(source); await read(); return {...engineState};},
     currentGeneration: () => generation,
     currentRevision: () => revision,
+    isAcquiringOutput: () => pendingPlayCount > 0 || pendingCommandAcquireCount > 0,
     // Explicit backend reconnect invalidates in-flight intents synchronously.
     // Invalidating an intent is never proof that audio has stopped.
     cancelPending() {
@@ -235,6 +243,8 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
       let context;
       try {requireLocal(source); context = beginIntent({intent: 'play', source});}
       catch (error) {return Promise.reject(error);}
+      pendingPlayCount++;
+      notifyExclusive('before-acquire');
       return run(context, () => withNormalOutput(async () => {
         context.check();
         const prepared = prepare ? await prepare(context) : input;
@@ -264,7 +274,10 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
         const state = await getState();
         context.check();
         return {...state, ...(Number.isInteger(result?.skippedCount) ? {skippedCount: result.skippedCount} : {})};
-      }, context));
+      }, context)).finally(() => {
+        pendingPlayCount = Math.max(0, pendingPlayCount - 1);
+        notifyExclusive('settled');
+      });
     },
     commandForCurrentSource(source, expectedGeneration, method, ...args) {
       try {checkCurrentSource(source, expectedGeneration);} catch (error) {return Promise.reject(error);}
@@ -278,6 +291,55 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
       check();
       epoch++;
       const state = await getState(); check(); return state;
+    },
+    canRecoverPaused({generation: expectedGeneration, holdGeneration, action} = {}) {
+      if (pendingPlayCount > 0) {
+        throw errorWith('STILL_CONTEXT_CHANGED', '已有新的播放请求正在准备，已取消旧的暂停恢复。');
+      }
+      if (expectedGeneration !== undefined) checkCurrentSource(LOCAL, expectedGeneration);
+      if (typeof engine?.canRecoverPaused === 'function') {
+        engine.canRecoverPaused(holdGeneration !== undefined ? {action, holdGeneration} : {action});
+      }
+      return true;
+    },
+    recoverPaused({generation: expectedGeneration, holdGeneration, action} = {}) {
+      try {service.canRecoverPaused({generation: expectedGeneration, holdGeneration, action});}
+      catch (error) {return Promise.reject(error);}
+      return service.command('recoverPaused', holdGeneration !== undefined ? {action, holdGeneration} : {action});
+    },
+    peqSave(payload = {}) {
+      if (typeof engine?.peqSave !== 'function') {
+        return Promise.reject(Object.assign(new Error('当前播放引擎不支持 PEQ 保存。'), {code: 'ERR_PEQ_INVALID'}));
+      }
+      const wantsApplyNow = payload?.action === 'bind-device' && payload?.applyNow === true;
+      if (!wantsApplyNow) return Promise.resolve(engine.peqSave(payload));
+      if (previewLease) return Promise.resolve(engine.peqSave(payload, {abxBlocked: true}));
+      let context;
+      try {
+        context = beginIntent({intent: 'command', source: LOCAL, method: 'peqSave'});
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      pendingCommandAcquireCount++;
+      notifyExclusive('before-acquire');
+      const begin = preemptPreview ? action => withNormalOutput(action, context) : action => action();
+      return run(context, () => begin(async () => {
+        const result = await engine.peqSave(payload, context);
+        context.check();
+        lastSource = LOCAL;
+        epoch++;
+        await getState();
+        context.check();
+        return result;
+      })).finally(() => {
+        pendingCommandAcquireCount = Math.max(0, pendingCommandAcquireCount - 1);
+        notifyExclusive('settled');
+      });
+    },
+    addExclusiveListener(listener) {
+      if (typeof listener !== 'function') return () => {};
+      exclusiveListeners.add(listener);
+      return () => exclusiveListeners.delete(listener);
     },
     async abLoop(request = {}) {
       if (closed) throw cancelled();
@@ -341,6 +403,7 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
       }, context)).finally(() => {
         signal?.removeEventListener('abort', cancel);
         if (timedStop?.work === work) timedStop = null;
+        notifyExclusive('settled');
       });
       timedStop = {generation: context.generation, origin, work};
       return work;
@@ -358,12 +421,24 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
       // State reads can finish independently.
       const previous = lane?.tail, committed = lane && Promise.withResolvers();
       if (lane) {lane.tail = committed.promise; lane.pending++;}
+      const beginsAcquire = EXCLUSIVE_ACQUIRE_METHODS.has(method);
+      if (beginsAcquire) {
+        pendingCommandAcquireCount++;
+        notifyExclusive('before-acquire');
+      }
       const begin = preemptPreview ? action => withNormalOutput(action, context) : action => action();
       const task = run(context, () => begin(async () => {
         let reading;
         try {
           if (previous) {await previous; context.check();}
-          await engine[method](...args, context);
+          try {
+            await engine[method](...args, context);
+          } catch (error) {
+            if (error && error.code === 'PCM_SEEK_REOPEN_REQUIRED' && !Number.isSafeInteger(error.generation)) {
+              error.generation = context.generation;
+            }
+            throw error;
+          }
           context.check();
           if (adjustsVolume) context.applied.resolve();
           if (!adjustsVolume) {
@@ -377,11 +452,15 @@ function createPlaybackCoordinator({engines, defaultSource = LOCAL, preemptPrevi
       if (adjustsVolume) {
         task.catch(context.applied.reject).finally(() => {if (volumeIntent === context) volumeIntent = null;});
       }
-      return lane ? task.finally(() => {
+      const wrapped = lane ? task.finally(() => {
         // An aborted operation may have left run before dispatching its work.
         committed.resolve();
         if (--lane.pending === 0 && navigation === lane) navigation = null;
       }) : task;
+      return adjustsVolume ? wrapped : wrapped.finally(() => {
+        if (beginsAcquire) pendingCommandAcquireCount = Math.max(0, pendingCommandAcquireCount - 1);
+        notifyExclusive('settled');
+      });
     },
     beginShutdown() {
       if (shutdown) return shutdown;

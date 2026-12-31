@@ -249,12 +249,11 @@
     }
     try {
       const value = await window.still.invoke(channel, payload);
-      if (value && typeof value === 'object' && value.ok === false && value.code === 'ERR_PCM_COMBINATION_UNVERIFIED') {
+      if (value && typeof value === 'object' && value.ok === false && (value.code === 'ERR_PCM_COMBINATION_UNVERIFIED' || value.code === 'PCM_SEEK_REOPEN_REQUIRED')) {
         const message = value.error || '操作未完成，请稍后重试。';
-        if (!options.quiet && (!options.isCurrent || options.isCurrent())) notify(message, {tone: 'error'});
-        return {ok: false, error: message, code: value.code, canceled: false,
-          choices: Array.isArray(value.choices) ? value.choices : [],
-          ...(Number.isSafeInteger(value.generation) && value.generation >= 0 ? {generation: value.generation} : {})};
+        const hasRecovery = value.code === 'PCM_SEEK_REOPEN_REQUIRED' && Array.isArray(value.recoveryOptions) && value.recoveryOptions.length > 0;
+        if (!options.quiet && !hasRecovery && (!options.isCurrent || options.isCurrent())) notify(message, {tone: 'error'});
+        return {ok: false, error: message, code: value.code, canceled: false, ...(Array.isArray(value.choices) ? {choices: value.choices} : {}), ...(Array.isArray(value.recoveryOptions) ? {recoveryOptions: value.recoveryOptions} : {}), ...(Number.isSafeInteger(value.holdGeneration) ? {holdGeneration: value.holdGeneration} : {}), ...(Number.isSafeInteger(value.generation) && value.generation >= 0 ? {generation: value.generation} : {})};
       }
       return {ok: true, value};
     }
@@ -263,7 +262,7 @@
       const canceled = isCanceledError(error);
       const message = error?.message || '操作未完成，请稍后重试。';
       if (!options.quiet && (!options.isCurrent || options.isCurrent()) && !canceled) notify(message, {tone: 'error'});
-      return {ok: false, error: message, code, canceled, ...(Array.isArray(error?.choices) ? {choices: error.choices} : {}), ...(code === 'ERR_PCM_COMBINATION_UNVERIFIED' && Number.isSafeInteger(error?.generation) && error.generation >= 0 ? {generation: error.generation} : {})};
+      return {ok: false, error: message, code, canceled, ...(Array.isArray(error?.choices) ? {choices: error.choices} : {}), ...(Array.isArray(error?.recoveryOptions) ? {recoveryOptions: error.recoveryOptions} : {}), ...(Number.isSafeInteger(error?.holdGeneration) ? {holdGeneration: error.holdGeneration} : {}), ...(code === 'ERR_PCM_COMBINATION_UNVERIFIED' && Number.isSafeInteger(error?.generation) && error.generation >= 0 ? {generation: error.generation} : {})};
     }
   }
   async function invoke(channel, payload = {}, options = {}) {
@@ -1151,16 +1150,15 @@
     if (!groupCache.artists) groupCache.artists = groupBy(filtered, track => String(track.artist || ''));
     return groupCache.artists;
   }
-  async function loadQualityView(filter = 'issues') {
+  async function loadQualityView(filter = 'issues', sort = state.qualityView?.sort || 'default') {
     const req = ++qualityRequestToken, prevSummary = state.qualityView?.summary || null;
-    state.qualityView = {filter, items: state.qualityView?.items || [], total: 0, summary: prevSummary, loading: true, error: ''};
+    const validSort = ['default', 'album', 'lufs', 'truePeak', 'dr'].includes(sort) ? sort : 'default';
+    state.qualityView = {filter, sort: validSort, items: state.qualityView?.items || [], total: 0, summary: prevSummary, loading: true, error: ''};
     render({scrollTop: 0});
-    const res = await invoke('library:quality', {scope: 'editions', filter, sort: 'default', cursor: 0, limit: 200}, {quiet: true, isCurrent: () => req === qualityRequestToken});
+    const res = await invoke('library:quality', {scope: 'editions', filter, sort: validSort, cursor: 0, limit: 200}, {quiet: true, isCurrent: () => req === qualityRequestToken});
     if (req !== qualityRequestToken || !state.qualityView) return;
-    const emptySummary = prevSummary || {missingCover: 0, smallCover: 0, missingYear: 0, measured: 0};
-    state.qualityView = res
-      ? {filter, items: Array.isArray(res.items) ? res.items : [], total: Number(res.total) || 0, summary: res.summary || emptySummary, loading: false, error: ''}
-      : {filter, items: [], total: 0, summary: emptySummary, loading: false, error: '暂时无法读取成色记录。'};
+    const emptySummary = prevSummary || {missingCover: 0, smallCover: 0, missingYear: 0, measured: 0, clippingRisk: 0, preEmphasisPending: 0};
+    state.qualityView = res ? {filter, sort: validSort, items: Array.isArray(res.items) ? res.items : [], total: Number(res.total) || 0, summary: res.summary || emptySummary, loading: false, error: ''} : {filter, sort: validSort, items: [], total: 0, summary: emptySummary, loading: false, error: '暂时无法读取成色记录。'};
     if (!state.detail && state.view !== 'lab') render({scrollTop: 0});
   }
   function openQualityView(filter = 'issues') {
@@ -1257,7 +1255,7 @@
     const generation = ++playbackGeneration, previousListId = state.player.playbackList?.id;
     if (pendingRow) { pendingRow.classList.remove('preparing'); pendingRow.removeAttribute('aria-busy'); }
     pendingLocalPlay = payload.source === 'local' && Array.isArray(payload.trackIds) ? {trackId: payload.trackId, previousListId} : null;
-    pendingRow = row; row.classList.add('preparing'); row.setAttribute('aria-busy', 'true');
+    pendingRow = row || null; if (pendingRow) { pendingRow.classList.add('preparing'); pendingRow.setAttribute('aria-busy', 'true'); }
     try {
       const request = libraryStore.playbackPayload(payload, state.detail?.type === 'playlist' ? state.detail.id : null);
       const res = await tryInvoke('player:play', request, {isCurrent: () => generation === playbackGeneration, quiet: true}), result = res.ok ? res.value : null;
@@ -1272,8 +1270,8 @@
         if (result.skippedCount) notify(`已跳过 ${result.skippedCount} 首不可播放的曲目。`);
       }
     } finally {
-      if (generation === playbackGeneration && pendingRow) {
-        pendingRow.classList.remove('preparing'); pendingRow.removeAttribute('aria-busy'); pendingRow = null;
+      if (generation === playbackGeneration) {
+        if (pendingRow) { pendingRow.classList.remove('preparing'); pendingRow.removeAttribute('aria-busy'); pendingRow = null; }
         if (pendingLocalPlay) {
           pendingLocalPlay = null;
           paintLocalCurrent();
@@ -1966,7 +1964,8 @@
       $('itemCount').textContent = qv.loading ? '读取中…' : `${qv.items.length} 张`;
       extensions.features?.renderQualityView?.(content, qv, {
         onBack: backFromQuality,
-        onFilter: key => { void loadQualityView(key); },
+        onFilter: key => { void loadQualityView(key, qv.sort || 'default'); },
+        onSort: nextSort => { void loadQualityView(qv.filter || 'issues', nextSort); },
         onOpenAlbum: detail => openDetail(detail),
         onRegisterRoving: item => localRovingItems.push(item)
       });
@@ -2567,19 +2566,21 @@
     if (!channel || $(id).disabled) return null;
     if (id === 'previous' || id === 'next') { lastTrackDirection = id === 'previous' ? -1 : 1; lastTrackDirectionAt = Date.now(); }
     transportPending++;
-    try { const result = await invoke(channel); if (result) updatePlayer(result); return result; }
-    finally { transportPending--; }
+    try {
+      const res = await tryInvoke(channel);
+      if (res.ok && res.value) { updatePlayer(res.value); return res.value; }
+      if (!res.ok && res.code === 'PCM_SEEK_REOPEN_REQUIRED' && res.recoveryOptions?.length) extensions.features?.handlePausedFilterRecovery?.(res);
+      return null;
+    } finally { transportPending--; }
   }
-  function consumeTrackDirection() {
-    const direction = lastTrackDirection && Date.now() - lastTrackDirectionAt < 4000 ? lastTrackDirection : 0;
-    lastTrackDirection = 0; lastTrackDirectionAt = 0;
-    return direction;
-  }
+  function consumeTrackDirection() { const d = lastTrackDirection && Date.now() - lastTrackDirectionAt < 4000 ? lastTrackDirection : 0; lastTrackDirection = 0; lastTrackDirectionAt = 0; return d; }
   for (const id of ['previous', 'toggle', 'next']) $(id).addEventListener('click', () => commandTransport(id));
   function playbackIdentity(player = state.player) { return JSON.stringify([browseTrackKey(player), player.generation]); }
-  function seekPlayer(position, {source, playbackOccurrence} = state.player) {
-    const identity = source === 'local' && typeof playbackOccurrence === 'string' ? {source, playbackOccurrence} : {};
-    return invoke('player:seek', {position, ...identity});
+  async function seekPlayer(position, {source, playbackOccurrence} = state.player) {
+    const res = await tryInvoke('player:seek', {position, ...(source === 'local' && typeof playbackOccurrence === 'string' ? {source, playbackOccurrence} : {})});
+    if (res.ok) return res.value;
+    if (res.code === 'PCM_SEEK_REOPEN_REQUIRED' && res.recoveryOptions?.length) extensions.features?.handlePausedFilterRecovery?.(res);
+    return null;
   }
   function paintDuration(elapsedSec, durationSec) {
     const el = $('duration');
@@ -3332,7 +3333,10 @@
     registerStillListener('player', updatePlayer);
     registerStillListener('settings', applySettings);
     registerStillListener('source', applySourceStatus);
-    registerStillListener('error', error => { if (error?.channel === 'library:sync') notify(error.message); });
+    registerStillListener('error', error => {
+      if (error?.code === 'PCM_SEEK_REOPEN_REQUIRED' && Array.isArray(error.recoveryOptions) && error.recoveryOptions.length) extensions.features?.handlePausedFilterRecovery?.({code: error.code, error: error.message, recoveryOptions: error.recoveryOptions, holdGeneration: error.holdGeneration, generation: error.generation});
+      else if (error?.channel === 'library:sync') notify(error.message);
+    });
     const data = await invoke('app:bootstrap');
     if (data) {
       state.sources = data.sources || {}; state.capabilities = data.capabilities || {}; applyLibrary(data.library || state.library); state.resumeBookmark = data.resumeBookmark && typeof data.resumeBookmark === 'object' ? data.resumeBookmark : null; state.ready = true;

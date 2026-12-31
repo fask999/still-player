@@ -56,6 +56,7 @@
     'not-44100': '非 44.1 kHz 源率（不重采样套用去加重）',
     'unsupported-rate': '非 44.1 kHz 源率（不重采样套用去加重）',
     'not-lossless': '非无损 PCM（仅对无损 44.1 kHz 启用去加重）',
+    'format-not-analyzable': '当前容器暂不支持离线真峰扫描（仅支持 WAV / FLAC）',
     'not-stereo': '非双声道',
     'unsupported-channels': '非双声道',
     dsd: 'DSD 直通强制旁路 PCM 滤波',
@@ -84,6 +85,8 @@
       (player?.peqActive && typeof player.peqActive === 'object') ||
       player?.pcmPolicy?.hasFilter === true ||
       player?.pcmPolicy?.hasAppliedProcessing === true ||
+      player?.pcmProcessing?.deemphasisApplied === true ||
+      player?.pcmProcessing?.peqApplied === true ||
       player?.signalPath?.bitPerfect === false
     );
   }
@@ -395,6 +398,17 @@
     let returnFocus = null;
     let liveLyricText = '';
     let healthDetailsOpen = false;
+    let evidenceDetailsOpen = false;
+    let boundaryDetailsOpen = false;
+    let boundaryHealthCache = null;
+    let boundaryHealthKey = '';
+    let boundaryHealthLoading = false;
+    let paintBoundaryHealth = null;
+
+    function currentBoundaryKey() {
+      const p = app.state.player || {};
+      return `${p.currentTrackId || ''}:${p.playbackOccurrence || ''}:${p.state || ''}:${p.outputRevision ?? ''}:${p.generation ?? ''}`;
+    }
 
     function drawerEl() { return $('stillDrawer'); }
     function bodyEl() { return $('drawerBody'); }
@@ -415,6 +429,12 @@
       if (!open) return;
       open = false;
       healthDetailsOpen = false;
+      evidenceDetailsOpen = false;
+      boundaryDetailsOpen = false;
+      boundaryHealthCache = null;
+      boundaryHealthKey = '';
+      boundaryHealthLoading = false;
+      paintBoundaryHealth = null;
       refreshToken++;
       const el = drawerEl();
       if (el) el.hidden = true;
@@ -499,7 +519,126 @@
       return card;
     }
 
-    function renderSignalTab(body) {
+    function renderSignalEvidenceSection(evidence, checkpointBudgetReason) {
+      if (!evidence || typeof evidence !== 'object') return null;
+      const details = node('details', 'diagnostics');
+      details.dataset.signalEvidence = 'true';
+      details.open = evidenceDetailsOpen;
+      details.addEventListener('toggle', () => { evidenceDetailsOpen = Boolean(details.open); });
+      details.append(node('summary', '', '四层信号证据（未做硬件实测）'));
+      const dl = node('dl', 'detail-grid');
+      const addRow = (k, v) => { dl.append(node('dt', '', k), node('dd', '', v)); };
+      const cfg = evidence.configured || {};
+      const pln = evidence.planned || null;
+      const prc = evidence.processed || null;
+      const sub = evidence.submitted || null;
+      addRow('1. 配置层', [
+        MODE_LABELS[cfg.outputMode] || cfg.outputMode || '默认',
+        cfg.pcmProcessingSupported ? '支持独占 PCM 处理' : '无独占 PCM 处理',
+        cfg.peqPresetName ? `PEQ ${cfg.peqPresetName}` : 'PEQ 未绑定',
+        `响度 ${cfg.loudnessMode || 'off'}`
+      ].join(' · '));
+      addRow('2. 计划层', pln ? [
+        pln.active ? '已规划处理' : '直通',
+        pln.srcTargetRate ? `SRC → ${formatRate(pln.srcTargetRate)}` : '原采样率',
+        pln.peqBandCount ? `PEQ ${pln.peqBandCount} 段` : '',
+        pln.deemphasis && pln.deemphasis !== 'none' ? `去加重 ${pln.deemphasis}` : '',
+        pln.expectedGainApplied ? `线性增益 ${Number(pln.expectedLinearGain).toFixed(4)}` : '单位增益'
+      ].filter(Boolean).join(' · ') : '未激活');
+      addRow('3. 处理层', prc ? [
+        `已处理 ${prc.processedFrames ?? '0'} 帧`,
+        prc.srcApplied ? 'SRC 已执行' : '',
+        prc.deemphasisApplied ? '去加重已执行' : '',
+        prc.peqApplied ? 'PEQ 已执行' : '',
+        prc.gainApplied ? '增益已应用' : '无增益缩放'
+      ].filter(Boolean).join(' · ') : '无处理流观测');
+      addRow('4. 提交层', sub ? `${MODE_LABELS[sub.mode] || sub.mode || '—'} · ${sub.verified ? '软件提交已核验' : '待核验'}${sub.precisionLoss && sub.precisionLoss !== 'none' ? ` (${sub.precisionLoss})` : ''}` : '未提交');
+      addRow('硬件实测', evidence.hardwareMeasured === true ? '已核验' : '未取得（须外部独立仪器测量）');
+      if (checkpointBudgetReason) {
+        const reasonText = {
+          'entry-budget-exceeded': '检查点体积超出 2 MiB 缓存预算，已跳过持久化检查点',
+          'cross-rate-unsupported': '跨采样率滤波不支持同率检查点，暂停续播需显式选择恢复方式',
+          'count-limit-exceeded': '曲目过长超出检查点数量上限'
+        }[checkpointBudgetReason] || String(checkpointBudgetReason);
+        addRow('检查点预算', reasonText);
+      }
+      details.append(dl);
+      return details;
+    }
+
+    function renderBoundaryHealthSection(token) {
+      const details = node('details', 'diagnostics');
+      details.dataset.boundaryHealth = 'true';
+      details.open = boundaryDetailsOpen;
+      const summary = node('summary', '', '最近边界与释放观测');
+      const host = node('div');
+      const obsLabels = {observed: '已观测', pending: '待新样本', reset: '重开已重置', unavailable: '未观测'};
+
+      const paintRows = rows => {
+        host.replaceChildren();
+        if (!Array.isArray(rows)) {
+          host.append(node('p', 'dialog-note', '展开后读取主进程最近 32 条内存边界观测（仅软件观测，不写盘、无路径）。'));
+          return;
+        }
+        if (!rows.length) {
+          summary.textContent = '最近边界与释放观测';
+          host.append(node('p', 'dialog-note', '暂无边界切换或释放记录。'));
+          return;
+        }
+        summary.textContent = `最近边界与释放观测（共 ${rows.length} 条，展示最近 ${Math.min(rows.length, 8)} 条）`;
+        const dl = node('dl', 'detail-grid');
+        for (const item of rows.slice(-8).reverse()) {
+          const obsText = obsLabels[item.observationState] || '未观测';
+          const delta = item.healthDelta;
+          const deltaText = delta
+            ? `提交帧 ${delta.submittedFrames ?? '未观测'} · 补零 ${delta.unexpectedZeroFillFrames ?? '未观测'} · 欠载 ${delta.xrunCount ?? '未观测'} · 超时 ${delta.driverTimeouts ?? '未观测'}`
+            : `差值：${obsText}`;
+          const rel = item.releaseEvidence ? ` · 释放：${item.releaseEvidence}` : '';
+          dl.append(
+            node('dt', '', `#${item.seq} ${item.kind}`),
+            node('dd', '', `${item.reusedOutput ? '复用输出' : '新建/释放'} · ${deltaText}${rel}`)
+          );
+        }
+        host.append(dl);
+      };
+
+      paintBoundaryHealth = paintRows;
+      const loadRows = async ({force = false} = {}) => {
+        const key = currentBoundaryKey();
+        if (!force && boundaryHealthCache !== null && boundaryHealthKey === key) return;
+        if (boundaryHealthLoading) return;
+        boundaryHealthLoading = true;
+        try {
+          const det = await invoke('audio:details', {}, {quiet: true});
+          if (!open || activeTab !== 'signal') return;
+          if (currentBoundaryKey() === key) {
+            boundaryHealthCache = Array.isArray(det?.boundaryHealth) ? det.boundaryHealth : [];
+            boundaryHealthKey = key;
+            if (token === refreshToken) paintRows(boundaryHealthCache);
+            else paintBoundaryHealth?.(boundaryHealthCache);
+          }
+        } finally {
+          boundaryHealthLoading = false;
+        }
+      };
+
+      paintRows(boundaryHealthCache);
+      let lastOpen = Boolean(details.open);
+      details.addEventListener('toggle', () => {
+        const nowOpen = Boolean(details.open);
+        if (nowOpen === lastOpen) return;
+        lastOpen = nowOpen;
+        boundaryDetailsOpen = nowOpen;
+        if (nowOpen) void loadRows({force: true});
+      });
+      details.append(summary, host);
+      if (details.open && (boundaryHealthCache === null || boundaryHealthKey !== currentBoundaryKey())) {
+        void loadRows();
+      }
+      return details;
+    }
+
+    function renderSignalTab(body, token) {
       const player = app.state.player;
       const track = currentTrack();
       const summary = classifySignalPath(player, track);
@@ -613,7 +752,7 @@
       }
       chain.append(renderSignalNode('DSP', dspText, dspSub, dspTag, dspState));
 
-      // 3a. Device-level PEQ (only when active)
+      // 3a. Device-level PEQ (active or honest format bypass notice)
       if (peqActive) {
         const peqVal = [peqActive.presetName || '已启用预设', peqActive.profileName ? `监听方案：${peqActive.profileName}` : ''].filter(Boolean).join(' · ');
         const peqSub = [
@@ -623,6 +762,15 @@
           'Bit-Perfect 已熄灭'
         ].filter(Boolean).join(' · ');
         chain.append(renderSignalNode('PEQ', peqVal, peqSub, 'PEQ', 'src'));
+      } else if (isPlayingLocal && player.peqIgnoredReason) {
+        const peqReason = formatDeemphasisIgnoredReason(player.peqIgnoredReason);
+        chain.append(renderSignalNode(
+          'PEQ',
+          player.peq?.presetName ? `已旁路 (${player.peq.presetName})` : '已旁路',
+          `未执行原因：${peqReason} · 保持直通播放`,
+          'BYPASS',
+          'muted'
+        ));
       }
 
       // 3b. A-B Loop (only when phase !== 'off')
@@ -733,6 +881,9 @@
 
       const healthSection = renderOutputHealthSection(player.outputHealth);
       if (healthSection) body.append(healthSection);
+      const evidenceSection = renderSignalEvidenceSection(player.signalEvidence, player.checkpointBudgetReason);
+      if (evidenceSection) body.append(evidenceSection);
+      body.append(renderBoundaryHealthSection(token));
 
       const actions = node('div', 'drawer-footer-actions');
       actions.append(
@@ -881,6 +1032,28 @@
           ['预加重说明', inspectorPre.note]
         );
       }
+      if (Number.isSafeInteger(track.pregapFrames) && track.pregapFrames > 0) {
+        rows.push([
+          'CUE 预间隙 (INDEX 00)',
+          `${track.pregapFrames} 帧 (${(track.pregapFrames / 75).toFixed(2)} 秒) · CUE 声明值，未实测；当前播放从 INDEX 01 开始`
+        ]);
+      }
+      if (track.replayGain && typeof track.replayGain === 'object') {
+        const rg = track.replayGain;
+        const rgParts = [];
+        if (Number.isFinite(rg.trackGainDb)) rgParts.push(`单曲 ${rg.trackGainDb >= 0 ? '+' : ''}${rg.trackGainDb.toFixed(2)} dB`);
+        if (Number.isFinite(rg.albumGainDb)) rgParts.push(`专辑 ${rg.albumGainDb >= 0 ? '+' : ''}${rg.albumGainDb.toFixed(2)} dB`);
+        if (Number.isFinite(rg.trackPeak)) rgParts.push(`单曲峰值 ${rg.trackPeak.toFixed(4)}`);
+        if (Number.isFinite(rg.albumPeak)) rgParts.push(`专辑峰值 ${rg.albumPeak.toFixed(4)}`);
+        if (Number.isFinite(rg.r128TrackGainDb)) rgParts.push(`R128 单曲 ${rg.r128TrackGainDb >= 0 ? '+' : ''}${rg.r128TrackGainDb.toFixed(2)} dB`);
+        if (Number.isFinite(rg.r128AlbumGainDb)) rgParts.push(`R128 专辑 ${rg.r128AlbumGainDb >= 0 ? '+' : ''}${rg.r128AlbumGainDb.toFixed(2)} dB`);
+        if (rgParts.length) {
+          const scopeNote = rg.scope === 'backing-file-album'
+            ? '来自所属整轨文件专辑标签，非分轨实测，不参与 peakGuard'
+            : '非本机实测，不参与 peakGuard';
+          rows.push(['响度标签（只读参考）', `${rgParts.join(' · ')}（${scopeNote}）`]);
+        }
+      }
       for (const [label, value] of rows) {
         dl.append(node('dt', '', label), node('dd', '', value));
       }
@@ -905,7 +1078,7 @@
       if (!open || !body) return;
       const token = ++refreshToken;
       app.clearContent(body);
-      if (activeTab === 'signal') renderSignalTab(body);
+      if (activeTab === 'signal') renderSignalTab(body, token);
       else if (activeTab === 'inspector') renderInspectorTab(body);
       else await renderQueueTab(body, token);
     }
@@ -969,8 +1142,9 @@
         const body = bodyEl();
         if (body) {
           const prevScroll = body.scrollTop;
+          const token = ++refreshToken;
           app.clearContent(body);
-          renderSignalTab(body);
+          renderSignalTab(body, token);
           body.scrollTop = prevScroll;
         }
       } else if (open && activeTab === 'inspector' && !inspectedTrack) {

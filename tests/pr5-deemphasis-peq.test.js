@@ -176,10 +176,10 @@ test('deemphasisPolicy defaults to detect-only and persists confirmed-apply', as
 test('IPC channel counts, read-only gates, choices passthrough and restricted writes', async t => {
   const preload = await fsp.readFile(path.join(root, 'src/main/preload.js'), 'utf8');
   const general = [...preload.split('const channels = new Set([')[1].split(']);')[0].matchAll(/'([^']+)'/gu)].map(match => match[1]);
-  assert.equal(new Set(general).size, 87);
-  assert.equal(new Set([...general, 'library:importDropped', 'app:window', 'playlist:setTracks', 'playlist:removeTracks']).size, 91);
-  assert.equal(SMOKE_READ_CHANNELS.size, 21);
-  assert.equal(RECOVERY_READ_CHANNELS.size, 22);
+  assert.equal(new Set(general).size, 92);
+  assert.equal(new Set([...general, 'library:importDropped', 'app:window', 'playlist:setTracks', 'playlist:removeTracks']).size, 96);
+  assert.equal(SMOKE_READ_CHANNELS.size, 23);
+  assert.equal(RECOVERY_READ_CHANNELS.size, 24);
   assert.equal(SMOKE_READ_CHANNELS.has('audio:peqList'), true);
   assert.equal(RECOVERY_READ_CHANNELS.has('audio:peqList'), true);
   assert.equal(SMOKE_READ_CHANNELS.has('audio:peqSave'), false);
@@ -188,7 +188,7 @@ test('IPC channel counts, read-only gates, choices passthrough and restricted wr
   assert.equal(commandAvailability('audio:peqImportFile', {readOnly: true}).ok, false);
   assert.equal(commandAvailability('audio:peqList', {readOnly: true}).ok, true);
   const listed = require('../installer/public-files.json');
-  assert.equal(listed.files.length, 110);
+  assert.equal(listed.files.length, 120);
   assert.equal(listed.files.some(item => item.path === 'src/main/peq-presets.js'), true);
   assert.equal(listed.files.some(item => item.path === 'src/main/peq-import.js'), true);
 

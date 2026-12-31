@@ -1,3 +1,7 @@
+> **历史归档提示（Legacy · Removed in v1.2）**
+> 本文件记录的是 2026-10 期间旧版 foobar2000 / Beefweb / Apple 桥接架构的硬件验收历史，所引用的 `scripts/foobar-audio-acceptance.js` 等旧桥接模块已于 v1.2 退役。
+> 当前 GStreamer 原生引擎的策略与适配器纯 CLI 验收请运行 `node scripts/v16-cli-acceptance.mjs`，架构设计与原生冻结规格见 [v1.6-design-blueprint.md](v1.6-design-blueprint.md) 与 [v1.6-native-milestone-rfc.md](v1.6-native-milestone-rfc.md)。真机 USB DAC 独占输出与滤波听音仍需真实硬件独立验收，不以离线测试替代。
+
 # Real foobar2000 / DX1 II acceptance
 
 ## 2026-10-31 continuation

@@ -1,5 +1,28 @@
 # 更新日志（CHANGELOG）
 
+## [1.6.0] 候选版（Continuum · 连奏）
+
+### 播放恢复、信号路径与 PEQ
+- 新增跨采样率/缺检查点滤波暂停恢复闭环（`player:recoverPaused`）：保留默认 `resume()` 抛 `PCM_SEEK_REOPEN_REQUIRED` 与 `pausedHold` 释放不变量，附带结构化 `recoveryOptions`，支持显式四选一受控恢复（曲首重播 / 本次同率重验续播 / 本次旁路去加重与 PEQ 继续 / 保持暂停）及失败回滚。
+- 新增检查点动态步长与 2 MiB 缓存预算规划（`src/main/filter-checkpoint-budget.js`），避免长曲高段数滤波静默丢失检查点，显式记录 `checkpointsDroppedReason`，并将同率缺失检查点重扫移出串行 `write()` 写车道。
+- 升级 PEQ 设置为完整 1–10 段行内编辑器（支持新建预设、增删改 `PK/LS/HS` 与 `preampDb [-24, 0]`、曲线预览对齐 `0.45×fs` 实际限制、RBJ Q 参考系数回归验证与斜率语法明示错误、`applyNow` 显式安全重开）。
+- 统一四层诚实信号路径语义（Configured / Planned / Processed / Submitted，显式标注 `hardwareMeasured: false`），修复冻结计划 `gainApplied` 在单位增益 `gain === 1.0` 下的协议误判，修正无损容器与可扫描 WAV/FLAC 格式能力矩阵，并新增 32 条有界内存边界健康观测环与 `supportsPcmProcessing(output)` 能力函数收敛。
+
+### 作品连续聆听、CUE 与后台分析
+- 为外置 `.cue` 与内嵌文本 CUE 保留原始 CD 帧号，在源率已知且 `(rate × frame) % 75 === 0` 并经 BigInt 复核一致时精确派生 `sampleRange`。
+- 新增作品播放单元（`src/main/listening-unit.js`）、`playback-boundary.js` `'work'` 播完即停模式、以及向后兼容 v1 的 v2 续听书签可选 `listeningContext`（≤100 成员 / ≤96 KiB）与文本 CUE 旧 `rangeHash` 严格双哈希自愈。
+- 新增共享唱片连续性只读预检（`src/main/continuity-planner.js` / `library:continuityPreview`）与真实 pinned WAV/FLAC 连续 SRC 峰值证据解析器（生产默认 `STILL_CONTINUOUS_SRC_CUE=0` 门控关闭）。
+- 新增独占让路低优先级后台分析队列（`src/main/hifi-batch.js` / `hifi:batchStart`、`hifi:batchState`、`hifi:batchCancel`），成色筛查新增 `clipping-risk`、`pre-emphasis` 与 `dr` 排序，并在曲目检视器新增只读 ReplayGain 2.0 / R128 标签参考展示（绝不写标签、绝不接入播放增益或 `peakGuard`）。
+
+### 音频实验室扩展、版本对照与听音闭环（四主控二次研讨增补）
+- 新增双发行版本母带横评（`src/main/edition-comparison.js`，复用 `library:quality` `scope: 'edition-comparison'`）：严格按唯一碟号/曲号配对、诚实呈现测量覆盖率与整碟响度（绝不做逐轨 LUFS 算术平均），修复专辑分析 `clippedSamples` 跨轨污染与成色排序前端接线。
+- 新增源 PCM 客观异常时间定位（`src/main/pcm-event-detector.js`，`hifi:analyze` 可选 `includeEvents`）：严格限定未重采样/未滤波源 PCM，精确记录连续满幅段、浮点超满幅与 8x 采样间超峰坐标（`0 <= k8 < 8N` 排除 EOS 补零，上限 128 项），支持受控跳至前 2 秒复查。
+- 增强 `hifi:compare`：对已对齐重叠区间输出有界 `diffTimeline`（≤2048 桶，点击仅预填 ABX 候选区、不绕过独立预检），并接入 `reportJob()` 支持经既有 `hifi:exportReport` 安全导出脱敏对比 Markdown/JSON 报告。
+- 补齐 v1.6 全链路闭环：四层 `signalEvidence`、32 条 `boundaryHealth`（按 `openedOccurrence` 与 `sampleSeq` 隔离防伪差值）与 `checkpointBudgetReason` 接入信号路径抽屉折叠区；进度条/键盘/歌词 `seek`、媒体键与托盘统一收束至暂停恢复确认框，活动态跨率滤波 `seek` 先建立释放态 `pausedHold`；修复 `hifi-batch` 独占首次排队、计数守恒、`awaitPersistence` SQLite 回执、`!historical` 与 `.cue` 物理源解析并接入前端进度与取消；补齐 CUE 整轨只读 RG 继承（按 FILE 隔离、重开持久化）与 `INDEX 00` 预间隙只读可见；补齐作品权威顺序、代际绑定 `endLatch`、命令面板作品/批量入口、PEQ 双曲线叠加对比、歌词行记入手帐草稿及手帐 Markdown 导出回放快照。
+
+### 工程纪律与原生冻结
+- 本版严守零 `native/gstreamer/*.{c,h}` 改动与零新增第三方 npm 运行时依赖；全部原生引擎扩展冻结归档至 [docs/v1.6-native-milestone-rfc.md](docs/v1.6-native-milestone-rfc.md)。新增纯 CLI 策略与适配器验收脚本 `scripts/v16-cli-acceptance.mjs`；真机 USB DAC 独占与原生重编仍待对应硬件/编译环境独立验收。
+
 ## [1.5.0] 候选版
 
 ### 曲库与听音室

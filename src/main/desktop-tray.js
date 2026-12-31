@@ -17,7 +17,7 @@ function createDesktopTray({platform = process.platform, Tray, Menu, nativeImage
     try {tray?.destroy();} catch {onError('STILL_TRAY_DESTROY');}
     tray = null;
   }
-  const invoke = name => () => action(name).catch(() => onError('STILL_TRAY_ACTION'));
+  const invoke = name => () => action(name).catch(error => onError('STILL_TRAY_ACTION', error));
   return {
     configure(value) {enabled = supported && value === true; if (!enabled) dispose();},
     status: () => ({supported, enabled, active: !!tray && !tray.isDestroyed()}),

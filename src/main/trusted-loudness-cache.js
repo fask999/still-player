@@ -10,6 +10,7 @@ const {
   buildCanonicalAnalysisRequest, inspectHelperIdentity, computeAnalysisRequestKey
 } = require('./hifi-analysis');
 const {pcmMeasurementProfile, projectPcmMeasurement, resolvePcmPolicy} = require('./hifi-pcm-policy');
+const {checkSerializedCheckpointBudget} = require('./filter-checkpoint-budget');
 
 const SEAL_VERSION = 1;
 const SEAL_ALGORITHM = 'hmac-sha256';
@@ -485,13 +486,17 @@ function createTrustedLoudnessCache({dataDir, analysisStore, executable, fileSys
         samplePeak: measurement.samplePeak,
         boundaryPeakBound: measurement.boundaryPeakBound,
         integratedLufs: measurement.integratedLufs ?? null,
-        checkpoints: Array.isArray(checkpoints) ? checkpoints : null
+        checkpoints: Array.isArray(checkpoints) ? checkpoints : null,
+        checkpointsDroppedReason: null
       };
-      let resultJson = JSON.stringify(body);
-      if (Buffer.byteLength(resultJson, 'utf8') > MAX_FILTERED_ENTRY_BYTES) {
+      const initialCheck = checkSerializedCheckpointBudget(body, MAX_FILTERED_ENTRY_BYTES);
+      let resultJson = initialCheck.serialized;
+      if (!initialCheck.ok) {
         body.checkpoints = null;
-        resultJson = JSON.stringify(body);
-        if (Buffer.byteLength(resultJson, 'utf8') > MAX_FILTERED_ENTRY_BYTES) return false;
+        body.checkpointsDroppedReason = initialCheck.checkpointsDroppedReason;
+        const fallbackCheck = checkSerializedCheckpointBudget(body, MAX_FILTERED_ENTRY_BYTES);
+        if (!fallbackCheck.ok) return false;
+        resultJson = fallbackCheck.serialized;
       }
       const payload = Buffer.from(`still-filtered-pcm-v2\0${resultJson}`, 'utf8');
       const macHex = computeSealMac(keyMaterial.key, payload);
@@ -549,6 +554,7 @@ function createTrustedLoudnessCache({dataDir, analysisStore, executable, fileSys
       });
       if (!verdict.ok) return null;
       return {measurement: parsed, checkpoints: Array.isArray(parsed.checkpoints) ? parsed.checkpoints : null,
+        checkpointsDroppedReason: typeof parsed.checkpointsDroppedReason === 'string' ? parsed.checkpointsDroppedReason : null,
         source: 'filtered-cache', cacheDomain: FILTER_DOMAIN};
     } catch {
       return null;
